@@ -7,10 +7,17 @@ export {
   softDeleteRecipe,
   updateRecipe,
 } from './recipes';
+export {
+  getListViewMode,
+  getSetting,
+  setListViewMode,
+  setSetting,
+} from './settings';
 export type {
   Ingredient,
   IngredientInput,
   ListRecipesOptions,
+  ListViewMode,
   Recipe,
   RecipeDetail,
   RecipeInput,

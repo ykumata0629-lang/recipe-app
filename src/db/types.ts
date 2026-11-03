@@ -6,6 +6,8 @@ export type Recipe = {
   source_url: string | null;
   image_uri: string | null;
   notes: string | null;
+  /** Total cooking time in minutes; null/undefined when unset. */
+  total_minutes: number | null;
   created_at: string;
   updated_at: string;
   deleted_at: string | null;
@@ -61,6 +63,7 @@ export type RecipeInput = {
   source_url?: string | null;
   image_uri?: string | null;
   notes?: string | null;
+  total_minutes?: number | null;
   ingredients: IngredientInput[];
   steps: StepInput[];
   /** Tag names (created if missing). */
@@ -71,3 +74,5 @@ export type ListRecipesOptions = {
   search?: string;
   tagIds?: string[];
 };
+
+export type ListViewMode = 'card' | 'list';

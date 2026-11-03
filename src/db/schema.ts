@@ -62,6 +62,17 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_recipes_title ON recipes(title);
     `,
   },
+  {
+    version: 2,
+    sql: `
+      ALTER TABLE recipes ADD COLUMN total_minutes INTEGER;
+
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

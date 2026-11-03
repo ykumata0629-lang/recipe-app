@@ -1,5 +1,6 @@
-import { Link, useFocusEffect, useRouter } from 'expo-router';
-import { useCallback, useMemo, useState } from 'react';
+import MaterialIcons from '@expo/vector-icons/MaterialIcons';
+import { useFocusEffect, useNavigation, useRouter } from 'expo-router';
+import { useCallback, useLayoutEffect, useMemo, useState } from 'react';
 import {
   FlatList,
   Pressable,
@@ -9,16 +10,75 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { listRecipes, listTags, type RecipeListItem, type Tag } from '@/src/db';
+import { RecipeCardItem, RecipeRowItem } from '@/components/RecipeListViews';
+import { md3 } from '@/constants/theme';
+import {
+  getListViewMode,
+  listRecipes,
+  listTags,
+  setListViewMode,
+  type ListViewMode,
+  type RecipeListItem,
+  type Tag,
+} from '@/src/db';
 
 export default function RecipeListScreen() {
   const router = useRouter();
+  const navigation = useNavigation();
+  const insets = useSafeAreaInsets();
   const [recipes, setRecipes] = useState<RecipeListItem[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
   const [search, setSearch] = useState('');
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
+  const [viewMode, setViewMode] = useState<ListViewMode>('card');
+
+  useLayoutEffect(() => {
+    navigation.setOptions({
+      title: 'レシピ',
+      headerStyle: { backgroundColor: md3.surface },
+      headerTintColor: md3.onSurface,
+      headerShadowVisible: false,
+      headerRight: () => (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={
+            viewMode === 'card' ? 'リスト表示に切り替え' : 'カード表示に切り替え'
+          }
+          onPress={() => {
+            const next: ListViewMode = viewMode === 'card' ? 'list' : 'card';
+            setViewMode(next);
+            void setListViewMode(next);
+          }}
+          hitSlop={8}
+          style={styles.headerIconBtn}
+        >
+          <MaterialIcons
+            name={viewMode === 'card' ? 'view-list' : 'grid-view'}
+            size={24}
+            color={md3.onSurface}
+          />
+        </Pressable>
+      ),
+    });
+  }, [navigation, viewMode]);
+
+  useFocusEffect(
+    useCallback(() => {
+      let cancelled = false;
+      (async () => {
+        const mode = await getListViewMode();
+        if (!cancelled) {
+          setViewMode(mode);
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }, []),
+  );
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -49,142 +109,217 @@ export default function RecipeListScreen() {
     );
   };
 
+  const clearTags = () => setSelectedTagIds([]);
+
   const emptyLabel = useMemo(() => {
     if (loading) return '読み込み中…';
     if (search || selectedTagIds.length) return '条件に合うレシピがありません';
-    return 'まだレシピがありません。右上の「追加」から登録しましょう。';
+    return 'まだレシピがありません。右下の ＋ から登録しましょう。';
   }, [loading, search, selectedTagIds.length]);
+
+  const allSelected = selectedTagIds.length === 0;
 
   return (
     <View style={styles.container}>
-      <View style={styles.toolbar}>
-        <TextInput
-          style={styles.search}
-          placeholder="タイトル・材料で検索"
-          value={search}
-          onChangeText={setSearch}
-          clearButtonMode="while-editing"
-          returnKeyType="search"
-        />
-        <Pressable
-          style={styles.addBtn}
-          onPress={() => router.push('/recipe/edit')}
-        >
-          <Text style={styles.addBtnText}>追加</Text>
-        </Pressable>
+      <View style={styles.searchWrap}>
+        <View style={styles.searchField}>
+          <MaterialIcons
+            name="search"
+            size={24}
+            color={md3.onSurfaceVariant}
+          />
+          <TextInput
+            style={styles.searchInput}
+            placeholder="レシピ・材料で検索"
+            placeholderTextColor={md3.onSurfaceVariant}
+            value={search}
+            onChangeText={setSearch}
+            clearButtonMode="while-editing"
+            returnKeyType="search"
+          />
+        </View>
       </View>
 
-      {tags.length > 0 && (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={styles.chipRow}
-          contentContainerStyle={styles.chipRowContent}
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        style={styles.chipRow}
+        contentContainerStyle={styles.chipRowContent}
+      >
+        <Pressable
+          onPress={clearTags}
+          style={[styles.chip, allSelected && styles.chipSelected]}
         >
-          {tags.map((tag) => {
-            const active = selectedTagIds.includes(tag.id);
-            return (
-              <Pressable
-                key={tag.id}
-                onPress={() => toggleTag(tag.id)}
-                style={[styles.chip, active && styles.chipActive]}
+          <Text
+            style={[
+              styles.chipText,
+              allSelected && styles.chipTextSelected,
+            ]}
+          >
+            {allSelected ? '✓ すべて' : 'すべて'}
+          </Text>
+        </Pressable>
+        {tags.map((tag) => {
+          const active = selectedTagIds.includes(tag.id);
+          return (
+            <Pressable
+              key={tag.id}
+              onPress={() => toggleTag(tag.id)}
+              style={[styles.chip, active && styles.chipSelected]}
+            >
+              <Text
+                style={[styles.chipText, active && styles.chipTextSelected]}
               >
-                <Text style={[styles.chipText, active && styles.chipTextActive]}>
-                  {tag.name}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
+                {active ? `✓ ${tag.name}` : tag.name}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+
+      {viewMode === 'card' ? (
+        <FlatList
+          key="card"
+          data={recipes}
+          keyExtractor={(item) => item.id}
+          numColumns={2}
+          columnWrapperStyle={styles.cardRow}
+          contentContainerStyle={
+            recipes.length === 0
+              ? styles.emptyList
+              : [styles.cardList, { paddingBottom: 88 + insets.bottom }]
+          }
+          ListEmptyComponent={
+            <Text style={styles.emptyText}>{emptyLabel}</Text>
+          }
+          renderItem={({ item }) => (
+            <View style={styles.cardCell}>
+              <RecipeCardItem item={item} />
+            </View>
+          )}
+        />
+      ) : (
+        <FlatList
+          key="list"
+          data={recipes}
+          keyExtractor={(item) => item.id}
+          contentContainerStyle={
+            recipes.length === 0
+              ? styles.emptyList
+              : { paddingBottom: 88 + insets.bottom }
+          }
+          ListEmptyComponent={
+            <Text style={styles.emptyText}>{emptyLabel}</Text>
+          }
+          renderItem={({ item, index }) => (
+            <RecipeRowItem item={item} showDivider={index > 0} />
+          )}
+        />
       )}
 
-      <FlatList
-        data={recipes}
-        keyExtractor={(item) => item.id}
-        contentContainerStyle={
-          recipes.length === 0 ? styles.emptyList : styles.list
-        }
-        ListEmptyComponent={
-          <Text style={styles.emptyText}>{emptyLabel}</Text>
-        }
-        renderItem={({ item }) => (
-          <Link href={`/recipe/${item.id}`} asChild>
-            <Pressable style={styles.card}>
-              <Text style={styles.cardTitle}>{item.title}</Text>
-              <Text style={styles.cardMeta}>
-                {item.servings} 人分
-                {item.tags.length > 0
-                  ? ` · ${item.tags.map((t) => t.name).join(', ')}`
-                  : ''}
-              </Text>
-              {item.description ? (
-                <Text style={styles.cardDesc} numberOfLines={2}>
-                  {item.description}
-                </Text>
-              ) : null}
-            </Pressable>
-          </Link>
-        )}
-      />
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="レシピを追加"
+        style={[styles.fab, { bottom: 28 + Math.max(insets.bottom - 8, 0) }]}
+        onPress={() => router.push('/recipe/edit')}
+      >
+        <MaterialIcons name="add" size={28} color={md3.onPrimaryContainer} />
+      </Pressable>
+
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#f7f7f8' },
-  toolbar: {
-    flexDirection: 'row',
-    gap: 8,
-    paddingHorizontal: 16,
-    paddingTop: 12,
-    paddingBottom: 8,
+  container: { flex: 1, backgroundColor: md3.surface },
+  headerIconBtn: {
+    width: 40,
+    height: 40,
     alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 4,
   },
-  search: {
+  searchWrap: {
+    paddingHorizontal: 16,
+    paddingBottom: 12,
+    paddingTop: 4,
+  },
+  searchField: {
+    height: 56,
+    backgroundColor: md3.surfaceContainerHigh,
+    borderRadius: 28,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    gap: 12,
+  },
+  searchInput: {
     flex: 1,
-    backgroundColor: '#fff',
-    borderWidth: 1,
-    borderColor: '#ddd',
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
     fontSize: 16,
+    color: md3.onSurface,
+    paddingVertical: 0,
   },
-  addBtn: {
-    backgroundColor: '#2f6fed',
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: 10,
-  },
-  addBtnText: { color: '#fff', fontWeight: '600', fontSize: 15 },
-  chipRow: { maxHeight: 48, marginBottom: 4 },
+  chipRow: { maxHeight: 44, marginBottom: 4 },
   chipRowContent: {
     paddingHorizontal: 16,
-    gap: 8,
+    paddingBottom: 8,
+    gap: 6,
     alignItems: 'center',
   },
   chip: {
+    height: 32,
     paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 16,
-    backgroundColor: '#e8e8ec',
-    marginRight: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: md3.outline,
+    backgroundColor: 'transparent',
+    justifyContent: 'center',
+    marginRight: 6,
   },
-  chipActive: { backgroundColor: '#2f6fed' },
-  chipText: { color: '#333', fontSize: 13 },
-  chipTextActive: { color: '#fff', fontWeight: '600' },
-  list: { padding: 16, paddingTop: 8, gap: 10 },
+  chipSelected: {
+    backgroundColor: md3.secondaryContainer,
+    borderColor: 'transparent',
+  },
+  chipText: {
+    fontSize: 13,
+    fontWeight: '500',
+    color: md3.onSurfaceVariant,
+  },
+  chipTextSelected: {
+    color: md3.onPrimaryContainer,
+  },
+  cardList: {
+    paddingHorizontal: 12,
+    paddingTop: 4,
+  },
+  cardRow: {
+    gap: 12,
+    marginBottom: 12,
+  },
+  cardCell: {
+    flex: 1,
+    maxWidth: '50%',
+  },
   emptyList: { flexGrow: 1, justifyContent: 'center', padding: 32 },
-  emptyText: { textAlign: 'center', color: '#666', fontSize: 15, lineHeight: 22 },
-  card: {
-    backgroundColor: '#fff',
-    borderRadius: 12,
-    padding: 14,
-    marginBottom: 10,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: '#e0e0e4',
+  emptyText: {
+    textAlign: 'center',
+    color: md3.onSurfaceVariant,
+    fontSize: 15,
+    lineHeight: 22,
   },
-  cardTitle: { fontSize: 17, fontWeight: '700', color: '#111' },
-  cardMeta: { marginTop: 4, fontSize: 13, color: '#666' },
-  cardDesc: { marginTop: 6, fontSize: 14, color: '#444', lineHeight: 20 },
+  fab: {
+    position: 'absolute',
+    right: 20,
+    width: 56,
+    height: 56,
+    borderRadius: 16,
+    backgroundColor: md3.primaryContainer,
+    alignItems: 'center',
+    justifyContent: 'center',
+    elevation: 6,
+    shadowColor: md3.primary,
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.35,
+    shadowRadius: 12,
+  },
 });

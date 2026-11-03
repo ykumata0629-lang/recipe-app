@@ -36,6 +36,7 @@ export default function RecipeEditScreen() {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [servings, setServings] = useState('2');
+  const [totalMinutes, setTotalMinutes] = useState('');
   const [sourceUrl, setSourceUrl] = useState('');
   const [notes, setNotes] = useState('');
   const [tagsText, setTagsText] = useState('');
@@ -66,6 +67,11 @@ export default function RecipeEditScreen() {
       setTitle(r.title);
       setDescription(r.description ?? '');
       setServings(String(r.servings));
+      setTotalMinutes(
+        r.total_minutes != null && r.total_minutes > 0
+          ? String(r.total_minutes)
+          : '',
+      );
       setSourceUrl(r.source_url ?? '');
       setNotes(r.notes ?? '');
       setTagsText(r.tags.map((t) => t.name).join(', '));
@@ -112,11 +118,22 @@ export default function RecipeEditScreen() {
       Alert.alert('入力エラー', '人数は正の数で入力してください');
       return;
     }
+    const minutesRaw = totalMinutes.trim();
+    let totalMinutesNum: number | null = null;
+    if (minutesRaw) {
+      const n = Number(minutesRaw);
+      if (!Number.isFinite(n) || n <= 0 || !Number.isInteger(n)) {
+        Alert.alert('入力エラー', '調理時間は正の整数（分）で入力してください');
+        return;
+      }
+      totalMinutesNum = n;
+    }
 
     const payload = {
       title,
       description: description || null,
       servings: servingsNum,
+      total_minutes: totalMinutesNum,
       source_url: sourceUrl || null,
       notes: notes || null,
       image_uri: null as string | null,
@@ -180,6 +197,15 @@ export default function RecipeEditScreen() {
         onChangeText={setServings}
         keyboardType="decimal-pad"
         placeholder="2"
+      />
+
+      <Text style={styles.label}>調理時間（分）</Text>
+      <TextInput
+        style={styles.input}
+        value={totalMinutes}
+        onChangeText={setTotalMinutes}
+        keyboardType="number-pad"
+        placeholder="例: 30"
       />
 
       <Text style={styles.label}>説明</Text>

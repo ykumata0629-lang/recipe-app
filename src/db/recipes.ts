@@ -16,6 +16,14 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+function normalizeTotalMinutes(
+  value: number | null | undefined,
+): number | null {
+  if (value == null) return null;
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return Math.round(value);
+}
+
 async function tagsForRecipes(
   recipeIds: string[],
 ): Promise<Map<string, Tag[]>> {
@@ -107,6 +115,7 @@ export async function listRecipes(
   const tagMap = await tagsForRecipes(recipes.map((r) => r.id));
   return recipes.map((r) => ({
     ...r,
+    total_minutes: r.total_minutes ?? null,
     tags: tagMap.get(r.id) ?? [],
   }));
 }
@@ -131,6 +140,7 @@ export async function getRecipe(id: string): Promise<RecipeDetail | null> {
 
   return {
     ...recipe,
+    total_minutes: recipe.total_minutes ?? null,
     ingredients,
     steps,
     tags: tagMap.get(id) ?? [],
@@ -213,8 +223,8 @@ export async function createRecipe(input: RecipeInput): Promise<string> {
     await db.runAsync(
       `INSERT INTO recipes (
         id, title, description, servings, source_url, image_uri, notes,
-        created_at, updated_at, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        total_minutes, created_at, updated_at, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       [
         id,
         title,
@@ -223,6 +233,7 @@ export async function createRecipe(input: RecipeInput): Promise<string> {
         input.source_url?.trim() || null,
         input.image_uri?.trim() || null,
         input.notes?.trim() || null,
+        normalizeTotalMinutes(input.total_minutes),
         ts,
         ts,
       ],
@@ -255,7 +266,7 @@ export async function updateRecipe(
     await db.runAsync(
       `UPDATE recipes SET
         title = ?, description = ?, servings = ?, source_url = ?,
-        image_uri = ?, notes = ?, updated_at = ?
+        image_uri = ?, notes = ?, total_minutes = ?, updated_at = ?
        WHERE id = ?`,
       [
         title,
@@ -264,6 +275,7 @@ export async function updateRecipe(
         input.source_url?.trim() || null,
         input.image_uri?.trim() || null,
         input.notes?.trim() || null,
+        normalizeTotalMinutes(input.total_minutes),
         ts,
         id,
       ],

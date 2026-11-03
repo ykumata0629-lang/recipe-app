@@ -88,6 +88,12 @@ export default function RecipeDetailScreen() {
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       <Text style={styles.title}>{recipe.title}</Text>
+      <Text style={styles.metaLine}>
+        {recipe.servings} 人分
+        {recipe.total_minutes != null && recipe.total_minutes > 0
+          ? ` · ${recipe.total_minutes} 分`
+          : ''}
+      </Text>
       {recipe.description ? (
         <Text style={styles.description}>{recipe.description}</Text>
       ) : null}
@@ -191,6 +197,7 @@ const styles = StyleSheet.create({
   content: { padding: 16, paddingBottom: 40 },
   centered: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 },
   title: { fontSize: 24, fontWeight: '800', color: '#111' },
+  metaLine: { marginTop: 6, fontSize: 14, color: '#666' },
   description: { marginTop: 8, fontSize: 15, color: '#444', lineHeight: 22 },
   actions: { flexDirection: 'row', gap: 10, marginTop: 14 },
   secondaryBtn: {
