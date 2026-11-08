@@ -2,6 +2,7 @@ import React, { createContext, useContext, useEffect, useState } from 'react';
 import { ActivityIndicator, Text, View } from 'react-native';
 
 import { getDb } from './client';
+import { purgeExpiredYoutubeData } from './recipes';
 
 type DbContextValue = { ready: boolean; error: string | null };
 
@@ -16,6 +17,7 @@ export function DatabaseProvider({ children }: { children: React.ReactNode }) {
     (async () => {
       try {
         await getDb();
+        await purgeExpiredYoutubeData(new Date());
         if (!cancelled) setReady(true);
       } catch (e) {
         if (!cancelled) {

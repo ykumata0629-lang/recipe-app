@@ -73,6 +73,51 @@ export const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 3,
+    sql: `
+      ALTER TABLE recipes ADD COLUMN api_source TEXT;
+      ALTER TABLE recipes ADD COLUMN api_video_id TEXT;
+      ALTER TABLE recipes ADD COLUMN api_channel_title TEXT;
+      ALTER TABLE recipes ADD COLUMN api_fetched_at TEXT;
+      ALTER TABLE recipes ADD COLUMN api_expires_at TEXT;
+
+      CREATE INDEX IF NOT EXISTS idx_recipes_api_expires ON recipes(api_expires_at);
+    `,
+  },
+  {
+    version: 4,
+    sql: `
+      ALTER TABLE recipes ADD COLUMN servings_unknown INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
+  {
+    version: 5,
+    sql: `
+      ALTER TABLE recipes ADD COLUMN servings_origin TEXT;
+      ALTER TABLE recipes ADD COLUMN minutes_origin TEXT;
+      ALTER TABLE recipes ADD COLUMN image_origin TEXT;
+
+      UPDATE recipes
+      SET servings_origin = 'api'
+      WHERE api_source = 'youtube'
+        AND servings_origin IS NULL
+        AND servings_unknown = 0;
+
+      UPDATE recipes
+      SET minutes_origin = 'api'
+      WHERE api_source = 'youtube'
+        AND minutes_origin IS NULL
+        AND total_minutes IS NOT NULL;
+
+      UPDATE recipes
+      SET image_origin = 'api'
+      WHERE api_source = 'youtube'
+        AND image_origin IS NULL
+        AND image_uri IS NOT NULL
+        AND length(trim(image_uri)) > 0;
+    `,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

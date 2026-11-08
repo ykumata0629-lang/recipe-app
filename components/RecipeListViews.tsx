@@ -6,7 +6,7 @@ import { md3 } from '@/constants/theme';
 import type { RecipeListItem } from '@/src/db';
 
 function formatMeta(item: RecipeListItem): string {
-  const parts: string[] = [`${item.servings}人分`];
+  const parts: string[] = [item.servings_unknown ? '人数不明' : `${item.servings}人分`];
   if (item.total_minutes != null && item.total_minutes > 0) {
     parts.push(`${item.total_minutes}分`);
   }

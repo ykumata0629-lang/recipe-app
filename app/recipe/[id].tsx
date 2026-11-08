@@ -10,8 +10,20 @@ import {
   View,
 } from 'react-native';
 
-import { getRecipe, softDeleteRecipe, type RecipeDetail } from '@/src/db';
+import {
+  clearYoutubeDerivedData,
+  getRecipe,
+  purgeExpiredYoutubeData,
+  softDeleteRecipe,
+  type RecipeDetail,
+} from '@/src/db';
 import { formatQuantity, scaleQuantity } from '@/src/lib/scale';
+import {
+  DELETE_YOUTUBE_DATA_LABEL,
+  REFRESH_YOUTUBE_LABEL,
+  YOUTUBE_ATTRIBUTION_TEXT,
+} from '@/src/shared/youtube/constants';
+import { classifyYoutubeUrl } from '@/src/shared/youtube/videoId';
 
 export default function RecipeDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -24,9 +36,10 @@ export default function RecipeDetailScreen() {
     if (!id) return;
     setLoading(true);
     try {
+      await purgeExpiredYoutubeData(new Date());
       const r = await getRecipe(id);
       setRecipe(r);
-      if (r) setServings(r.servings);
+      if (r && !r.servings_unknown) setServings(r.servings);
     } finally {
       setLoading(false);
     }
@@ -38,18 +51,49 @@ export default function RecipeDetailScreen() {
     }, [load]),
   );
 
+  const servingsUnknown = recipe?.servings_unknown === true;
   const baseServings = recipe?.servings ?? 1;
 
   const scaledIngredients = useMemo(() => {
     if (!recipe) return [];
     return recipe.ingredients.map((ing) => {
-      const q = scaleQuantity(ing.quantity, baseServings, servings);
+      const q = servingsUnknown
+        ? ing.quantity
+        : scaleQuantity(ing.quantity, baseServings, servings);
       return {
         ...ing,
         displayQty: formatQuantity(q),
       };
     });
-  }, [recipe, baseServings, servings]);
+  }, [recipe, baseServings, servings, servingsUnknown]);
+
+  const youtubeVideo =
+    recipe?.source_url != null && classifyYoutubeUrl(recipe.source_url).kind === 'video';
+  const apiDerived = recipe?.api_source === 'youtube';
+
+  const onRefetch = () => {
+    if (!recipe) return;
+    router.push({ pathname: '/recipe/import', params: { recipeId: recipe.id } });
+  };
+
+  const onClearYoutube = () => {
+    if (!recipe) return;
+    Alert.alert(
+      DELETE_YOUTUBE_DATA_LABEL,
+      'YouTubeから取得したタイトル・説明・材料・手順と、API由来の人数・時間・画像を端末から消します。自分で入れた人数・時間・画像と、メモ・出典URLは残します。',
+      [
+        { text: 'キャンセル', style: 'cancel' },
+        {
+          text: '削除',
+          style: 'destructive',
+          onPress: async () => {
+            await clearYoutubeDerivedData(recipe.id);
+            await load();
+          },
+        },
+      ],
+    );
+  };
 
   const onDelete = () => {
     if (!recipe) return;
@@ -89,7 +133,7 @@ export default function RecipeDetailScreen() {
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       <Text style={styles.title}>{recipe.title}</Text>
       <Text style={styles.metaLine}>
-        {recipe.servings} 人分
+        {servingsUnknown ? '人数不明' : `${recipe.servings} 人分`}
         {recipe.total_minutes != null && recipe.total_minutes > 0
           ? ` · ${recipe.total_minutes} 分`
           : ''}
@@ -112,24 +156,43 @@ export default function RecipeDetailScreen() {
         </Pressable>
       </View>
 
+      {youtubeVideo || apiDerived ? (
+        <View style={styles.actions}>
+          <Pressable style={styles.secondaryBtn} onPress={onRefetch}>
+            <Text style={styles.secondaryBtnText}>{REFRESH_YOUTUBE_LABEL}</Text>
+          </Pressable>
+          {apiDerived ? (
+            <Pressable style={styles.dangerBtn} onPress={onClearYoutube}>
+              <Text style={styles.dangerBtnText}>{DELETE_YOUTUBE_DATA_LABEL}</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
       <View style={styles.servingsRow}>
         <Text style={styles.sectionTitle}>人数</Text>
-        <View style={styles.stepper}>
-          <Pressable
-            style={styles.stepBtn}
-            onPress={() => setServings((s) => Math.max(1, Math.round((s - 1) * 10) / 10))}
-          >
-            <Text style={styles.stepBtnText}>−</Text>
-          </Pressable>
-          <Text style={styles.servingsValue}>{servings}</Text>
-          <Pressable
-            style={styles.stepBtn}
-            onPress={() => setServings((s) => Math.round((s + 1) * 10) / 10)}
-          >
-            <Text style={styles.stepBtnText}>＋</Text>
-          </Pressable>
-        </View>
-        <Text style={styles.baseHint}>基準: {baseServings} 人分</Text>
+        {servingsUnknown ? (
+          <Text style={styles.baseHint}>人数が未設定のため、分量はスケールしません。</Text>
+        ) : (
+          <>
+            <View style={styles.stepper}>
+              <Pressable
+                style={styles.stepBtn}
+                onPress={() => setServings((s) => Math.max(1, Math.round((s - 1) * 10) / 10))}
+              >
+                <Text style={styles.stepBtnText}>−</Text>
+              </Pressable>
+              <Text style={styles.servingsValue}>{servings}</Text>
+              <Pressable
+                style={styles.stepBtn}
+                onPress={() => setServings((s) => Math.round((s + 1) * 10) / 10)}
+              >
+                <Text style={styles.stepBtnText}>＋</Text>
+              </Pressable>
+            </View>
+            <Text style={styles.baseHint}>基準: {baseServings} 人分</Text>
+          </>
+        )}
       </View>
 
       <Text style={styles.sectionTitle}>材料</Text>
@@ -180,7 +243,19 @@ export default function RecipeDetailScreen() {
         </>
       ) : null}
 
-      {recipe.source_url ? (
+      {apiDerived ? (
+        <>
+          <Text style={[styles.sectionTitle, { marginTop: 20 }]}>{YOUTUBE_ATTRIBUTION_TEXT}</Text>
+          {recipe.api_channel_title ? (
+            <Text style={styles.notes}>{recipe.api_channel_title}</Text>
+          ) : null}
+          {recipe.source_url ? (
+            <Pressable onPress={() => Linking.openURL(recipe.source_url!)}>
+              <Text style={styles.url}>{recipe.source_url}</Text>
+            </Pressable>
+          ) : null}
+        </>
+      ) : recipe.source_url ? (
         <>
           <Text style={[styles.sectionTitle, { marginTop: 20 }]}>出典</Text>
           <Pressable onPress={() => Linking.openURL(recipe.source_url!)}>
@@ -199,7 +274,7 @@ const styles = StyleSheet.create({
   title: { fontSize: 24, fontWeight: '800', color: '#111' },
   metaLine: { marginTop: 6, fontSize: 14, color: '#666' },
   description: { marginTop: 8, fontSize: 15, color: '#444', lineHeight: 22 },
-  actions: { flexDirection: 'row', gap: 10, marginTop: 14 },
+  actions: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 14 },
   secondaryBtn: {
     paddingHorizontal: 14,
     paddingVertical: 8,

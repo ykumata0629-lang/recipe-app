@@ -1,0 +1,31 @@
+const MESSAGES: Record<string, string> = {
+  youtube_not_configured: 'YouTube APIキーが設定されていません',
+  youtube_not_found: '動画が見つかりませんでした',
+  youtube_api_error: 'YouTube APIの取得に失敗しました',
+  youtube_unsupported: 'このYouTube URLは動画として扱えません',
+  youtube_consent_required: 'YouTubeデータの取得には、このリクエストでの同意が必要です',
+  redirected_to_youtube: 'ページがYouTubeの動画へ転送されました。同意があるときだけ取得します',
+  invalid_url: 'URLの形式が正しくありません',
+  ssrf_blocked: 'このURLは安全上の理由で取得できません',
+  fetch_failed: 'ページを取得できませんでした',
+  too_large: 'ページが大きすぎます',
+  unsupported_type: '対応していないページ形式です',
+  timeout: '取得がタイムアウトしました',
+  no_recipe: 'ページからレシピを特定できませんでした',
+  rate_limited: 'リクエストが多すぎます。しばらくしてから再度お試しください',
+  invalid_json: 'リクエストの形式が正しくありません',
+  not_configured: '取り込みサーバーが設定されていません',
+  unauthorized: '認証に失敗しました',
+  method_not_allowed: 'このメソッドは使えません',
+  unsupported_media_type: 'Content-Type は application/json のみです',
+  request_too_large: 'リクエストが大きすぎます',
+};
+
+/** Static messages only — never interpolate URLs, response bodies, tokens, or the API key. */
+export function failure<C extends string>(code: C): { ok: false; code: C; message: string } {
+  return {
+    ok: false,
+    code,
+    message: MESSAGES[code] ?? '取得に失敗しました',
+  };
+}

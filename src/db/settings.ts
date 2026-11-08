@@ -1,3 +1,5 @@
+import type { YoutubeConsentChoice } from '@/src/shared/youtube/consent';
+
 import { getDb } from './client';
 import type { ListViewMode } from './types';
 
@@ -30,4 +32,42 @@ export async function getListViewMode(): Promise<ListViewMode> {
 
 export async function setListViewMode(mode: ListViewMode): Promise<void> {
   await setSetting(LIST_VIEW_KEY, mode);
+}
+
+export type YoutubeConsent = YoutubeConsentChoice;
+
+const YOUTUBE_CONSENT_KEY = 'youtube_data_api_consent';
+
+export async function getYoutubeConsent(): Promise<YoutubeConsent | null> {
+  const value = await getSetting(YOUTUBE_CONSENT_KEY);
+  if (value === 'granted' || value === 'declined') return value;
+  return null;
+}
+
+export async function setYoutubeConsent(value: YoutubeConsent): Promise<void> {
+  await setSetting(YOUTUBE_CONSENT_KEY, value);
+}
+
+/** Forget a grant or a decline so the next YouTube import asks again. */
+export async function clearYoutubeConsent(): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(`DELETE FROM settings WHERE key = ?`, [YOUTUBE_CONSENT_KEY]);
+}
+
+/** User-entered extractor token. Stored only in this device's SQLite settings. Not bundled. */
+const EXTRACTOR_TOKEN_KEY = 'extractor_device_token';
+
+export async function getExtractorToken(): Promise<string | null> {
+  const value = (await getSetting(EXTRACTOR_TOKEN_KEY))?.trim() ?? '';
+  return value ? value : null;
+}
+
+export async function setExtractorToken(token: string | null): Promise<void> {
+  const trimmed = token?.trim() ?? '';
+  if (!trimmed) {
+    const db = await getDb();
+    await db.runAsync(`DELETE FROM settings WHERE key = ?`, [EXTRACTOR_TOKEN_KEY]);
+    return;
+  }
+  await setSetting(EXTRACTOR_TOKEN_KEY, trimmed);
 }
