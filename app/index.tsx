@@ -1,7 +1,8 @@
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import { useFocusEffect, useNavigation, useRouter } from 'expo-router';
-import { useCallback, useLayoutEffect, useMemo, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
   FlatList,
   Pressable,
   ScrollView,
@@ -14,6 +15,9 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { RecipeCardItem, RecipeRowItem } from '@/components/RecipeListViews';
 import { md3 } from '@/constants/theme';
+import { restoreBackup } from '@/src/db/backup';
+import { BackupFormatError, type RestoreResult } from '@/src/lib/backup';
+import { BackupTransferError, pickBackupText, shareBackup } from '@/src/lib/backupTransfer';
 import {
   getListViewMode,
   listRecipes,
@@ -25,6 +29,16 @@ import {
   type Tag,
 } from '@/src/db';
 
+function restoreSummary(result: RestoreResult): string {
+  return [
+    `追加 ${result.added}件`,
+    `スキップ ${result.skipped}件（同じIDは上書きしません）`,
+    `無効 ${result.invalid}件`,
+    'YouTube由来の本文は含まれません。出典URLとメモから、再取得できる手動レシピとして戻します。',
+    '画像はバックアップに含まれないため、復元後の画像はありません。',
+  ].join('\n');
+}
+
 export default function RecipeListScreen() {
   const router = useRouter();
   const navigation = useNavigation();
@@ -35,6 +49,8 @@ export default function RecipeListScreen() {
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useState<ListViewMode>('card');
+  const [backupBusy, setBackupBusy] = useState(false);
+  const backupBusyRef = useRef(false);
 
   useLayoutEffect(() => {
     navigation.setOptions({
@@ -104,6 +120,64 @@ export default function RecipeListScreen() {
       load();
     }, [load]),
   );
+
+  const setBackupBusySafe = (value: boolean) => {
+    backupBusyRef.current = value;
+    setBackupBusy(value);
+  };
+
+  const onExportBackup = () => {
+    if (backupBusyRef.current) return;
+    setBackupBusySafe(true);
+    void (async () => {
+      try {
+        await shareBackup();
+      } catch (error) {
+        const message =
+          error instanceof BackupTransferError || error instanceof BackupFormatError
+            ? error.message
+            : 'バックアップを書き出せませんでした。';
+        Alert.alert('バックアップ', message);
+      } finally {
+        setBackupBusySafe(false);
+      }
+    })();
+  };
+
+  const onRestoreBackup = () => {
+    if (backupBusyRef.current) return;
+    Alert.alert(
+      'バックアップから復元',
+      '選んだファイルのレシピをこの端末に追加します。同じIDのレシピは上書きしません。20MBを超えるファイルやサイズが分からないファイルは読みません。画像は含まれません。YouTube由来の本文は戻さず、出典URLとメモだけを手動レシピにします。',
+      [
+        { text: 'キャンセル', style: 'cancel' },
+        {
+          text: '復元する',
+          onPress: () => {
+            if (backupBusyRef.current) return;
+            setBackupBusySafe(true);
+            void (async () => {
+              try {
+                const text = await pickBackupText();
+                if (text == null) return;
+                const result = await restoreBackup(text);
+                await load();
+                Alert.alert('復元しました', restoreSummary(result));
+              } catch (error) {
+                const message =
+                  error instanceof BackupFormatError || error instanceof BackupTransferError
+                    ? error.message
+                    : '復元を完了できませんでした。';
+                Alert.alert('復元できません', message);
+              } finally {
+                setBackupBusySafe(false);
+              }
+            })();
+          },
+        },
+      ],
+    );
+  };
 
   const toggleTag = (id: string) => {
     setSelectedTagIds((prev) =>
@@ -178,6 +252,33 @@ export default function RecipeListScreen() {
           );
         })}
       </ScrollView>
+
+      <View style={styles.backupRow}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="バックアップを書き出す"
+          accessibilityState={{ disabled: backupBusy }}
+          disabled={backupBusy}
+          hitSlop={8}
+          onPress={onExportBackup}
+        >
+          <Text style={[styles.backupText, backupBusy && styles.backupTextBusy]}>
+            バックアップを書き出す
+          </Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="バックアップから復元"
+          accessibilityState={{ disabled: backupBusy }}
+          disabled={backupBusy}
+          hitSlop={8}
+          onPress={onRestoreBackup}
+        >
+          <Text style={[styles.backupText, backupBusy && styles.backupTextBusy]}>
+            バックアップから復元
+          </Text>
+        </Pressable>
+      </View>
 
       {viewMode === 'card' ? (
         <FlatList
@@ -297,6 +398,22 @@ const styles = StyleSheet.create({
   },
   chipTextSelected: {
     color: md3.onPrimaryContainer,
+  },
+  backupRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 16,
+    paddingHorizontal: 16,
+    paddingBottom: 8,
+  },
+  backupText: {
+    color: md3.primary,
+    fontSize: 13,
+    fontWeight: '600',
+    textDecorationLine: 'underline',
+  },
+  backupTextBusy: {
+    opacity: 0.4,
   },
   cardList: {
     paddingHorizontal: 12,

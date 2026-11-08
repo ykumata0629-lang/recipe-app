@@ -24,6 +24,10 @@ import {
 import { requestExtraction } from '@/src/lib/extractorClient';
 import { putImportSession } from '@/src/lib/importDraftStore';
 import {
+  ExtractorTokenSaveError,
+  persistExtractorToken,
+} from '@/src/lib/importToken';
+import {
   decideImportAttempt,
   outcomeOfConsentAction,
   type ImportOutcome,
@@ -112,15 +116,26 @@ export default function ImportScreen() {
         extract: async (pageUrl, options) => {
           if (!fetching) {
             fetching = true;
-            await setExtractorToken(token.trim() || null);
+            const saved = await persistExtractorToken(token.trim() || null, setExtractorToken);
+            if (!saved.ok) {
+              setNotice(saved.notice);
+              throw new ExtractorTokenSaveError();
+            }
             setBusy(true);
           }
           return requestExtraction(pageUrl, options);
         },
       });
       applyOutcome(outcome);
+    } catch (error) {
+      if (error instanceof ExtractorTokenSaveError) {
+        setNotice(error.message);
+        Alert.alert('トークンを保存できません', error.message);
+        return;
+      }
+      throw error;
     } finally {
-      if (fetching) setBusy(false);
+      setBusy(false);
     }
   };
 
@@ -147,7 +162,7 @@ export default function ImportScreen() {
 
         <Text style={styles.label}>取り込みトークン（この端末のみ）</Text>
         <Text style={styles.hint}>
-          アプリにはトークンを同梱しません。空のときはサーバーへ接続せず、URLだけのフォームを開きます。サーバー側で EXTRACTOR_ENABLED=1 とトークンの SHA-256 が設定されるまで、取り込みは使えません。
+          アプリにはトークンを同梱しません。空のときはサーバーへ接続せず、URLだけのフォームを開きます。トークンはこの端末の安全な領域に保存し、バックアップには含めません。別のインストールでは入れ直してください。サーバー側で EXTRACTOR_ENABLED=1 とトークンの SHA-256 が設定されるまで、取り込みは使えません。
         </Text>
         <TextInput
           style={styles.input}
@@ -158,7 +173,11 @@ export default function ImportScreen() {
           autoCorrect={false}
           secureTextEntry
           onEndEditing={() => {
-            void setExtractorToken(token.trim() || null);
+            void persistExtractorToken(token.trim() || null, setExtractorToken).then((saved) => {
+              if (saved.ok) return;
+              setNotice(saved.notice);
+              Alert.alert('トークンを保存できません', saved.notice);
+            });
           }}
         />
 

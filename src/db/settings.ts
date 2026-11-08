@@ -1,3 +1,4 @@
+import { secureDelete, secureGet, secureSet } from '@/src/lib/secureStore';
 import type { YoutubeConsentChoice } from '@/src/shared/youtube/consent';
 
 import { getDb } from './client';
@@ -54,20 +55,111 @@ export async function clearYoutubeConsent(): Promise<void> {
   await db.runAsync(`DELETE FROM settings WHERE key = ?`, [YOUTUBE_CONSENT_KEY]);
 }
 
-/** User-entered extractor token. Stored only in this device's SQLite settings. Not bundled. */
-const EXTRACTOR_TOKEN_KEY = 'extractor_device_token';
+/**
+ * Legacy SQLite key. Read only to migrate an existing install into SecureStore.
+ * New writes do not keep the token here.
+ */
+const EXTRACTOR_TOKEN_SQLITE_KEY = 'extractor_device_token';
 
-export async function getExtractorToken(): Promise<string | null> {
-  const value = (await getSetting(EXTRACTOR_TOKEN_KEY))?.trim() ?? '';
-  return value ? value : null;
+/** SecureStore key. Keys may contain alphanumeric characters, ".", "-", and "_". */
+const EXTRACTOR_TOKEN_SECURE_KEY = 'extractor_token';
+
+function normalizeToken(value: string | null | undefined): string | null {
+  const trimmed = value?.trim() ?? '';
+  return trimmed ? trimmed : null;
 }
 
+async function readSqliteExtractorToken(): Promise<string | null> {
+  return normalizeToken(await getSetting(EXTRACTOR_TOKEN_SQLITE_KEY));
+}
+
+async function deleteSqliteExtractorToken(): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(`DELETE FROM settings WHERE key = ?`, [EXTRACTOR_TOKEN_SQLITE_KEY]);
+}
+
+/**
+ * Drop a SecureStore value that does not match SQLite.
+ * Returns true only when a follow-up read shows it is gone.
+ * A failed delete must not be treated as success.
+ */
+async function removeUnverifiedSecure(): Promise<boolean> {
+  try {
+    await secureDelete(EXTRACTOR_TOKEN_SECURE_KEY);
+  } catch {
+    return false;
+  }
+  try {
+    return normalizeToken(await secureGet(EXTRACTOR_TOKEN_SECURE_KEY)) == null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * User-entered extractor token. Stored in SecureStore on this device. Not bundled.
+ * Never log the token. On first read, copy a legacy SQLite value into SecureStore,
+ * read it back, and delete the SQLite row only when the copy matches.
+ * If SecureStore and SQLite disagree, the SecureStore value is unverified:
+ * try to delete it, and always return the SQLite value. A failed delete leaves
+ * SQLite in place and must not return the SecureStore value on this read or the next.
+ */
+export async function getExtractorToken(): Promise<string | null> {
+  let secureValue: string | null = null;
+  let secureReadable = true;
+  try {
+    secureValue = normalizeToken(await secureGet(EXTRACTOR_TOKEN_SECURE_KEY));
+  } catch {
+    secureReadable = false;
+  }
+  const legacy = await readSqliteExtractorToken();
+  if (!secureReadable) return legacy;
+
+  if (secureValue && legacy && secureValue !== legacy) {
+    await removeUnverifiedSecure();
+    return legacy;
+  }
+
+  if (secureValue && legacy && secureValue === legacy) {
+    try {
+      await deleteSqliteExtractorToken();
+    } catch {
+      // SecureStore holds a verified copy. Keeping the SQLite row still works.
+    }
+    return secureValue;
+  }
+
+  if (secureValue) return secureValue;
+  if (!legacy) return null;
+
+  let readBack: string | null = null;
+  try {
+    await secureSet(EXTRACTOR_TOKEN_SECURE_KEY, legacy);
+    readBack = normalizeToken(await secureGet(EXTRACTOR_TOKEN_SECURE_KEY));
+  } catch {
+    return legacy;
+  }
+  if (readBack !== legacy) {
+    await removeUnverifiedSecure();
+    return legacy;
+  }
+
+  try {
+    await deleteSqliteExtractorToken();
+  } catch {
+    // SecureStore holds a verified copy. Keeping the SQLite row still works.
+  }
+  return legacy;
+}
+
+/** Writes SecureStore and deletes any SQLite copy. Null or blank clears both. */
 export async function setExtractorToken(token: string | null): Promise<void> {
-  const trimmed = token?.trim() ?? '';
+  const trimmed = normalizeToken(token);
   if (!trimmed) {
-    const db = await getDb();
-    await db.runAsync(`DELETE FROM settings WHERE key = ?`, [EXTRACTOR_TOKEN_KEY]);
+    await secureDelete(EXTRACTOR_TOKEN_SECURE_KEY);
+    await deleteSqliteExtractorToken();
     return;
   }
-  await setSetting(EXTRACTOR_TOKEN_KEY, trimmed);
+  await secureSet(EXTRACTOR_TOKEN_SECURE_KEY, trimmed);
+  await deleteSqliteExtractorToken();
 }
