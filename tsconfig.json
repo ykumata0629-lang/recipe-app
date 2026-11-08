@@ -16,6 +16,7 @@
   ],
   "exclude": [
     "**/node_modules",
+    "services/extractor",
     "**/__tests__/**",
     "**/*.test.ts",
     "**/*.test.tsx",

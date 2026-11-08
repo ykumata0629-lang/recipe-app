@@ -1,5 +1,5 @@
 import { useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
-import { useEffect, useLayoutEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
   Pressable,
@@ -13,12 +13,21 @@ import {
 import {
   createRecipe,
   getRecipe,
+  purgeExpiredYoutubeData,
   updateRecipe,
   type IngredientInput,
   type StepInput,
+  type YoutubeApiColumns,
 } from '@/src/db';
+import { originAfterEdit } from '@/src/lib/fieldOrigin';
+import { clearImportSession, readImportSession } from '@/src/lib/importDraftStore';
+import type { ParsedIngredient } from '@/src/shared/parse/ingredientLine';
+import { commitDecimalQuantity, parseDecimalQuantity } from '@/src/shared/parse/quantity';
+import type { FieldOrigin } from '@/src/shared/youtube/derivedFields';
+import { provenanceToApiColumns } from '@/src/shared/youtube/provenance';
+import { mergeRefreshedDraft, type RefreshMerged } from '@/src/shared/youtube/refresh';
 
-type IngRow = IngredientInput & { key: string };
+type IngRow = IngredientInput & { key: string; quantityText: string };
 type StepRow = StepInput & { key: string };
 
 let keySeq = 0;
@@ -27,85 +36,209 @@ function nextKey(prefix: string): string {
   return `${prefix}-${keySeq}`;
 }
 
+function firstParam(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function blankIngredient(): IngRow {
+  return { key: nextKey('ing'), name: '', quantity: null, quantityText: '', unit: '', note: '' };
+}
+
+function blankStep(): StepRow {
+  return { key: nextKey('step'), text: '' };
+}
+
+function toIngRows(items: ParsedIngredient[]): IngRow[] {
+  if (items.length === 0) return [blankIngredient()];
+  return items.map((item) => ({
+    key: nextKey('ing'),
+    name: item.name,
+    quantity: item.quantity,
+    quantityText: item.quantity == null ? '' : String(item.quantity),
+    unit: item.unit ?? '',
+    note: item.quantity == null ? item.raw : (item.note ?? ''),
+  }));
+}
+
+function toStepRows(items: { text: string }[]): StepRow[] {
+  if (items.length === 0) return [blankStep()];
+  return items.map((item) => ({ key: nextKey('step'), text: item.text }));
+}
+
 export default function RecipeEditScreen() {
-  const { id } = useLocalSearchParams<{ id?: string }>();
+  const params = useLocalSearchParams<{ id?: string; draftId?: string }>();
+  const id = firstParam(params.id);
+  const draftId = firstParam(params.draftId);
   const isEdit = Boolean(id);
   const router = useRouter();
   const navigation = useNavigation();
 
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [servings, setServings] = useState('2');
+  const [servings, setServings] = useState('');
+  const [servingsUnknown, setServingsUnknown] = useState(true);
+  const [servingsOrigin, setServingsOrigin] = useState<FieldOrigin>(null);
   const [totalMinutes, setTotalMinutes] = useState('');
+  const [minutesOrigin, setMinutesOrigin] = useState<FieldOrigin>(null);
+  const [imageOrigin, setImageOrigin] = useState<FieldOrigin>(null);
   const [sourceUrl, setSourceUrl] = useState('');
   const [notes, setNotes] = useState('');
   const [tagsText, setTagsText] = useState('');
-  const [ingredients, setIngredients] = useState<IngRow[]>([
-    { key: nextKey('ing'), name: '', quantity: null, unit: '', note: '' },
-  ]);
-  const [steps, setSteps] = useState<StepRow[]>([
-    { key: nextKey('step'), text: '' },
-  ]);
+  const [imageUri, setImageUri] = useState<string | null>(null);
+  const [ingredients, setIngredients] = useState<IngRow[]>([blankIngredient()]);
+  const [steps, setSteps] = useState<StepRow[]>([blankStep()]);
+  const [api, setApi] = useState<YoutubeApiColumns | null | undefined>(undefined);
   const [saving, setSaving] = useState(false);
-  const [loaded, setLoaded] = useState(!isEdit);
+  const [loaded, setLoaded] = useState(false);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     navigation.setOptions({
       title: isEdit ? 'レシピ編集' : 'レシピ追加',
     });
   }, [navigation, isEdit]);
 
   useEffect(() => {
-    if (!id) return;
+    if (!draftId) return;
+    const nav = navigation as unknown as {
+      addListener: (type: 'beforeRemove', callback: () => void) => () => void;
+    };
+    return nav.addListener('beforeRemove', () => {
+      clearImportSession(draftId);
+    });
+  }, [navigation, draftId]);
+
+  const applyMerged = useCallback((merged: RefreshMerged) => {
+    setTitle(merged.title);
+    setDescription(merged.description ?? '');
+    setServingsUnknown(merged.servingsUnknown);
+    setServings(merged.servingsUnknown || merged.servings == null ? '' : String(merged.servings));
+    setServingsOrigin(merged.servingsOrigin);
+    setTotalMinutes(
+      merged.totalMinutes != null && merged.totalMinutes > 0 ? String(merged.totalMinutes) : '',
+    );
+    setMinutesOrigin(merged.minutesOrigin);
+    setImageUri(merged.imageUri);
+    setImageOrigin(merged.imageOrigin);
+    setNotes(merged.notes ?? '');
+    setSourceUrl(merged.sourceUrl);
+    setIngredients(toIngRows(merged.ingredients));
+    setSteps(toStepRows(merged.steps));
+    setApi(merged.provenance ? provenanceToApiColumns(merged.provenance) : null);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
     (async () => {
-      const r = await getRecipe(id);
-      if (!r) {
-        Alert.alert('エラー', 'レシピが見つかりません');
-        router.back();
-        return;
+      await purgeExpiredYoutubeData(new Date());
+      if (cancelled) return;
+      let recipe: Awaited<ReturnType<typeof getRecipe>> = null;
+      if (id) {
+        recipe = await getRecipe(id);
+        if (cancelled) return;
+        if (!recipe) {
+          Alert.alert('エラー', 'レシピが見つかりません');
+          router.back();
+          return;
+        }
       }
-      setTitle(r.title);
-      setDescription(r.description ?? '');
-      setServings(String(r.servings));
-      setTotalMinutes(
-        r.total_minutes != null && r.total_minutes > 0
-          ? String(r.total_minutes)
-          : '',
-      );
-      setSourceUrl(r.source_url ?? '');
-      setNotes(r.notes ?? '');
-      setTagsText(r.tags.map((t) => t.name).join(', '));
-      setIngredients(
-        r.ingredients.length
-          ? r.ingredients.map((i) => ({
-              key: nextKey('ing'),
-              name: i.name,
-              quantity: i.quantity,
-              unit: i.unit ?? '',
-              note: i.note ?? '',
-            }))
-          : [{ key: nextKey('ing'), name: '', quantity: null, unit: '', note: '' }],
-      );
-      setSteps(
-        r.steps.length
-          ? r.steps.map((s) => ({ key: nextKey('step'), text: s.text }))
-          : [{ key: nextKey('step'), text: '' }],
-      );
-      setLoaded(true);
+
+      const session = draftId ? readImportSession(draftId) : null;
+      const incoming = session && session.kind !== 'url-only' ? session.drafts[0] : null;
+      if (incoming) {
+        applyMerged(
+          mergeRefreshedDraft(
+            recipe
+              ? {
+                  servings: recipe.servings,
+                  servingsUnknown: recipe.servings_unknown,
+                  servingsOrigin: recipe.servings_origin,
+                  totalMinutes: recipe.total_minutes,
+                  minutesOrigin: recipe.minutes_origin,
+                  imageUri: recipe.image_uri,
+                  imageOrigin: recipe.image_origin,
+                  notes: recipe.notes,
+                  apiSourced: recipe.api_source != null && recipe.api_source !== '',
+                }
+              : null,
+            incoming,
+          ),
+        );
+        if (recipe) setTagsText(recipe.tags.map((tag) => tag.name).join(', '));
+        setImportNotice(session?.notice ?? null);
+      } else if (recipe) {
+        setTitle(recipe.title);
+        setDescription(recipe.description ?? '');
+        setServingsUnknown(recipe.servings_unknown);
+        setServings(recipe.servings_unknown ? '' : String(recipe.servings));
+        setServingsOrigin(recipe.servings_origin);
+        setTotalMinutes(
+          recipe.total_minutes != null && recipe.total_minutes > 0
+            ? String(recipe.total_minutes)
+            : '',
+        );
+        setMinutesOrigin(recipe.minutes_origin);
+        setSourceUrl(recipe.source_url ?? '');
+        setNotes(recipe.notes ?? '');
+        setImageUri(recipe.image_uri);
+        setImageOrigin(recipe.image_origin);
+        setTagsText(recipe.tags.map((tag) => tag.name).join(', '));
+        setIngredients(
+          recipe.ingredients.length
+            ? recipe.ingredients.map((item) => ({
+                key: nextKey('ing'),
+                name: item.name,
+                quantity: item.quantity,
+                quantityText: item.quantity == null ? '' : String(item.quantity),
+                unit: item.unit ?? '',
+                note: item.note ?? '',
+              }))
+            : [blankIngredient()],
+        );
+        setSteps(
+          recipe.steps.length
+            ? recipe.steps.map((step) => ({ key: nextKey('step'), text: step.text }))
+            : [blankStep()],
+        );
+        setApi(
+          recipe.api_source === 'youtube' &&
+            recipe.api_video_id &&
+            recipe.api_fetched_at &&
+            recipe.api_expires_at
+            ? {
+                api_source: 'youtube',
+                api_video_id: recipe.api_video_id,
+                api_channel_title: recipe.api_channel_title ?? '',
+                api_fetched_at: recipe.api_fetched_at,
+                api_expires_at: recipe.api_expires_at,
+              }
+            : null,
+        );
+      }
+
+      if (session && !incoming) {
+        if (session.kind === 'url-only') {
+          setSourceUrl(session.sourceUrl);
+          setImportNotice(session.notice);
+        } else {
+          setImportNotice(
+            '取り込み用の下書きが見つかりません。もう一度URLから取り込んでください。',
+          );
+        }
+      } else if (draftId && !session) {
+        setImportNotice(
+          '取り込み用の下書きが見つかりません。もう一度URLから取り込んでください。',
+        );
+      }
+      if (!cancelled) setLoaded(true);
     })();
-  }, [id, router]);
+    return () => {
+      cancelled = true;
+    };
+  }, [id, draftId, router, applyMerged]);
 
   const updateIng = (key: string, patch: Partial<IngRow>) => {
-    setIngredients((rows) =>
-      rows.map((r) => (r.key === key ? { ...r, ...patch } : r)),
-    );
-  };
-
-  const parseQty = (raw: string): number | null => {
-    const t = raw.trim();
-    if (!t) return null;
-    const n = Number(t.replace(',', '.'));
-    return Number.isFinite(n) ? n : null;
+    setIngredients((rows) => rows.map((row) => (row.key === key ? { ...row, ...patch } : row)));
   };
 
   const onSave = async () => {
@@ -113,10 +246,38 @@ export default function RecipeEditScreen() {
       Alert.alert('入力エラー', 'タイトルを入力してください');
       return;
     }
-    const servingsNum = Number(servings);
-    if (!Number.isFinite(servingsNum) || servingsNum <= 0) {
-      Alert.alert('入力エラー', '人数は正の数で入力してください');
-      return;
+    const servingsText = servings.trim();
+    const unknown = servingsText === '';
+    let servingsNum = 1;
+    if (!unknown) {
+      const parsedServings = parseDecimalQuantity(servingsText);
+      if (parsedServings == null) {
+        Alert.alert(
+          '入力エラー',
+          '人数は 1 や 1.5 のような正の数で入力してください。不明なときは空欄にします。',
+        );
+        return;
+      }
+      servingsNum = parsedServings;
+    }
+    const servingsOriginToSave = originAfterEdit(servingsOrigin, !unknown, api != null);
+    const parsedIngredients: IngredientInput[] = [];
+    for (const item of ingredients) {
+      if (!item.name.trim()) continue;
+      const qty = commitDecimalQuantity(item.quantityText);
+      if (!qty.ok) {
+        Alert.alert(
+          '入力エラー',
+          '分量は 0.5 や 1.5 のような正の数で入力してください。空欄は不明です。',
+        );
+        return;
+      }
+      parsedIngredients.push({
+        name: item.name,
+        quantity: qty.value,
+        unit: item.unit || null,
+        note: item.note?.trim() ? item.note : null,
+      });
     }
     const minutesRaw = totalMinutes.trim();
     let totalMinutesNum: number | null = null;
@@ -133,36 +294,35 @@ export default function RecipeEditScreen() {
       title,
       description: description || null,
       servings: servingsNum,
+      servings_unknown: unknown,
+      servings_origin: servingsOriginToSave,
       total_minutes: totalMinutesNum,
+      minutes_origin: originAfterEdit(minutesOrigin, totalMinutesNum != null, api != null),
       source_url: sourceUrl || null,
       notes: notes || null,
-      image_uri: null as string | null,
-      ingredients: ingredients
-        .filter((i) => i.name.trim())
-        .map((i) => ({
-          name: i.name,
-          quantity: i.quantity ?? null,
-          unit: i.unit || null,
-          note: i.note || null,
-        })),
-      steps: steps.filter((s) => s.text.trim()).map((s) => ({ text: s.text })),
+      image_uri: imageUri,
+      image_origin: originAfterEdit(imageOrigin, Boolean(imageUri?.trim()), api != null),
+      api,
+      ingredients: parsedIngredients,
+      steps: steps.filter((step) => step.text.trim()).map((step) => ({ text: step.text })),
       tags: tagsText
         .split(/[,、]/)
-        .map((t) => t.trim())
+        .map((tag) => tag.trim())
         .filter(Boolean),
     };
 
     setSaving(true);
     try {
+      if (draftId) clearImportSession(draftId);
       if (isEdit && id) {
         await updateRecipe(id, payload);
         router.back();
       } else {
-        const newId = await createRecipe(payload);
-        router.replace(`/recipe/${newId}`);
+        const created = await createRecipe(payload);
+        router.replace(`/recipe/${created}`);
       }
-    } catch (e) {
-      Alert.alert('保存エラー', e instanceof Error ? e.message : String(e));
+    } catch (error) {
+      Alert.alert('保存エラー', error instanceof Error ? error.message : String(error));
     } finally {
       setSaving(false);
     }
@@ -182,6 +342,20 @@ export default function RecipeEditScreen() {
       contentContainerStyle={styles.content}
       keyboardShouldPersistTaps="handled"
     >
+      {importNotice ? <Text style={styles.notice}>{importNotice}</Text> : null}
+      {imageUri ? <Text style={styles.hint}>登録済みの画像を保持します。</Text> : null}
+
+      <Text style={styles.label}>出典 URL</Text>
+      <Text style={styles.hint}>取得は一覧の「URLから取り込む」だけが行います。</Text>
+      <TextInput
+        style={styles.input}
+        value={sourceUrl}
+        onChangeText={setSourceUrl}
+        placeholder="https://..."
+        autoCapitalize="none"
+        keyboardType="url"
+      />
+
       <Text style={styles.label}>タイトル *</Text>
       <TextInput
         style={styles.input}
@@ -190,20 +364,29 @@ export default function RecipeEditScreen() {
         placeholder="例: カレーライス"
       />
 
-      <Text style={styles.label}>人数（基準） *</Text>
+      <Text style={styles.label}>人数（空欄は不明）</Text>
       <TextInput
         style={styles.input}
         value={servings}
-        onChangeText={setServings}
+        onChangeText={(value) => {
+          setServings(value);
+          const hasValue = value.trim() !== '';
+          setServingsUnknown(!hasValue);
+          setServingsOrigin((current) => originAfterEdit(current, hasValue, api != null));
+        }}
         keyboardType="decimal-pad"
-        placeholder="2"
+        placeholder="不明なときは空欄"
       />
+      {servingsUnknown ? <Text style={styles.hint}>人数不明のまま保存します。</Text> : null}
 
       <Text style={styles.label}>調理時間（分）</Text>
       <TextInput
         style={styles.input}
         value={totalMinutes}
-        onChangeText={setTotalMinutes}
+        onChangeText={(value) => {
+          setTotalMinutes(value);
+          setMinutesOrigin((current) => originAfterEdit(current, value.trim() !== '', api != null));
+        }}
         keyboardType="number-pad"
         placeholder="例: 30"
       />
@@ -223,30 +406,34 @@ export default function RecipeEditScreen() {
           <View style={styles.ingRow}>
             <TextInput
               style={[styles.input, styles.qty]}
-              value={ing.quantity == null ? '' : String(ing.quantity)}
-              onChangeText={(t) => updateIng(ing.key, { quantity: parseQty(t) })}
+              value={ing.quantityText}
+              onChangeText={(value) => updateIng(ing.key, { quantityText: value })}
               placeholder="量"
               keyboardType="decimal-pad"
             />
             <TextInput
               style={[styles.input, styles.unit]}
               value={ing.unit ?? ''}
-              onChangeText={(t) => updateIng(ing.key, { unit: t })}
+              onChangeText={(value) => updateIng(ing.key, { unit: value })}
               placeholder="単位"
             />
             <TextInput
               style={[styles.input, styles.name]}
               value={ing.name}
-              onChangeText={(t) => updateIng(ing.key, { name: t })}
+              onChangeText={(value) => updateIng(ing.key, { name: value })}
               placeholder="材料名"
             />
           </View>
+          <TextInput
+            style={styles.input}
+            value={ing.note ?? ''}
+            onChangeText={(value) => updateIng(ing.key, { note: value })}
+            placeholder="メモ（分量不明のときは元の行）"
+          />
           <Pressable
             onPress={() =>
               setIngredients((rows) =>
-                rows.length <= 1
-                  ? rows
-                  : rows.filter((r) => r.key !== ing.key),
+                rows.length <= 1 ? rows : rows.filter((row) => row.key !== ing.key),
               )
             }
           >
@@ -256,12 +443,7 @@ export default function RecipeEditScreen() {
       ))}
       <Pressable
         style={styles.addRow}
-        onPress={() =>
-          setIngredients((rows) => [
-            ...rows,
-            { key: nextKey('ing'), name: '', quantity: null, unit: '', note: '' },
-          ])
-        }
+        onPress={() => setIngredients((rows) => [...rows, blankIngredient()])}
       >
         <Text style={styles.addRowText}>＋ 材料を追加</Text>
       </Pressable>
@@ -273,9 +455,9 @@ export default function RecipeEditScreen() {
           <TextInput
             style={[styles.input, styles.stepInput, styles.multiline]}
             value={step.text}
-            onChangeText={(t) =>
+            onChangeText={(value) =>
               setSteps((rows) =>
-                rows.map((r) => (r.key === step.key ? { ...r, text: t } : r)),
+                rows.map((row) => (row.key === step.key ? { ...row, text: value } : row)),
               )
             }
             multiline
@@ -284,9 +466,7 @@ export default function RecipeEditScreen() {
           <Pressable
             onPress={() =>
               setSteps((rows) =>
-                rows.length <= 1
-                  ? rows
-                  : rows.filter((r) => r.key !== step.key),
+                rows.length <= 1 ? rows : rows.filter((row) => row.key !== step.key),
               )
             }
           >
@@ -294,12 +474,7 @@ export default function RecipeEditScreen() {
           </Pressable>
         </View>
       ))}
-      <Pressable
-        style={styles.addRow}
-        onPress={() =>
-          setSteps((rows) => [...rows, { key: nextKey('step'), text: '' }])
-        }
-      >
+      <Pressable style={styles.addRow} onPress={() => setSteps((rows) => [...rows, blankStep()])}>
         <Text style={styles.addRowText}>＋ 手順を追加</Text>
       </Pressable>
 
@@ -311,17 +486,10 @@ export default function RecipeEditScreen() {
         placeholder="例: 和食, 簡単, 豚肉"
       />
 
-      <Text style={styles.label}>出典 URL</Text>
-      <TextInput
-        style={styles.input}
-        value={sourceUrl}
-        onChangeText={setSourceUrl}
-        placeholder="https://..."
-        autoCapitalize="none"
-        keyboardType="url"
-      />
-
       <Text style={styles.label}>メモ</Text>
+      <Text style={styles.hint}>
+        メモはあなたが書いた内容として残り、YouTubeデータの期限切れでは消えません。
+      </Text>
       <TextInput
         style={[styles.input, styles.multiline]}
         value={notes}
@@ -332,10 +500,19 @@ export default function RecipeEditScreen() {
 
       <Pressable
         style={[styles.saveBtn, saving && { opacity: 0.6 }]}
-        onPress={onSave}
+        onPress={() => void onSave()}
         disabled={saving}
       >
         <Text style={styles.saveBtnText}>{saving ? '保存中…' : '保存'}</Text>
+      </Pressable>
+      <Pressable
+        style={styles.cancelBtn}
+        onPress={() => {
+          if (draftId) clearImportSession(draftId);
+          router.back();
+        }}
+      >
+        <Text style={styles.cancelText}>キャンセル</Text>
       </Pressable>
     </ScrollView>
   );
@@ -352,6 +529,7 @@ const styles = StyleSheet.create({
     marginTop: 14,
     marginBottom: 6,
   },
+  hint: { fontSize: 12, color: '#777', marginBottom: 6 },
   input: {
     borderWidth: 1,
     borderColor: '#ddd',
@@ -362,7 +540,15 @@ const styles = StyleSheet.create({
     backgroundColor: '#fafafa',
   },
   multiline: { minHeight: 72, textAlignVertical: 'top' },
-  ingBlock: { marginBottom: 8 },
+  notice: {
+    marginTop: 8,
+    backgroundColor: '#fff6e8',
+    color: '#6a4b00',
+    padding: 10,
+    borderRadius: 8,
+    lineHeight: 20,
+  },
+  ingBlock: { marginBottom: 8, gap: 6 },
   ingRow: { flexDirection: 'row', gap: 6 },
   qty: { width: 64 },
   unit: { width: 64 },
@@ -381,4 +567,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   saveBtnText: { color: '#fff', fontSize: 16, fontWeight: '700' },
+  cancelBtn: { marginTop: 12, alignItems: 'center', paddingVertical: 10 },
+  cancelText: { color: '#666', fontWeight: '600' },
 });

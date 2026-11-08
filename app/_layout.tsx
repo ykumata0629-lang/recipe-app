@@ -29,6 +29,10 @@ export default function RootLayout() {
         <Stack.Screen name="index" options={{ title: 'レシピ' }} />
         <Stack.Screen name="recipe/[id]" options={{ title: 'レシピ詳細' }} />
         <Stack.Screen
+          name="recipe/import"
+          options={{ title: 'URLから取り込む', presentation: 'modal' }}
+        />
+        <Stack.Screen
           name="recipe/edit"
           options={{ title: 'レシピ編集', presentation: 'modal' }}
         />

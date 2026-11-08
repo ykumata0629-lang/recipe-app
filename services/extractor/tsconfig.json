@@ -1,0 +1,18 @@
+{
+  "//": "Deploy/build config used by Vercel (@vercel/node) and `npm run build`. CommonJS output (package.json has no \"type\": \"module\"), Node 22.",
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "lib": ["ES2022"],
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "types": ["node"],
+    "rootDir": ".",
+    "outDir": "dist"
+  },
+  "include": ["src/**/*.ts", "api/**/*.ts", "shared-generated/**/*.ts"],
+  "exclude": ["dist", "node_modules", "**/*.test.ts", "**/*.test.tsx"]
+}

@@ -1,0 +1,123 @@
+# レシピ取り込みサーバー
+
+アプリとは別のプロセスです。一般ページの schema.org Recipe（JSON-LD）と、YouTube 動画の **YouTube Data API v3** `videos.list`（`part=snippet`）だけを扱います。YouTube の HTML、oEmbed、字幕、音声、有料 AI は使いません。
+
+**このディレクトリはデプロイしていません。** Vercel 用の入口 `api/extract.ts` は置いてありますが、プロジェクトは作っておらず、公開 URL はありません。すべての URL や YouTube が自動でレシピになるわけではありません。JSON-LD が無いページは `no_recipe` です。YouTube は API キーが無いと取得しません。
+
+## 有効化（既定は停止）
+
+次の両方が無いと、`POST /extract` は **503** `not_configured` です。
+
+- `EXTRACTOR_ENABLED` が文字列の `1`
+- `EXTRACTOR_TOKEN_SHA256_LIST` が、受け付けるトークンの SHA-256 十六進（64文字）をカンマ区切りにしたもの
+
+リクエストは `Authorization: Bearer <トークン>` が必要です。トークンそのものは環境変数に置きません。比較は SHA-256 の定数時間比較です。トークンが無い、または一致しないときは **401** です。
+
+アプリのバンドルにトークンはありません。利用者が取り込み画面で入力し、その端末の SQLite にだけ保存します。空のときはアプリは通信しません。
+
+## API キー（別作業・未設定）
+
+YouTube のキー発行と配置は、このリポジトリの作業範囲外です。置く場所はサーバーの環境変数 `YOUTUBE_API_KEY` だけです。未設定のときは動画 URL に対して次を返します。
+
+```json
+{ "ok": false, "code": "youtube_not_configured", "message": "YouTube APIキーが設定されていません" }
+```
+
+呼び出しは固定の `https://www.googleapis.com/youtube/v3/videos` です。利用者の URL をホストに使いません。ログには API キー、リクエスト URL、クエリ、ボディ、トークンを出しません。
+
+無料枠の既定値は 1 日 10,000 ユニットです。`videos.list` は 1 回につき 1 ユニットです。キーは未設定なので、この枠は使っていません。
+
+## 起動（ローカルだけ）
+
+リポジトリのルートで、有効化するとき:
+
+```bash
+EXTRACTOR_ENABLED=1 EXTRACTOR_TOKEN_SHA256_LIST=<64桁のhex> YOUTUBE_API_KEY=... PORT=8787 npm run extractor
+```
+
+`npm run extractor` は `node services/extractor/start.cjs` です。追加の依存パッケージはありません。キーがまだ無いときは `YOUTUBE_API_KEY` を付けずに起動できます。YouTube 以外の JSON-LD は、上の有効化が済んでいるときだけ動きます。
+
+アプリ側の `EXPO_PUBLIC_EXTRACTOR_URL`（例: `http://192.168.1.10:8787`）は接続先であって秘密ではありません。
+
+- `POST /extract` … `Content-Type: application/json`、本文は 4KB まで。本文は `{ "url": "https://..." }`。YouTube Data API を使うときは、その URL 自体が動画 URL であり、かつ `youtubeConsent` が真偽値の `true` である必要があります（例: `{ "url": "https://www.youtube.com/watch?v=...", "youtubeConsent": true }`）。文字列の `"true"` は同意になりません。同意が無い動画 URL は API を呼ばず `youtube_consent_required` です。一般 URL の取得が YouTube へ転送されたときは API を呼ばず `{ "ok": false, "code": "redirected_to_youtube", "videoUrl": "https://www.youtube.com/watch?v=..." }` を返します。同意があっても、元の URL が動画 URL でなければ API は呼びません。アプリはそこで同意を取り、同意したときだけ動画 URL で送り直します。
+- それ以外のメソッドは 405、JSON 以外は 415、大きすぎる本文は 413
+- `GET /health` … `{ "ok": true }` だけ。キーやトークンの有無は返しません
+- すべての応答に `Cache-Control: no-store`
+
+成功時は `{ "ok": true, "drafts": [ ... ] }` です。JSON-LD が複数あれば配列のまま返し、材料や手順はまとめません。YouTube は要素が1つの配列です。
+
+`api/extract.ts` は同じ処理を `export default function handler(req, res)` で出します。型は `node:http` です。`@vercel` のパッケージは使いません。
+
+## レート制限
+
+IP ごとの制限はプロセス内の Map です。**インスタンスごとのベストエフォートであり、全体の制限ではありません。** 再起動や別のサーバーレス実体では共有されません。ユーザー単位で残る制限にするには外部ストア（例: Vercel Marketplace の Upstash Redis 無料プラン）が要ります。そのストアは作っておらず、接続もしていません。
+
+## YouTube データの扱い
+
+- 動画 ID は `watch?v=`、`youtu.be/<id>`、`/shorts/`、`/embed/`、`/live/` のみ。ID は `[A-Za-z0-9_-]{11}`。許可ホストは `youtube.com`、`www.youtube.com`、`m.youtube.com`、`youtu.be` だけです。`music.youtube.com` と `youtube-nocookie.com` は対象外です。
+- 偽ホストは動画 ID にしません。YouTube 所有ホストの HTML は取得しません。
+- 説明文は見出し（材料 / 【材料】 / Ingredients、作り方 / 手順 / Steps / Instructions / How to make）があるときだけ材料と手順に分けます。見出しが無ければ空です。
+- アプリは取得前に同意を取り、端末へ最大 30 日保存します。期限後はオフラインのまま自動削除します。メモと出典 URL は残します。再取得と削除は利用者の明示操作です。
+- 字幕・キャプション、音声、文字起こしは取りません。
+
+## 一般 URL と SSRF
+
+JSON-LD の Recipe だけを採用します。接続前に `dns.lookup`（`all: true`）で全アドレスを見て、1つでも非公開なら拒否します。その後の TCP は `node:http` / `node:https` の `lookup` で、検査済みのアドレスだけを返します。Host と TLS の servername は元のホスト名のままです。検査のあとに DNS が変わっても、別のアドレスへは繋がりません。
+
+あわせて次を拒否します。
+
+- プライベート、ループバック、リンクローカル、CGNAT、メタデータ、ドキュメント用アドレス
+- `localhost`、`.local`、`.internal`、`googleapis.com`
+- URL 内の認証情報
+- 80 と 443 以外のポート
+- リダイレクトは手動で最大 3 回。4 回目は拒否。毎回 URL と DNS を検査し直す
+- 全ホップ合計の期限は 10 秒。DNS、接続、ヘッダ、本文、展開、リダイレクトを一つの絶対タイマーで打ち切ります。1バイトずつ届いても期限は延びません。切れたときはリクエスト、応答、zlib を破棄します。
+- Content-Type は `text/html`、`application/xhtml+xml`、`application/json`、`application/ld+json` のみ
+- 圧縮前と展開後のどちらも 2MiB まで。gzip / deflate / br は zlib で途中打ち切り
+- Cookie は送らない。ヘッダは固定
+
+テスト用の差し替え（名前解決と、ローカル待受へだけ許すフック）は関数引数です。環境変数では有効になりません。本番のハンドラはその引数を渡しません。
+
+## Vercel（未デプロイ。アカウントは変えていない）
+
+このディレクトリはまだデプロイしていません。置くときの設定は次です。
+
+- Root Directory: `services/extractor`
+- Framework Preset: Other
+- Node.js Version: 22.x（ローカルの確認は Node 24 でも可）
+- Install Command: 空でよい（`dependencies` は空）
+- Build Command: 空でよい。共有コードは `shared-generated/` としてこのディレクトリの中に入れる
+- Include Files: 追加なし。`shared-generated` は Root Directory の内側にある
+- 関数: `api/extract.ts`（`export default function handler(req, res)`）
+
+Vercel の Root Directory を `services/extractor` にすると、親の `src/shared` はアップロードされません。抽出が使う純モジュールは `services/extractor/shared-generated/` にコピーします。モノレポで `src/shared` を直したあとは、デプロイ前に次を実行します。
+
+```bash
+node services/extractor/scripts/sync-shared.cjs
+node services/extractor/scripts/sync-shared.cjs --check
+node services/extractor/scripts/check-isolated.cjs
+```
+
+`--check` は `src/shared` と `shared-generated` を比べるだけで、書き込みません。足りない、余分、または古いファイルがあると終了コード 1 です。
+
+`check-isolated` は親があればコピーし、`tsconfig.isolated.json`（`rootDir` はこのサービス）で `tsc --noEmit` します。サービス配下以外のファイルがコンパイルに入っていたら失敗します。環境変数 `EXTRACTOR_ENABLED`、`EXTRACTOR_TOKEN_SHA256_LIST`、必要なときだけ `YOUTUBE_API_KEY` は Vercel のプロジェクト設定に置きます。リポジトリには置きません。
+
+## チェック
+
+```bash
+npx tsc --noEmit -p services/extractor/tsconfig.json
+node services/extractor/scripts/check-isolated.cjs
+npx jest --ci --watchman=false
+```
+
+## Vercel パッケージ構成（デプロイ時の前提）
+
+- Vercel の Root Directory は `services/extractor`。このディレクトリだけで完結します（`shared-generated/` を同梱、リポジトリ直下の `node_modules` には依存しない）。
+- `package.json`: `engines.node = "22.x"`、`"type"` 指定なし（= CommonJS）。`devDependencies` に `typescript` と `@types/node`（22系）、`package-lock.json` 同梱。Install は既定（`npm ci` / `npm install`）、Build Command は空で可（Vercel が `api/*.ts` を `tsconfig.json` に従って変換）。
+- `tsconfig.json`（デプロイ用）: `module`/`moduleResolution` = `nodenext`、`types: ["node"]`、テスト除外。出力は CommonJS なので `import` 文のまま実行される ESM 不一致は起きません。テスト込みの型検査は `tsconfig.test.json`。
+- Vercel プロジェクト側の Node.js Version 設定も 22.x にそろえてください（`engines` と食い違うと実行時バージョンが変わる可能性があります）。
+- ローカルでの本番相当確認（リポジトリ直下の依存を使わない）:
+  1. このディレクトリだけを空の一時ディレクトリへコピー
+  2. `npm ci && npm run build && npm run smoke`
+  3. 設定が無い状態で `503 not_configured`（`Cache-Control: no-store`）が返れば OK。
+- 実際のデプロイで動くかは、無効状態で再デプロイ後に実行時バージョンと 503 応答を確認するまで未確認です。

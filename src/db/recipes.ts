@@ -1,4 +1,15 @@
 import { newId } from '@/src/lib/id';
+import { CLEARED_YOUTUBE_TITLE, EXPIRED_YOUTUBE_TITLE } from '@/src/shared/youtube/constants';
+import {
+  API_DERIVED_CHILD_DELETES,
+  clearApiDerivedUpdateSql,
+  type FieldOrigin,
+} from '@/src/shared/youtube/derivedFields';
+import {
+  INVALID_PROVENANCE_MESSAGE,
+  isValidYoutubeApiColumns,
+} from '@/src/shared/youtube/provenance';
+import { shouldPurgeYoutubeData } from '@/src/shared/youtube/purge';
 
 import { getDb } from './client';
 import type {
@@ -10,6 +21,7 @@ import type {
   RecipeListItem,
   Step,
   Tag,
+  YoutubeApiColumns,
 } from './types';
 
 function nowIso(): string {
@@ -22,6 +34,99 @@ function normalizeTotalMinutes(
   if (value == null) return null;
   if (!Number.isFinite(value) || value <= 0) return null;
   return Math.round(value);
+}
+
+function normalizeRecipe(row: Recipe): Recipe {
+  return {
+    ...row,
+    description: row.description ?? null,
+    source_url: row.source_url ?? null,
+    image_uri: row.image_uri ?? null,
+    notes: row.notes ?? null,
+    total_minutes: row.total_minutes ?? null,
+    deleted_at: row.deleted_at ?? null,
+    api_source: row.api_source ?? null,
+    api_video_id: row.api_video_id ?? null,
+    api_channel_title: row.api_channel_title ?? null,
+    api_fetched_at: row.api_fetched_at ?? null,
+    api_expires_at: row.api_expires_at ?? null,
+    servings_unknown: Number(row.servings_unknown) === 1,
+    servings_origin: asOrigin(row.servings_origin),
+    minutes_origin: asOrigin(row.minutes_origin),
+    image_origin: asOrigin(row.image_origin),
+  };
+}
+
+function asOrigin(value: unknown): FieldOrigin {
+  return value === 'api' || value === 'user' ? value : null;
+}
+
+function servingsColumns(input: RecipeInput): { servings: number; servingsUnknown: number } {
+  const servings = input.servings > 0 ? input.servings : 1;
+  return { servings, servingsUnknown: input.servings_unknown ? 1 : 0 };
+}
+
+function originColumn(value: FieldOrigin | undefined): FieldOrigin {
+  return value === 'api' || value === 'user' ? value : null;
+}
+
+type StoredOrigins = {
+  servings_origin: FieldOrigin;
+  minutes_origin: FieldOrigin;
+  image_origin: FieldOrigin;
+};
+
+/**
+ * Fail-closed origin for a write. Empty values carry no origin. On an
+ * API-sourced recipe a non-empty value is 'api' unless 'user' is both requested
+ * and already established in the stored row (entered before the import).
+ */
+function originForWrite(
+  requested: FieldOrigin | undefined,
+  stored: FieldOrigin | undefined,
+  hasValue: boolean,
+  apiSourced: boolean,
+): FieldOrigin {
+  if (!hasValue) return null;
+  if (!apiSourced) return originColumn(requested);
+  if (requested === 'user' && stored === 'user') return 'user';
+  return 'api';
+}
+
+/** Reject a supplied API object that is not a valid YouTube provenance. Null clears it. */
+function apiForWrite(api: RecipeInput['api'], now: Date): YoutubeApiColumns | null {
+  if (api == null) return null;
+  if (!isValidYoutubeApiColumns(api, now)) {
+    throw new Error(INVALID_PROVENANCE_MESSAGE);
+  }
+  return api;
+}
+
+async function readStoredApi(id: string): Promise<YoutubeApiColumns | null> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{
+    api_source: string | null;
+    api_video_id: string | null;
+    api_channel_title: string | null;
+    api_fetched_at: string | null;
+    api_expires_at: string | null;
+  }>(
+    `SELECT api_source, api_video_id, api_channel_title, api_fetched_at, api_expires_at
+     FROM recipes WHERE id = ?`,
+    [id],
+  );
+  if (!row || row.api_source == null || row.api_source === '') return null;
+  const candidate = {
+    api_source: 'youtube' as const,
+    api_video_id: row.api_video_id ?? '',
+    api_channel_title: row.api_channel_title ?? '',
+    api_fetched_at: row.api_fetched_at ?? '',
+    api_expires_at: row.api_expires_at ?? '',
+  };
+  if (row.api_source !== 'youtube' || !isValidYoutubeApiColumns(candidate, new Date())) {
+    throw new Error(INVALID_PROVENANCE_MESSAGE);
+  }
+  return candidate;
 }
 
 async function tagsForRecipes(
@@ -67,6 +172,7 @@ export async function listTags(): Promise<Tag[]> {
 export async function listRecipes(
   options: ListRecipesOptions = {},
 ): Promise<RecipeListItem[]> {
+  await purgeExpiredYoutubeData(new Date());
   const db = await getDb();
   const search = options.search?.trim();
   const tagIds = options.tagIds?.filter(Boolean) ?? [];
@@ -114,13 +220,13 @@ export async function listRecipes(
   const recipes = await db.getAllAsync<Recipe>(sql, params);
   const tagMap = await tagsForRecipes(recipes.map((r) => r.id));
   return recipes.map((r) => ({
-    ...r,
-    total_minutes: r.total_minutes ?? null,
+    ...normalizeRecipe(r),
     tags: tagMap.get(r.id) ?? [],
   }));
 }
 
 export async function getRecipe(id: string): Promise<RecipeDetail | null> {
+  await purgeExpiredYoutubeData(new Date());
   const db = await getDb();
   const recipe = await db.getFirstAsync<Recipe>(
     `SELECT * FROM recipes WHERE id = ? AND deleted_at IS NULL`,
@@ -139,8 +245,7 @@ export async function getRecipe(id: string): Promise<RecipeDetail | null> {
   const tagMap = await tagsForRecipes([id]);
 
   return {
-    ...recipe,
-    total_minutes: recipe.total_minutes ?? null,
+    ...normalizeRecipe(recipe),
     ingredients,
     steps,
     tags: tagMap.get(id) ?? [],
@@ -212,28 +317,47 @@ async function insertChildren(
 }
 
 export async function createRecipe(input: RecipeInput): Promise<string> {
+  const now = new Date();
+  const api = apiForWrite(input.api, now);
+  const title = input.title.trim();
+  if (!title) throw new Error('タイトルは必須です');
   const db = await getDb();
   const id = newId();
   const ts = nowIso();
-  const title = input.title.trim();
-  if (!title) throw new Error('タイトルは必須です');
+  const servings = servingsColumns(input);
 
   await db.execAsync('BEGIN');
   try {
     await db.runAsync(
       `INSERT INTO recipes (
-        id, title, description, servings, source_url, image_uri, notes,
-        total_minutes, created_at, updated_at, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        id, title, description, servings, servings_unknown, servings_origin,
+        source_url, image_uri, image_origin, notes, total_minutes, minutes_origin,
+        api_source, api_video_id, api_channel_title,
+        api_fetched_at, api_expires_at, created_at, updated_at, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       [
         id,
         title,
         input.description?.trim() || null,
-        input.servings > 0 ? input.servings : 1,
+        servings.servings,
+        servings.servingsUnknown,
+        originForWrite(input.servings_origin, null, !servings.servingsUnknown, api != null),
         input.source_url?.trim() || null,
         input.image_uri?.trim() || null,
+        originForWrite(input.image_origin, null, Boolean(input.image_uri?.trim()), api != null),
         input.notes?.trim() || null,
         normalizeTotalMinutes(input.total_minutes),
+        originForWrite(
+          input.minutes_origin,
+          null,
+          normalizeTotalMinutes(input.total_minutes) != null,
+          api != null,
+        ),
+        api?.api_source ?? null,
+        api?.api_video_id ?? null,
+        api?.api_channel_title ?? null,
+        api?.api_fetched_at ?? null,
+        api?.api_expires_at ?? null,
         ts,
         ts,
       ],
@@ -251,31 +375,59 @@ export async function updateRecipe(
   id: string,
   input: RecipeInput,
 ): Promise<void> {
-  const db = await getDb();
+  const now = new Date();
+  const suppliedApi = input.api === undefined ? undefined : apiForWrite(input.api, now);
   const title = input.title.trim();
   if (!title) throw new Error('タイトルは必須です');
-  const existing = await db.getFirstAsync<{ id: string }>(
-    `SELECT id FROM recipes WHERE id = ? AND deleted_at IS NULL`,
+  const db = await getDb();
+  const existing = await db.getFirstAsync<{ id: string; api_source: string | null } & StoredOrigins>(
+    `SELECT id, api_source, servings_origin, minutes_origin, image_origin FROM recipes WHERE id = ? AND deleted_at IS NULL`,
     [id],
   );
   if (!existing) throw new Error('レシピが見つかりません');
 
+  const api = suppliedApi === undefined ? await readStoredApi(id) : suppliedApi;
+  // A recipe saved without YouTube data had only user-entered values, so an unset
+  // origin there is an established 'user' origin (first import onto a manual recipe).
+  const storedManual = existing.api_source == null || existing.api_source === '';
+  const established = (o: FieldOrigin | undefined): FieldOrigin =>
+    o === 'user' || (storedManual && o == null) ? 'user' : asOrigin(o);
+  const servings = servingsColumns(input);
+  const minutes = normalizeTotalMinutes(input.total_minutes);
+  const image = input.image_uri?.trim() || null;
   const ts = nowIso();
   await db.execAsync('BEGIN');
   try {
     await db.runAsync(
       `UPDATE recipes SET
-        title = ?, description = ?, servings = ?, source_url = ?,
-        image_uri = ?, notes = ?, total_minutes = ?, updated_at = ?
+        title = ?, description = ?, servings = ?, servings_unknown = ?, servings_origin = ?,
+        source_url = ?, image_uri = ?, image_origin = ?, notes = ?, total_minutes = ?,
+        minutes_origin = ?,
+        api_source = ?, api_video_id = ?, api_channel_title = ?,
+        api_fetched_at = ?, api_expires_at = ?, updated_at = ?
        WHERE id = ?`,
       [
         title,
         input.description?.trim() || null,
-        input.servings > 0 ? input.servings : 1,
+        servings.servings,
+        servings.servingsUnknown,
+        originForWrite(
+          input.servings_origin,
+          established(existing.servings_origin),
+          !servings.servingsUnknown,
+          api != null,
+        ),
         input.source_url?.trim() || null,
-        input.image_uri?.trim() || null,
+        image,
+        originForWrite(input.image_origin, established(existing.image_origin), image != null, api != null),
         input.notes?.trim() || null,
-        normalizeTotalMinutes(input.total_minutes),
+        minutes,
+        originForWrite(input.minutes_origin, established(existing.minutes_origin), minutes != null, api != null),
+        api?.api_source ?? null,
+        api?.api_video_id ?? null,
+        api?.api_channel_title ?? null,
+        api?.api_fetched_at ?? null,
+        api?.api_expires_at ?? null,
         ts,
         id,
       ],
@@ -293,9 +445,71 @@ export async function updateRecipe(
 
 export async function softDeleteRecipe(id: string): Promise<void> {
   const db = await getDb();
+  const row = await db.getFirstAsync<{ api_source: string | null }>(
+    `SELECT api_source FROM recipes WHERE id = ? AND deleted_at IS NULL`,
+    [id],
+  );
+  if (!row) return;
+  if (row.api_source != null && row.api_source !== '') {
+    await clearApiDerivedContent(id, CLEARED_YOUTUBE_TITLE);
+  }
   const ts = nowIso();
   await db.runAsync(
     `UPDATE recipes SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
     [ts, ts, id],
   );
+}
+
+async function clearApiDerivedContent(id: string, title: string): Promise<void> {
+  const db = await getDb();
+  const ts = nowIso();
+  await db.execAsync('BEGIN');
+  try {
+    await db.runAsync(clearApiDerivedUpdateSql(), [title, ts, id]);
+    for (const sql of API_DERIVED_CHILD_DELETES) {
+      await db.runAsync(sql, [id]);
+    }
+    await db.execAsync('COMMIT');
+  } catch (error) {
+    await db.execAsync('ROLLBACK');
+    throw error;
+  }
+}
+
+/**
+ * Drop expired YouTube Data API fields, including soft-deleted rows.
+ * Notes and source_url stay. Offline: uses `now` only.
+ */
+export async function purgeExpiredYoutubeData(now: Date = new Date()): Promise<number> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<{
+    id: string;
+    api_source: string | null;
+    api_video_id: string | null;
+    api_channel_title: string | null;
+    api_fetched_at: string | null;
+    api_expires_at: string | null;
+  }>(
+    `SELECT id, api_source, api_video_id, api_channel_title, api_fetched_at, api_expires_at
+     FROM recipes
+     WHERE api_source IS NOT NULL`,
+  );
+  let cleared = 0;
+  for (const row of rows) {
+    if (!shouldPurgeYoutubeData(row, now)) continue;
+    await clearApiDerivedContent(row.id, EXPIRED_YOUTUBE_TITLE);
+    cleared += 1;
+  }
+  return cleared;
+}
+
+/** Explicit user action: remove API-derived content immediately. Notes and source_url stay. */
+export async function clearYoutubeDerivedData(id: string): Promise<void> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ api_source: string | null }>(
+    `SELECT api_source FROM recipes WHERE id = ?`,
+    [id],
+  );
+  if (!row || row.api_source !== 'youtube') return;
+  await clearApiDerivedContent(id, CLEARED_YOUTUBE_TITLE);
 }

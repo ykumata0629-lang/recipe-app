@@ -18,6 +18,7 @@ import {
   getListViewMode,
   listRecipes,
   listTags,
+  purgeExpiredYoutubeData,
   setListViewMode,
   type ListViewMode,
   type RecipeListItem,
@@ -83,6 +84,7 @@ export default function RecipeListScreen() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
+      await purgeExpiredYoutubeData(new Date());
       const [r, t] = await Promise.all([
         listRecipes({
           search: search.trim() || undefined,
@@ -219,6 +221,14 @@ export default function RecipeListScreen() {
 
       <Pressable
         accessibilityRole="button"
+        accessibilityLabel="URLから取り込む"
+        style={[styles.importBtn, { bottom: 28 + Math.max(insets.bottom - 8, 0) }]}
+        onPress={() => router.push('/recipe/import')}
+      >
+        <Text style={styles.importBtnText}>URLから取り込む</Text>
+      </Pressable>
+      <Pressable
+        accessibilityRole="button"
         accessibilityLabel="レシピを追加"
         style={[styles.fab, { bottom: 28 + Math.max(insets.bottom - 8, 0) }]}
         onPress={() => router.push('/recipe/edit')}
@@ -306,6 +316,23 @@ const styles = StyleSheet.create({
     color: md3.onSurfaceVariant,
     fontSize: 15,
     lineHeight: 22,
+  },
+  importBtn: {
+    position: 'absolute',
+    left: 20,
+    height: 56,
+    paddingHorizontal: 16,
+    borderRadius: 16,
+    backgroundColor: md3.surfaceContainerLowest,
+    borderWidth: 1,
+    borderColor: md3.outlineVariant,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  importBtnText: {
+    color: md3.primary,
+    fontWeight: '700',
+    fontSize: 14,
   },
   fab: {
     position: 'absolute',

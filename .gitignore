@@ -39,3 +39,7 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# env / Vercel local config (never commit secrets)
+.env
+.vercel/
