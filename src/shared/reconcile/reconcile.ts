@@ -34,6 +34,7 @@ const WARN_ORDER = [
   'invalid_observation',
   'invalid_option',
   'invalid_meta',
+  'expiry_before_retrieved',
   'invalid_coverage',
   'input_truncated',
   'quantity_conflicts',
@@ -66,30 +67,39 @@ function isAlias(a: string, b: string, pairs: readonly (readonly [string, string
   return false;
 }
 
+function parseableInstant(value: unknown): value is string {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
+}
+
 function copyMeta(value: unknown, warnings: Set<Warn>): SourceMeta | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     warnings.add('invalid_meta');
     return undefined;
   }
   const row = value as Record<string, unknown>;
-  const expiresOk = row.expiresAt === null || typeof row.expiresAt === 'string';
-  if (typeof row.retrievedAt !== 'string' || !expiresOk) {
+  const retrievedAt = row.retrievedAt;
+  const expiresAt = row.expiresAt;
+  if (!parseableInstant(retrievedAt) || !(expiresAt === null || parseableInstant(expiresAt))) {
     warnings.add('invalid_meta');
     return undefined;
   }
-  return { retrievedAt: row.retrievedAt, expiresAt: row.expiresAt as string | null };
+  if (expiresAt !== null && Date.parse(expiresAt) < Date.parse(retrievedAt)) {
+    warnings.add('expiry_before_retrieved');
+  }
+  return { retrievedAt, expiresAt };
 }
 
-function finiteRange(value: unknown): TimeRange | null {
+function finiteRange(value: unknown): TimeRange | null | 'zero' {
   if (!Array.isArray(value) || value.length < 2) return null;
   const start = value[0];
   const end = value[1];
   if (typeof start !== 'number' || typeof end !== 'number') return null;
-  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) return null;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start) return null;
+  if (end === start) return 'zero';
   return [start, end];
 }
 
-function mergeRanges(raw: unknown, warnings: Set<Warn> | null): TimeRange[] {
+function mergeRanges(raw: unknown, warnings: Set<Warn> | null, ignoreZero = false): TimeRange[] {
   if (!Array.isArray(raw)) {
     if (raw != null && warnings) warnings.add('invalid_coverage');
     return [];
@@ -97,6 +107,10 @@ function mergeRanges(raw: unknown, warnings: Set<Warn> | null): TimeRange[] {
   const ranges: TimeRange[] = [];
   for (const value of raw) {
     const range = finiteRange(value);
+    if (range === 'zero') {
+      if (!ignoreZero && warnings) warnings.add('invalid_coverage');
+      continue;
+    }
     if (!range) {
       if (warnings) warnings.add('invalid_coverage');
     } else ranges.push(range);
@@ -121,27 +135,54 @@ function readDuration(value: unknown, warnings: Set<Warn> | null): number | null
   return null;
 }
 
+/** Positive-length overlap with [0, duration). A shared endpoint alone does not count. */
+function intersectsWindow(range: TimeRange, duration: number): boolean {
+  return range[0] < duration && range[1] > 0;
+}
+
+/** union(base) minus union(cut). Both inputs are merged and ordered. */
+function subtractRanges(base: TimeRange[], cut: TimeRange[]): TimeRange[] {
+  let parts = base;
+  for (const [cutStart, cutEnd] of cut) {
+    const next: TimeRange[] = [];
+    for (const [start, end] of parts) {
+      if (cutEnd <= start || cutStart >= end) {
+        next.push([start, end]);
+        continue;
+      }
+      if (cutStart > start) next.push([start, cutStart]);
+      if (cutEnd < end) next.push([cutEnd, end]);
+    }
+    parts = next;
+  }
+  return parts;
+}
+
 function summarize(coverage: unknown, warnings: Set<Warn>): CoverageSummary {
   const parsed =
     coverage && typeof coverage === 'object' && !Array.isArray(coverage) ? (coverage as Record<string, unknown>) : null;
   if (!parsed) warnings.add('invalid_coverage');
   const duration = readDuration(coverage, warnings);
   const processed = mergeRanges(parsed ? parsed.processed : null, warnings);
-  const failed = mergeRanges(parsed ? parsed.failed : null, warnings);
+  // Zero-length failures carry no interval. There is no recency, so a failure is not cleared by processed.
+  const failed = mergeRanges(parsed ? parsed.failed : null, warnings, true);
   if (duration == null) return { processed, failed, unprocessed: [], complete: false };
   const clipped = mergeRanges(
     processed.map(([start, end]) => [Math.max(0, start), Math.min(duration, end)]),
     null,
   );
+  const failedInWindow = failed.filter((range) => intersectsWindow(range, duration));
+  const effective = subtractRanges(clipped, failedInWindow);
   const unprocessed: TimeRange[] = [];
   let cursor = 0;
-  for (const [start, end] of clipped) {
+  for (const [start, end] of effective) {
     if (end <= 0 || start >= duration) continue;
     if (start > cursor) unprocessed.push([cursor, start]);
     cursor = Math.max(cursor, end);
   }
   if (cursor < duration) unprocessed.push([cursor, duration]);
-  return { processed, failed, unprocessed, complete: unprocessed.length === 0 };
+  const complete = unprocessed.length === 0 && failedInWindow.length === 0;
+  return { processed, failed, unprocessed, complete };
 }
 
 function badTime(absSec: number | null, duration: number | null, timeToleranceSec: number): boolean {
@@ -289,21 +330,21 @@ function buildMaterial(bucket: Bucket, aliasNames: string[], windowSec: number):
     candidates.push({ amountText: line.amountText, source: 'description' });
   }
   const inProcessAmounts = distinctAmounts(candidates.filter((row) => row.source === 'video' && row.provenance !== 'summary_card'));
+  const cardAmounts = distinctAmounts(candidates.filter((row) => row.provenance === 'summary_card'));
   const descriptionAmounts = distinctAmounts(candidates.filter((row) => row.source === 'description'));
-  const descNonNull = descriptionAmounts.length > 0;
+  const distinctValues = new Set([...inProcessAmounts, ...cardAmounts, ...descriptionAmounts]);
+  const hasInProcess = bucket.video.some((row) => row.provenance === 'in_process');
   const hasVideo = candidates.some((row) => row.source === 'video');
   const hasDesc = candidates.some((row) => row.source === 'description');
-  const descriptionConflicts =
-    (inProcessAmounts.length > 0 && descriptionAmounts.some((amount) => !inProcessAmounts.includes(amount))) ||
-    (inProcessAmounts.length === 0 && descriptionAmounts.length > 1);
   const flags: string[] = [];
   if (bucket.video.some((row) => row.provenance === 'summary_card')) flags.push('from_summary_card');
   let status: DraftMaterial['status'];
   let selected: string | null = null;
-  if (inProcessAmounts.length > 1 || descriptionConflicts) status = 'quantity_conflict';
-  else if (hasVideo && hasDesc && inProcessAmounts.length === 0 && descNonNull) {
+  // Every non-null amount (in-process, summary card, description) counts. Cards are never selected.
+  if (distinctValues.size > 1) status = 'quantity_conflict';
+  else if (hasInProcess && inProcessAmounts.length === 0 && (cardAmounts.length > 0 || descriptionAmounts.length > 0)) {
     status = 'quantity_missing';
-    flags.push('fill_from_description_available');
+    if (descriptionAmounts.length > 0) flags.push('fill_from_description_available');
   } else if (hasVideo && hasDesc) status = 'matched';
   else if (hasVideo) status = 'video_only';
   else status = 'description_only';

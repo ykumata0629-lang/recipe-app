@@ -16,7 +16,11 @@ export type VideoObservation = {
 
 export type TimeRange = [startSec: number, endSec: number];
 
-/** Processed ranges and failed/cancelled ranges. Duration is null when unknown. */
+/**
+ * Processed ranges and failed/cancelled ranges. Duration is null when unknown.
+ * This module has no recency, so a failed range is never treated as superseded by a later success.
+ * The caller must drop resolved historical failures before calling.
+ */
 export type Coverage = {
   processed: TimeRange[];
   failed: TimeRange[];
@@ -29,7 +33,10 @@ export type DescriptionLine = {
   group: string | null;
 };
 
-/** Copied through as given. Expiry is never recomputed here. */
+/**
+ * Provenance timestamps. Checking expiry against the current time and purging
+ * stale sources is the caller's responsibility. Reconcile never extends expiry.
+ */
 export type SourceMeta = {
   retrievedAt: string;
   expiresAt: string | null;
@@ -55,7 +62,7 @@ export type DraftMaterial = {
   name: string;
   group: string | null;
   candidates: AmountCandidate[];
-  /** Set only from in-process video amounts: one distinct non-null value and no conflict. */
+  /** In-process amount only, when every non-null source agrees. Summary cards are never selected. */
   selectedAmountText: string | null;
   status: DraftMaterialStatus;
   aliasOf?: string[];
@@ -87,6 +94,10 @@ export type CoverageSummary = {
   complete: boolean;
 };
 
+/**
+ * One reconcile result. Checking expiry against the current time and purging
+ * stale sources is the caller's responsibility. Reconcile never extends expiry.
+ */
 export type ReconcileDraft = {
   materials: DraftMaterial[];
   steps: DraftStep[];

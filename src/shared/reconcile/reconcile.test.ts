@@ -297,7 +297,9 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
       ['味見する', null, '目安'],
     ]);
     expect(once.materials[0].selectedAmountText).toBe('800〜900g');
-    expect(once.coverage.complete).toBe(true);
+    expect(once.coverage.complete).toBe(false);
+    expect(once.coverage.unprocessed).toEqual([[1, 2]]);
+    expect(once.warnings).toContain('video_incomplete');
     expect(once.steps[1].provenance).toBe('in_process');
     expect(once.steps[1].sources.map((source) => source.clipId)).toEqual(['c1', 'c2']);
     expect(reconcileDraft(null)).toMatchObject({
@@ -386,15 +388,98 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
     });
     const byName = Object.fromEntries(out.materials.map((row) => [row.name, row]));
     expect(byName['カード塩'].selectedAmountText).toBeNull();
-    expect(byName['カード塩'].status).toBe('video_only');
+    expect(byName['カード塩'].status).toBe('quantity_missing');
     expect(byName['カード塩'].flags).toContain('from_summary_card');
     expect(byName['カード塩'].candidates.map((row) => row.provenance)).toEqual(['in_process', 'summary_card']);
     expect(byName['カード塩'].candidates[1].amountText).toBe('大さじ1');
-    expect(byName['工程塩'].selectedAmountText).toBe('小さじ1');
+    expect(byName['工程塩'].status).toBe('quantity_conflict');
+    expect(byName['工程塩'].selectedAmountText).toBeNull();
     expect(byName['工程塩'].candidates.map((row) => [row.provenance, row.amountText])).toEqual([
       ['in_process', '小さじ1'],
       ['summary_card', '大さじ9'],
     ]);
+    expect(out.warnings).toContain('quantity_conflicts');
+  });
+
+  it('treats every non-null amount source as a conflict and never selects a summary card', () => {
+    const out = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 40]], failed: [], durationSec: 40 },
+        observations: [
+          material({ name: '対立粉', absSec: 1, amountText: '10g', clipId: 'live' }),
+          material({
+            name: '対立粉',
+            absSec: 2,
+            amountText: '20g',
+            provenance: 'summary_card',
+            evidence: 'onscreen',
+            clipId: 'card',
+          }),
+          material({
+            name: '札のみ',
+            absSec: 3,
+            amountText: '20g',
+            provenance: 'summary_card',
+            evidence: 'onscreen',
+            clipId: 'card',
+          }),
+          material({ name: '同意粉', absSec: 4, amountText: '10g', clipId: 'live' }),
+          material({
+            name: '同意粉',
+            absSec: 5,
+            amountText: '10g',
+            provenance: 'summary_card',
+            evidence: 'onscreen',
+            clipId: 'card',
+          }),
+          material({ name: '空工程', absSec: 6, amountText: null, clipId: 'live' }),
+          material({
+            name: '空工程',
+            absSec: 7,
+            amountText: '20g',
+            provenance: 'summary_card',
+            evidence: 'onscreen',
+            clipId: 'card',
+          }),
+          material({ name: '説明対立', absSec: 8, amountText: '10g', clipId: 'live' }),
+          material({ name: 'グループA', absSec: 9, amountText: '10g', group: '煮', clipId: 'live' }),
+          material({
+            name: 'グループA',
+            absSec: 10,
+            amountText: '20g',
+            group: '焼',
+            provenance: 'summary_card',
+            evidence: 'onscreen',
+            clipId: 'card',
+          }),
+          material({ name: '小麦粉', absSec: 11, amountText: '10g', clipId: 'live' }),
+          material({ name: '薄力粉', absSec: 12, amountText: '20g', clipId: 'live' }),
+        ],
+      },
+      description: {
+        meta: DESC_META,
+        lines: [{ name: '説明対立', amountText: '30g', group: null }],
+      },
+    });
+    const byName = Object.fromEntries(out.materials.map((row) => [`${row.name}|${row.group ?? ''}`, row]));
+    expect(byName['対立粉|'].status).toBe('quantity_conflict');
+    expect(byName['対立粉|'].selectedAmountText).toBeNull();
+    expect(byName['札のみ|'].selectedAmountText).toBeNull();
+    expect(byName['札のみ|'].flags).toContain('from_summary_card');
+    expect(byName['札のみ|'].candidates[0].amountText).toBe('20g');
+    expect(byName['同意粉|'].selectedAmountText).toBe('10g');
+    expect(byName['同意粉|'].status).not.toBe('quantity_conflict');
+    expect(byName['空工程|'].selectedAmountText).toBeNull();
+    expect(byName['空工程|'].status).toBe('quantity_missing');
+    expect(byName['説明対立|'].status).toBe('quantity_conflict');
+    expect(byName['説明対立|'].selectedAmountText).toBeNull();
+    expect(byName['グループA|煮'].selectedAmountText).toBe('10g');
+    expect(byName['グループA|焼'].selectedAmountText).toBeNull();
+    expect(byName['グループA|焼'].status).not.toBe('quantity_conflict');
+    expect(byName['小麦粉|'].selectedAmountText).toBeNull();
+    expect(byName['薄力粉|'].selectedAmountText).toBeNull();
+    expect(out.warnings).toContain('quantity_conflicts');
   });
 
   it('dedups steps on exact trimmed text only inside a clip overlap and keeps provenance', () => {
@@ -591,6 +676,66 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
     expect(out.warnings).toContain('quantity_conflicts');
   });
 
+  it('keeps coverage incomplete while any failed range still meets the video', () => {
+    const hole = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 60]], failed: [[30, 40]], durationSec: 60 },
+        observations: [],
+      },
+    });
+    expect(hole.coverage.complete).toBe(false);
+    expect(hole.warnings).toContain('video_incomplete');
+    expect(hole.coverage.unprocessed).toEqual([[30, 40]]);
+
+    const covered = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 60]], failed: [[0, 60]], durationSec: 60 },
+        observations: [],
+      },
+    });
+    expect(covered.coverage.complete).toBe(false);
+    expect(covered.coverage.unprocessed).toEqual([[0, 60]]);
+    expect(covered.warnings).toContain('video_incomplete');
+
+    const zero = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 60]], failed: [[10, 10]], durationSec: 60 },
+        observations: [],
+      },
+    });
+    expect(zero.coverage.complete).toBe(true);
+    expect(zero.coverage.failed).toEqual([]);
+    expect(zero.coverage.unprocessed).toEqual([]);
+    expect(zero.warnings).not.toContain('video_incomplete');
+    expect(zero.warnings).not.toContain('invalid_coverage');
+
+    const outside = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 60]], failed: [[60, 90]], durationSec: 60 },
+        observations: [],
+      },
+    });
+    expect(outside.coverage.complete).toBe(true);
+    expect(outside.coverage.failed).toEqual([[60, 90]]);
+    expect(outside.coverage.unprocessed).toEqual([]);
+    expect(outside.warnings).not.toContain('video_incomplete');
+
+    const malformed = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 60]], failed: ['bad'], durationSec: 60 },
+        observations: [],
+      },
+    });
+    expect(malformed.warnings).toContain('invalid_coverage');
+    expect(malformed.coverage.complete).toBe(true);
+    expect(malformed.warnings).not.toContain('video_incomplete');
+  });
+
   it('rejects malformed limits, meta, and coverage without throwing or inventing provenance', () => {
     const out = reconcileDraft({
       video: {
@@ -625,6 +770,53 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
     expect(out.coverage.complete).toBe(false);
     expect(out.materials[0].selectedAmountText).toBe('1g');
     expect(out.warnings).not.toContain('aliases_present');
+  });
+
+  it('omits unparseable meta and copies expired, inverted, and null expiry unchanged', () => {
+    const retrieved = '2020-01-15T08:30:00.000Z';
+    const alreadyExpired = '2020-02-01T00:00:00.000Z';
+    const bad = reconcileDraft({
+      video: {
+        meta: { retrievedAt: 'not-a-date', expiresAt: 'garbage' } as unknown as SourceMeta,
+        coverage: { processed: [[0, 10]], failed: [], durationSec: 10 },
+        observations: [],
+      },
+    });
+    expect(bad.warnings).toContain('invalid_meta');
+    expect(bad.provenance.video).toBeUndefined();
+    expect(bad.provenance).toEqual({});
+
+    const expired = reconcileDraft({
+      description: {
+        meta: { retrievedAt: retrieved, expiresAt: alreadyExpired },
+        lines: [],
+      },
+    });
+    expect(expired.provenance.description).toEqual({
+      retrievedAt: retrieved,
+      expiresAt: alreadyExpired,
+    });
+    expect(expired.warnings).not.toContain('invalid_meta');
+    expect(expired.warnings).not.toContain('expiry_before_retrieved');
+
+    const inverted = reconcileDraft({
+      video: {
+        meta: { retrievedAt: retrieved, expiresAt: '2019-12-31T23:59:59.000Z' },
+        coverage: { processed: [[0, 10]], failed: [], durationSec: 10 },
+        observations: [],
+      },
+      description: {
+        meta: { retrievedAt: retrieved, expiresAt: null },
+        lines: [],
+      },
+    });
+    expect(inverted.provenance.video).toEqual({
+      retrievedAt: retrieved,
+      expiresAt: '2019-12-31T23:59:59.000Z',
+    });
+    expect(inverted.provenance.description).toEqual({ retrievedAt: retrieved, expiresAt: null });
+    expect(inverted.warnings).toContain('expiry_before_retrieved');
+    expect(inverted.warnings).not.toContain('invalid_meta');
   });
 
   it('uses timeToleranceSec for the timestamp ceiling and dedupSec only for overlap', () => {
