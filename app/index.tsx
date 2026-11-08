@@ -280,6 +280,17 @@ export default function RecipeListScreen() {
         </Pressable>
       </View>
 
+      {__DEV__ ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="開発: 動画下書き試作"
+          onPress={() => router.push('/dev/video-draft')}
+          style={styles.devLinkWrap}
+        >
+          <Text style={styles.devLink}>開発: 動画下書き試作</Text>
+        </Pressable>
+      ) : null}
+
       {viewMode === 'card' ? (
         <FlatList
           key="card"
@@ -414,6 +425,15 @@ const styles = StyleSheet.create({
   },
   backupTextBusy: {
     opacity: 0.4,
+  },
+  devLinkWrap: {
+    paddingHorizontal: 16,
+    paddingBottom: 8,
+  },
+  devLink: {
+    color: md3.onSurfaceVariant,
+    fontSize: 12,
+    fontWeight: '600',
   },
   cardList: {
     paddingHorizontal: 12,
