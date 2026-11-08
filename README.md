@@ -16,7 +16,7 @@ app/                 # expo-router 画面
 src/
   db/                # SQLite クライアント・マイグレーション・リポジトリ
   shared/            # 動画ID・説明文パーサ・SSRF 判定・30日期限
-  lib/               # スケール、取り込みクライアント、下書きストア
+  lib/               # スケール、取り込みクライアント、下書きストア、バックアップ
 services/extractor/  # URL 取り込みサーバー（未デプロイ）
 ```
 
@@ -69,7 +69,7 @@ YouTube の同意は「許可」のあいだだけ省略します。断った次
 
 入口は一覧の「URLから取り込む」だけです。編集画面は保存済みの出典 URL を直す場所で、そこから取得はしません。
 
-取り込みはアプリから直接ページを取りに行きません。別プロセスの `services/extractor` が受けます。アプリに同梱する秘密はありません。ベース URL（`EXPO_PUBLIC_EXTRACTOR_URL`）は秘密ではなく、接続先を示すだけです。トークンは利用者が取り込み画面に入力し、端末の SQLite にだけ保存します。トークンが空のときは通信せず、URL を入れたフォームを開きます。
+取り込みはアプリから直接ページを取りに行きません。別プロセスの `services/extractor` が受けます。アプリに同梱する秘密はありません。ベース URL（`EXPO_PUBLIC_EXTRACTOR_URL`）は秘密ではなく、接続先を示すだけです。トークンは利用者が取り込み画面に入力し、端末の SecureStore にだけ保存します。バックアップには入れません。トークンが空のときは通信せず、URL を入れたフォームを開きます。
 
 非公開・ローカル・認証情報つき・80/443 以外の URL は、共有の判定で弾き、サーバーへ送りません。
 
@@ -98,6 +98,53 @@ YouTube の同意は「許可」のあいだだけ省略します。断った次
 - **対象外のホスト**: `music.youtube.com` や `youtube-nocookie.com` は動画 ID の許可リストに入れていません。YouTube 所有のホストの HTML は取得しません。
 
 偽のホスト（`youtube.com.evil.com` など）は動画 ID として採用しません。
+
+## 単体の Android APK（個人用）
+
+ストアには出しません。この端末に直接入れるリリース APK です。パッケージ名は `com.yusukekkk.recipeapp`、`versionCode` は 1 からです。
+
+Expo Go で作ったデータは APK へ自動では移りません。Expo Go のアプリ ID とこの APK のアプリ ID は別なので、SQLite も SecureStore も別の領域です。一覧の「バックアップを書き出す」で JSON を共有し、APK の「バックアップから復元」で戻してください。同じ ID のレシピは上書きしません。形式はバージョン 2 です。バージョン 1 のファイルも読めますが、YouTube Data API 由来の本文が入っていれば、書き込む前に同じ規則で落とします。期限は延ばしません。
+
+画像（`image_uri`）はバックアップに入れません。端末内のパスは別のインストールでは使えないためです。復元したレシピの画像は空です。
+
+YouTube Data API 由来のレシピは、本文を書き出しません。残すのは id、出典 URL、自分で書いたメモ、作成・更新時刻、タグ、そして由来が明示的に `user` の人数・時間・画像の由来だけです。タイトルは「YouTubeレシピ（再取得が必要）」に置き、説明・材料・手順・チャンネル名・動画 ID・取得時刻・期限・`api_source` は入れません。`needsRefetch` を付け、復元すると出典 URL のある手動レシピになります。API の出所は残りません。詳細の再取得から、もう一度取り込めます。手入力のレシピは画像以外をすべて書き出します。
+
+20MB を超えるファイルは、中身を読む前に拒否します。ピッカーがサイズを返すときはその値と、expo-file-system の File の実サイズの両方を見ます。ピッカーのサイズが無いときは File のサイズを見ます。どちらも分からないときは読みません。
+
+取り込みトークン、同意、その他の設定はバックアップに入りません。トークンは SecureStore（キー `extractor_token`）にあります。以前 SQLite の `extractor_device_token` に保存していた値は、最初に読み出すときに SecureStore へコピーし、読み戻した値が一致したときだけ SQLite から消します。コピーに失敗したとき、または SecureStore の値と SQLite の値が違って SecureStore 側を消せないときは、SQLite の値を残してそれを返します。確認できない SecureStore の値は使いません。保存に失敗したときは取り込み画面に通知し、取得中の表示は残しません。APK では取り込み画面にトークンを一度入れ直してください。
+
+Android の自動バックアップはオフです（`allowBackup: false`）。`SYSTEM_ALERT_WINDOW` と外部ストレージの読み書き権限は要求しません。バックアップの選択と共有は Storage Access Framework（ドキュメントピッカーと共有シート）で行い、これらの権限が無くても動きます。
+
+### ローカルでリリース APK を作る
+
+必要なもの: JDK 17、Android SDK（環境変数 `ANDROID_HOME` または `ANDROID_SDK_ROOT`）。
+
+```bash
+npx expo prebuild --platform android
+cd android
+GRADLE_USER_HOME=<private dir> GRADLE_RO_DEP_CACHE=$HOME/.gradle/caches ./gradlew assembleRelease
+```
+
+APK は `android/app/build/outputs/apk/release/app-release.apk` です。`android/` と `ios/` は prebuild が生成し、このリポジトリには含めません。prebuild をやり直すと `android/` は作り直されます。署名の置き場所は次の節です。`GRADLE_RO_DEP_CACHE` は省けます。
+
+### 署名
+
+キーストアとパスワードはリポジトリの外に置きます。このリポジトリ、`app.json`、`~/.gradle/gradle.properties` には書きません。`*.keystore` と `*.jks` は gitignore しています。署名の設定を `~/.gradle/gradle.properties` に置いてはいけません。
+
+署名に使うのは、リポジトリの外に作る専用の `GRADLE_USER_HOME` だけです。ディレクトリのモードは `700`、その中の `gradle.properties` のモードは `600` にします。そのファイルに次の4つを書きます。値はこの説明には書きません。`store.file` はリポジトリの外にあるキーストアの絶対パスです。
+
+- `android.injected.signing.store.file`
+- `android.injected.signing.store.password`
+- `android.injected.signing.key.alias`
+- `android.injected.signing.key.password`
+
+`app.json` の config plugin（`plugins/withReleaseSigningGuard.js`）が、prebuild のたびに `android/app/build.gradle` を直します。`expo prebuild --clean` のあとでも残ります。`android/` は手で編集しません。リリースの `signingConfig` は debug 鍵を使わず、上記の注入プロパティで署名します。`assembleRelease` または `bundleRelease` がタスクグラフにあるのに4つのどれかが空なら、値を表示せずにビルドを止めます。debug 鍵への黙った切り替えはありません。
+
+`android/` で次を実行します。`GRADLE_RO_DEP_CACHE` は依存キャッシュを読み取り専用で使う任意の指定です。
+
+```bash
+GRADLE_USER_HOME=<private dir> GRADLE_RO_DEP_CACHE=$HOME/.gradle/caches ./gradlew assembleRelease
+```
 
 ## 今後の予定
 
