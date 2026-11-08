@@ -1,0 +1,7 @@
+{
+  "//": "Typecheck incl. tests (jest types come from the repo root). Not used for deployment.",
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "noEmit": true, "types": ["node", "jest"] },
+  "include": ["src/**/*.ts", "api/**/*.ts", "shared-generated/**/*.ts", "scripts/**/*.ts"],
+  "exclude": ["dist", "node_modules"]
+}

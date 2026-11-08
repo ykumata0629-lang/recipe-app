@@ -109,3 +109,15 @@ npx tsc --noEmit -p services/extractor/tsconfig.json
 node services/extractor/scripts/check-isolated.cjs
 npx jest --ci --watchman=false
 ```
+
+## Vercel パッケージ構成（デプロイ時の前提）
+
+- Vercel の Root Directory は `services/extractor`。このディレクトリだけで完結します（`shared-generated/` を同梱、リポジトリ直下の `node_modules` には依存しない）。
+- `package.json`: `engines.node = "22.x"`、`"type"` 指定なし（= CommonJS）。`devDependencies` に `typescript` と `@types/node`（22系）、`package-lock.json` 同梱。Install は既定（`npm ci` / `npm install`）、Build Command は空で可（Vercel が `api/*.ts` を `tsconfig.json` に従って変換）。
+- `tsconfig.json`（デプロイ用）: `module`/`moduleResolution` = `nodenext`、`types: ["node"]`、テスト除外。出力は CommonJS なので `import` 文のまま実行される ESM 不一致は起きません。テスト込みの型検査は `tsconfig.test.json`。
+- Vercel プロジェクト側の Node.js Version 設定も 22.x にそろえてください（`engines` と食い違うと実行時バージョンが変わる可能性があります）。
+- ローカルでの本番相当確認（リポジトリ直下の依存を使わない）:
+  1. このディレクトリだけを空の一時ディレクトリへコピー
+  2. `npm ci && npm run build && npm run smoke`
+  3. 設定が無い状態で `503 not_configured`（`Cache-Control: no-store`）が返れば OK。
+- 実際のデプロイで動くかは、無効状態で再デプロイ後に実行時バージョンと 503 応答を確認するまで未確認です。

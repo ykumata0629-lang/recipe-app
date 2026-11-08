@@ -2,6 +2,18 @@
   "name": "recipe-extractor",
   "version": "0.0.0",
   "private": true,
-  "description": "Local recipe URL extractor. No runtime dependencies. Not deployed.",
-  "dependencies": {}
+  "description": "Recipe URL extractor (Vercel Node.js function, CommonJS, Node 22).",
+  "dependencies": {},
+  "engines": {
+    "node": "22.x"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "smoke": "node scripts/smoke-dist.cjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "6.0.3"
+  }
 }

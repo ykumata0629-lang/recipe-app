@@ -38,7 +38,7 @@
     "web": "expo start --web",
     "test": "jest",
     "typecheck": "tsc --noEmit",
-    "typecheck:extractor": "tsc --noEmit -p services/extractor/tsconfig.json",
+    "typecheck:extractor": "tsc --noEmit -p services/extractor/tsconfig.test.json",
     "check:extractor-packaging": "node services/extractor/scripts/check-isolated.cjs",
     "extractor": "node services/extractor/start.cjs"
   },
