@@ -71,7 +71,7 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
         coverage: { processed: [[0, 20]], failed: [], durationSec: 20 },
         observations: [
           material({ name: '小麦粉', absSec: 1, amountText: '大さじ2' }),
-          material({ name: '「味の素KK」コンソメ 固形タイプ', absSec: 3, amountText: '1個' }),
+          material({ name: '「味の素KKコンソメ」固形タイプ', absSec: 3, amountText: '1個' }),
           material({ name: '粗月光塩', absSec: 6, amountText: 'ひとつまみ' }),
         ],
       },
@@ -90,9 +90,12 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
     expect(byName['小麦粉'].aliasOf).toEqual(['薄力粉']);
     expect(byName['薄力粉'].aliasOf).toEqual(['小麦粉']);
     expect(byName['小麦粉'].selectedAmountText).toBe('大さじ2');
-    expect(byName['コンソメ'].aliasOf).toContain('「味の素KK」コンソメ 固形タイプ');
-    expect(byName['「味の素KK」コンソメ 固形タイプ'].status).toBe('alias_candidate');
-    expect(byName['月光塩'].aliasOf).toEqual(['粗月光塩']);
+    expect(byName['コンソメ'].aliasOf).toEqual(['「味の素KKコンソメ」固形タイプ']);
+    expect(byName['「味の素KKコンソメ」固形タイプ'].status).toBe('alias_candidate');
+    expect(byName['月光塩'].aliasOf).toBeUndefined();
+    expect(byName['粗月光塩'].aliasOf).toBeUndefined();
+    expect(byName['月光塩'].status).toBe('description_only');
+    expect(byName['粗月光塩'].status).toBe('video_only');
     expect(out.materials).toHaveLength(6);
     expect(out.warnings).toContain('aliases_present');
   });
@@ -143,8 +146,24 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
         meta: VIDEO_META,
         coverage: { processed: [[0, 20]], failed: [], durationSec: 20 },
         observations: [
-          material({ name: '星油', absSec: 10, amountText: '大さじ1', evidence: 'audio', clipId: 'c1' }),
-          material({ name: '星油', absSec: 14, amountText: '大さじ1', evidence: 'onscreen', clipId: 'c2' }),
+          material({
+            name: '星油',
+            absSec: 10,
+            amountText: '大さじ1',
+            evidence: 'audio',
+            clipId: 'c1',
+            clipStartSec: 0,
+            clipEndSec: 16,
+          }),
+          material({
+            name: '星油',
+            absSec: 14,
+            amountText: '大さじ1',
+            evidence: 'onscreen',
+            clipId: 'c2',
+            clipStartSec: 8,
+            clipEndSec: 20,
+          }),
           material({
             name: '星油',
             absSec: 12,
@@ -202,8 +221,8 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
       expect.arrayContaining(['invalid_observation', 'input_truncated', 'video_incomplete']),
     );
     expect(out.materials.some((row) => row.name === '遅すぎ' || row.name === '壊れた' || row.name === '')).toBe(false);
-    expect(out.materials.some((row) => row.name === '余1993')).toBe(true);
-    expect(out.materials.some((row) => row.name === '余1994')).toBe(false);
+    expect(out.materials.some((row) => row.name === '余1998')).toBe(true);
+    expect(out.materials.some((row) => row.name === '余1999')).toBe(false);
     expect(out.materials.filter((row) => row.name.startsWith('文'))).toHaveLength(500);
     expect(out.coverage.unprocessed).toEqual([
       [4, 6],
@@ -227,6 +246,8 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
             absSec: 12,
             evidence: 'audio',
             clipId: 'c1',
+            clipStartSec: 0,
+            clipEndSec: 16,
             provenance: 'in_process',
           },
           {
@@ -237,6 +258,8 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
             absSec: 14,
             evidence: 'onscreen',
             clipId: 'c2',
+            clipStartSec: 8,
+            clipEndSec: 20,
             provenance: 'in_process',
           },
           {
@@ -275,10 +298,433 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
     ]);
     expect(once.materials[0].selectedAmountText).toBe('800〜900g');
     expect(once.coverage.complete).toBe(true);
+    expect(once.steps[1].provenance).toBe('in_process');
+    expect(once.steps[1].sources.map((source) => source.clipId)).toEqual(['c1', 'c2']);
     expect(reconcileDraft(null)).toMatchObject({
       materials: [],
       steps: [],
       warnings: ['video_absent', 'description_absent'],
     });
+  });
+
+  it('dedups materials only inside an overlap of two different clips', () => {
+    const out = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 40]], failed: [], durationSec: 40 },
+        observations: [
+          material({ name: '繰塩', absSec: 0, amountText: 'ひとつまみ', clipId: 'take', clipStartSec: 0, clipEndSec: 12 }),
+          material({ name: '繰塩', absSec: 4, amountText: 'ひとつまみ', clipId: 'take', clipStartSec: 0, clipEndSec: 12 }),
+          material({ name: '繰塩', absSec: 8, amountText: 'ひとつまみ', clipId: 'take', clipStartSec: 0, clipEndSec: 12 }),
+          material({
+            name: '継塩',
+            absSec: 9,
+            amountText: '2g',
+            evidence: 'audio',
+            clipId: 'left',
+            clipStartSec: 0,
+            clipEndSec: 12,
+          }),
+          material({
+            name: '継塩',
+            absSec: 11,
+            amountText: '2g',
+            evidence: 'onscreen',
+            clipId: 'right',
+            clipStartSec: 8,
+            clipEndSec: 18,
+          }),
+          material({
+            name: '継塩',
+            absSec: 30,
+            amountText: '2g',
+            clipId: 'later',
+            clipStartSec: 24,
+            clipEndSec: 36,
+          }),
+          material({ name: '鎖塩', absSec: 9, amountText: '3g', clipId: 'a', clipStartSec: 0, clipEndSec: 10 }),
+          material({ name: '鎖塩', absSec: 12, amountText: '3g', clipId: 'b', clipStartSec: 6, clipEndSec: 20 }),
+          material({ name: '鎖塩', absSec: 15, amountText: '3g', clipId: 'c', clipStartSec: 14, clipEndSec: 30 }),
+        ],
+      },
+    });
+    const byName = Object.fromEntries(out.materials.map((row) => [row.name, row]));
+    expect(byName['繰塩'].candidates).toHaveLength(3);
+    expect(byName['繰塩'].candidates.map((row) => row.absSec)).toEqual([0, 4, 8]);
+    expect(byName['継塩'].candidates).toHaveLength(2);
+    expect(byName['継塩'].candidates[0]).toMatchObject({ absSec: 9, evidence: 'both', amountText: '2g' });
+    expect(byName['継塩'].candidates[1].absSec).toBe(30);
+    expect(byName['鎖塩'].candidates.map((row) => row.absSec)).toEqual([9, 15]);
+  });
+
+  it('never auto-selects an amount that comes only from a summary card', () => {
+    const out = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 20]], failed: [], durationSec: 20 },
+        observations: [
+          material({ name: 'カード塩', absSec: 3, amountText: null, clipId: 'live' }),
+          material({
+            name: 'カード塩',
+            absSec: 4,
+            amountText: '大さじ1',
+            provenance: 'summary_card',
+            evidence: 'onscreen',
+            clipId: 'card',
+          }),
+          material({ name: '工程塩', absSec: 6, amountText: '小さじ1', clipId: 'live' }),
+          material({
+            name: '工程塩',
+            absSec: 7,
+            amountText: '大さじ9',
+            provenance: 'summary_card',
+            evidence: 'onscreen',
+            clipId: 'card',
+          }),
+        ],
+      },
+    });
+    const byName = Object.fromEntries(out.materials.map((row) => [row.name, row]));
+    expect(byName['カード塩'].selectedAmountText).toBeNull();
+    expect(byName['カード塩'].status).toBe('video_only');
+    expect(byName['カード塩'].flags).toContain('from_summary_card');
+    expect(byName['カード塩'].candidates.map((row) => row.provenance)).toEqual(['in_process', 'summary_card']);
+    expect(byName['カード塩'].candidates[1].amountText).toBe('大さじ1');
+    expect(byName['工程塩'].selectedAmountText).toBe('小さじ1');
+    expect(byName['工程塩'].candidates.map((row) => [row.provenance, row.amountText])).toEqual([
+      ['in_process', '小さじ1'],
+      ['summary_card', '大さじ9'],
+    ]);
+  });
+
+  it('dedups steps on exact trimmed text only inside a clip overlap and keeps provenance', () => {
+    const out = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 40]], failed: [], durationSec: 40 },
+        observations: [
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: '切る',
+            absSec: 0,
+            evidence: 'audio',
+            clipId: 'take',
+            clipStartSec: 0,
+            clipEndSec: 12,
+            provenance: 'in_process',
+          },
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: '切る',
+            absSec: 4,
+            evidence: 'audio',
+            clipId: 'take',
+            clipStartSec: 0,
+            clipEndSec: 12,
+            provenance: 'in_process',
+          },
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: '切る',
+            absSec: 8,
+            evidence: 'onscreen',
+            clipId: 'take',
+            clipStartSec: 0,
+            clipEndSec: 12,
+            provenance: 'in_process',
+          },
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: ' 混ぜる ',
+            absSec: 9,
+            evidence: 'audio',
+            clipId: 'left',
+            clipStartSec: 0,
+            clipEndSec: 12,
+            provenance: 'in_process',
+          },
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: '混ぜる',
+            absSec: 11,
+            evidence: 'onscreen',
+            clipId: 'right',
+            clipStartSec: 8,
+            clipEndSec: 18,
+            provenance: 'in_process',
+          },
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: '混ぜる',
+            absSec: 30,
+            evidence: 'audio',
+            clipId: 'later',
+            clipStartSec: 24,
+            clipEndSec: 36,
+            provenance: 'in_process',
+          },
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: '味 を見る',
+            absSec: 10,
+            evidence: 'audio',
+            clipId: 'left',
+            clipStartSec: 0,
+            clipEndSec: 16,
+            provenance: 'in_process',
+          },
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: '味を見る',
+            absSec: 10,
+            evidence: 'onscreen',
+            clipId: 'right',
+            clipStartSec: 0,
+            clipEndSec: 16,
+            provenance: 'in_process',
+          },
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: 'ＭＩＸ',
+            absSec: 11,
+            evidence: 'audio',
+            clipId: 'left',
+            clipStartSec: 0,
+            clipEndSec: 16,
+            provenance: 'in_process',
+          },
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: 'MIX',
+            absSec: 11,
+            evidence: 'onscreen',
+            clipId: 'right',
+            clipStartSec: 0,
+            clipEndSec: 16,
+            provenance: 'in_process',
+          },
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: '盛る',
+            absSec: 18,
+            evidence: 'onscreen',
+            clipId: 'card',
+            clipStartSec: 16,
+            clipEndSec: 22,
+            provenance: 'summary_card',
+          },
+        ],
+      },
+    });
+    const cut = out.steps.filter((step) => step.text === '切る');
+    expect(cut.map((step) => step.absSec)).toEqual([0, 4, 8]);
+    const mix = out.steps.filter((step) => step.text.trim() === '混ぜる');
+    expect(mix.map((step) => step.absSec)).toEqual([9, 30]);
+    expect(mix[0].text).toBe(' 混ぜる ');
+    expect(mix[0].sources.map((source) => [source.clipId, source.absSec, source.provenance])).toEqual([
+      ['left', 9, 'in_process'],
+      ['right', 11, 'in_process'],
+    ]);
+    expect(out.steps.filter((step) => step.text === '味 を見る' || step.text === '味を見る')).toHaveLength(2);
+    expect(out.steps.filter((step) => step.text === 'ＭＩＸ' || step.text === 'MIX')).toHaveLength(2);
+    const plated = out.steps.find((step) => step.text === '盛る');
+    expect(plated).toMatchObject({
+      clipId: 'card',
+      absSec: 18,
+      provenance: 'summary_card',
+      flags: ['from_summary_card'],
+    });
+    expect(plated?.sources).toEqual([{ clipId: 'card', absSec: 18, provenance: 'summary_card' }]);
+  });
+
+  it('aliases only an explicit allowlist and never merges the rows', () => {
+    const out = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 20]], failed: [], durationSec: 20 },
+        observations: [
+          material({ name: '頬肉', absSec: 1, amountText: '100g' }),
+          material({ name: '牛頬肉', absSec: 2, amountText: '100g' }),
+          material({ name: '水（ソース）', absSec: 3, amountText: '50cc' }),
+          material({ name: '水', absSec: 4, amountText: '50cc' }),
+          material({ name: '小麦粉', absSec: 5, amountText: '大さじ1' }),
+          material({ name: '薄力粉', absSec: 6, amountText: '大さじ4' }),
+        ],
+      },
+    });
+    const byName = Object.fromEntries(out.materials.map((row) => [row.name, row]));
+    expect(out.materials.map((row) => row.name)).toEqual(['頬肉', '牛頬肉', '水（ソース）', '水', '小麦粉', '薄力粉']);
+    for (const name of ['頬肉', '牛頬肉', '水（ソース）', '水']) {
+      expect(byName[name].aliasOf).toBeUndefined();
+      expect(byName[name].status).toBe('video_only');
+      expect(byName[name].selectedAmountText).toBe(name.startsWith('水') ? '50cc' : '100g');
+    }
+    expect(byName['小麦粉'].status).toBe('alias_candidate');
+    expect(byName['薄力粉'].status).toBe('alias_candidate');
+    expect(byName['小麦粉'].aliasOf).toEqual(['薄力粉']);
+    expect(byName['薄力粉'].aliasOf).toEqual(['小麦粉']);
+    expect(byName['小麦粉'].selectedAmountText).toBeNull();
+    expect(byName['薄力粉'].selectedAmountText).toBeNull();
+    expect(out.warnings).toContain('aliases_present');
+    expect(out.warnings).toContain('quantity_conflicts');
+  });
+
+  it('rejects malformed limits, meta, and coverage without throwing or inventing provenance', () => {
+    const out = reconcileDraft({
+      video: {
+        meta: null as unknown as SourceMeta,
+        coverage: {
+          processed: [[Number.NaN, 1], [0, Number.POSITIVE_INFINITY], 'bad'],
+          failed: [true],
+          durationSec: Number.NaN,
+        },
+        observations: [material({ name: '星塩', absSec: 1, amountText: '1g' })],
+      },
+      description: {
+        meta: { retrievedAt: 5, expiresAt: false } as unknown as SourceMeta,
+        lines: [{ name: '星塩', amountText: '1g', group: null }],
+      },
+      limits: {
+        maxObservations: Number.NaN,
+        maxLines: Number.POSITIVE_INFINITY,
+        dedupSec: true as unknown as number,
+        timeToleranceSec: false as unknown as number,
+        aliasPairs: [[1, 2], ['', '水'], ['小麦粉', '薄力粉'], 'nope'] as unknown as ReadonlyArray<
+          readonly [string, string]
+        >,
+      },
+    } as ReconcileInput);
+    expect(out.warnings).toEqual(
+      expect.arrayContaining(['invalid_option', 'invalid_meta', 'invalid_coverage']),
+    );
+    expect(out.provenance).toEqual({});
+    expect(out.materials.map((row) => row.name)).toEqual(['星塩']);
+    expect(out.coverage.processed).toEqual([]);
+    expect(out.coverage.complete).toBe(false);
+    expect(out.materials[0].selectedAmountText).toBe('1g');
+    expect(out.warnings).not.toContain('aliases_present');
+  });
+
+  it('uses timeToleranceSec for the timestamp ceiling and dedupSec only for overlap', () => {
+    const tight = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 10]], failed: [], durationSec: 10 },
+        observations: [
+          material({ name: '端塩', absSec: 11, amountText: '1g', clipId: 'a', clipStartSec: 0, clipEndSec: 12 }),
+          material({
+            name: '窓塩',
+            absSec: 2,
+            amountText: '2g',
+            clipId: 'left',
+            clipStartSec: 0,
+            clipEndSec: 10,
+          }),
+          material({
+            name: '窓塩',
+            absSec: 9,
+            amountText: '2g',
+            evidence: 'onscreen',
+            clipId: 'right',
+            clipStartSec: 8,
+            clipEndSec: 20,
+          }),
+        ],
+      },
+      limits: { dedupSec: 30, timeToleranceSec: 0 },
+    });
+    expect(tight.warnings).toContain('invalid_observation');
+    expect(tight.materials.map((row) => row.name)).toEqual(['窓塩']);
+    expect(tight.materials[0].candidates).toHaveLength(1);
+
+    const looseTime = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 10]], failed: [], durationSec: 10 },
+        observations: [
+          material({ name: '端塩', absSec: 20, amountText: '1g' }),
+          material({
+            name: '窓塩',
+            absSec: 2,
+            amountText: '2g',
+            clipId: 'left',
+            clipStartSec: 0,
+            clipEndSec: 10,
+          }),
+          material({
+            name: '窓塩',
+            absSec: 9,
+            amountText: '2g',
+            evidence: 'onscreen',
+            clipId: 'right',
+            clipStartSec: 8,
+            clipEndSec: 20,
+          }),
+        ],
+      },
+      limits: { dedupSec: 1, timeToleranceSec: 30 },
+    });
+    const byName = Object.fromEntries(looseTime.materials.map((row) => [row.name, row]));
+    expect(byName['端塩'].selectedAmountText).toBe('1g');
+    expect(byName['窓塩'].candidates).toHaveLength(2);
+    expect(looseTime.warnings).not.toContain('invalid_option');
+  });
+
+  it('caps accepted rows and stops scanning after four times the cap', () => {
+    const kept = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 5]], failed: [], durationSec: 5 },
+        observations: [
+          material({ name: '一', absSec: 1, amountText: '1' }),
+          material({ name: '二', absSec: 1, amountText: '1' }),
+          material({ name: '三', absSec: 1, amountText: '1' }),
+        ],
+      },
+      limits: { maxObservations: 1 },
+    });
+    expect(kept.materials.map((row) => row.name)).toEqual(['一']);
+    expect(kept.warnings).toContain('input_truncated');
+
+    const observations: VideoObservation[] = [
+      material({ name: '', absSec: 1 }),
+      material({ name: '', absSec: 1 }),
+      material({ name: '', absSec: 1 }),
+      material({ name: '', absSec: 1 }),
+      material({ name: '届かない', absSec: 1, amountText: '1' }),
+    ];
+    const scanned = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 5]], failed: [], durationSec: 5 },
+        observations,
+      },
+      limits: { maxObservations: 1 },
+    });
+    expect(scanned.materials.map((row) => row.name)).toEqual([]);
+    expect(scanned.warnings).toContain('input_truncated');
+    expect(scanned.warnings).toContain('invalid_observation');
   });
 });

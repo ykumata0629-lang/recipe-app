@@ -8,6 +8,9 @@ export type VideoObservation = {
   absSec: number | null;
   evidence: 'audio' | 'onscreen' | 'both';
   clipId: string;
+  /** Source clip window on the absolute timeline. Both ends are required for overlap dedup. */
+  clipStartSec?: number;
+  clipEndSec?: number;
   provenance: 'in_process' | 'summary_card';
 };
 
@@ -52,11 +55,17 @@ export type DraftMaterial = {
   name: string;
   group: string | null;
   candidates: AmountCandidate[];
-  /** Set only when exactly one distinct non-null amount exists and nothing conflicts. */
+  /** Set only from in-process video amounts: one distinct non-null value and no conflict. */
   selectedAmountText: string | null;
   status: DraftMaterialStatus;
   aliasOf?: string[];
   flags: string[];
+};
+
+export type StepSource = {
+  clipId: string;
+  absSec: number | null;
+  provenance: 'in_process' | 'summary_card';
 };
 
 export type DraftStep = {
@@ -65,6 +74,10 @@ export type DraftStep = {
   /** On-screen / spoken time is always approximate. */
   timeLabel: '目安';
   clipId: string;
+  provenance: 'in_process' | 'summary_card';
+  /** Every observation kept for this step, including summary-card rows. */
+  sources: StepSource[];
+  flags: string[];
 };
 
 export type CoverageSummary = {
@@ -85,9 +98,12 @@ export type ReconcileDraft = {
 export type ReconcileLimits = {
   maxObservations?: number;
   maxLines?: number;
-  /** Replace the default pair list. Compared after NFKC. */
+  /** Replace the default pair list. Compared after NFKC. Entries that are not two non-empty strings are skipped. */
   aliasPairs?: readonly (readonly [string, string])[];
+  /** Overlap expansion for clip dedup. Not the timestamp upper bound. */
   dedupSec?: number;
+  /** How far past durationSec an absSec may sit. Independent of dedupSec. */
+  timeToleranceSec?: number;
 };
 
 export type ReconcileInput = {
