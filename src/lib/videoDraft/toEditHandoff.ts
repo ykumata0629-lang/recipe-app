@@ -1,8 +1,9 @@
 /**
- * PERSISTENCE BLOCK — DB api_source only validates 'youtube' (isValidYoutubeApiColumns).
- * Saving gemini_video as youtube is forbidden; saving as api:null would bypass expiry purge.
- * createRecipe MUST NOT be called with video provenance until a schema migration adds a
- * supported non-youtube api_source with purge+backup. This module only hands off to the editor.
+ * Hands a confirmed review draft to the editor. A fresh video source is saved
+ * later as gemini_video (user-owned). It must not be stored as youtube, and it
+ * must not be stored with api null, which would skip provenance entirely.
+ * Model id is null until a caller supplies one. fetchedAt is the video
+ * provenance retrievedAt, not "now".
  */
 import {
   canConfirm,
@@ -12,11 +13,16 @@ import {
   type ReviewState,
 } from './reviewState';
 import type { ConfirmedVideoDraftInput, ConfirmedVideoDraftLabel } from './confirmedDraftStore';
+import { extractYouTubeVideoId } from '@/src/shared/youtube/videoId';
 
 export type BuildConfirmedSessionOptions = {
   sourceUrl: string | null;
   label: ConfirmedVideoDraftLabel;
   createdAtIso: string;
+  /** Overrides the id parsed from sourceUrl. Null is stored when neither is a video id. */
+  videoId?: string | null;
+  /** Null when the review path does not know the model. */
+  modelId?: string | null;
 };
 
 export type BuildConfirmedSessionResult =
@@ -75,6 +81,8 @@ export function buildConfirmedSession(
   });
 
   const provenance = provenanceForSave(state);
+  const videoId =
+    opts.videoId !== undefined ? opts.videoId : extractYouTubeVideoId(opts.sourceUrl ?? '') ?? null;
   const session: ConfirmedVideoDraftInput = {
     draftFingerprint: state.draftFingerprint,
     recipeDraft: { ingredients, steps: recipeDraft.steps.map((step) => ({ text: step.text })) },
@@ -91,6 +99,9 @@ export function buildConfirmedSession(
       earliestExpiresAt: provenance.earliestExpiresAt,
     },
     sourceUrl: opts.sourceUrl,
+    videoId: provenance.video ? videoId : null,
+    modelId: opts.modelId ?? null,
+    fetchedAt: provenance.video ? provenance.video.retrievedAt : null,
     createdAtIso: opts.createdAtIso,
     label: opts.label,
   };

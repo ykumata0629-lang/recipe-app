@@ -14,7 +14,7 @@ import {
 } from './recipes';
 import { originAfterEdit } from '@/src/lib/fieldOrigin';
 import { mergeRefreshedDraft } from '@/src/shared/youtube/refresh';
-import { MIGRATIONS } from './schema';
+import { LATEST_VERSION, MIGRATIONS } from './schema';
 import type { RecipeInput } from './types';
 
 jest.mock('expo-sqlite', () => ({
@@ -350,7 +350,8 @@ describe('migration v5 origin backfill', () => {
 
     await migrate(adapter);
     const version = await adapter.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
-    expect(version?.user_version).toBe(5);
+    expect(version?.user_version).toBe(LATEST_VERSION);
+    expect(version?.user_version).toBeGreaterThanOrEqual(6);
 
     const full = await adapter.getFirstAsync<{
       servings_origin: string | null;

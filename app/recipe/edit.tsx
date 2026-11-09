@@ -26,6 +26,8 @@ import {
 } from '@/src/lib/videoDraft/confirmedDraftStore';
 import { parseEditRouteParams } from '@/src/lib/videoDraft/routeParams';
 import { assertVideoDraftSaveAllowed, type VideoDraftSaveSession } from '@/src/lib/videoDraft/saveGuard';
+import { toRecipeInput } from '@/src/lib/videoDraft/toRecipeInput';
+import type { RecipeDraftInput } from '@/src/lib/videoDraft/reviewState';
 import type { ParsedIngredient } from '@/src/shared/parse/ingredientLine';
 import { commitDecimalQuantity, parseDecimalQuantity } from '@/src/shared/parse/quantity';
 import type { FieldOrigin } from '@/src/shared/youtube/derivedFields';
@@ -61,14 +63,28 @@ function toIngRows(items: ParsedIngredient[]): IngRow[] {
   }));
 }
 
+function draftForGeminiSave(
+  items: IngredientInput[],
+  stepItems: { text: string }[],
+): RecipeDraftInput {
+  return {
+    ingredients: items.map((item) => ({
+      name: item.name,
+      quantity: item.quantity ?? null,
+      unit: item.unit ?? null,
+      note: item.note ?? null,
+      raw: item.note ?? '',
+    })),
+    steps: stepItems,
+  };
+}
+
 function toStepRows(items: { text: string }[]): StepRow[] {
   if (items.length === 0) return [blankStep()];
   return items.map((item) => ({ key: nextKey('step'), text: item.text }));
 }
 
 const IMPORT_MISS = '取り込み用の下書きが見つかりません。もう一度URLから取り込んでください。';
-const VIDEO_SAVE_BLOCKED =
-  '動画由来の出典を安全に保存する仕組みがまだありません。YouTube以外の api_source への対応（移行）が必要です。';
 const VIDEO_SAVE_MISSING = '動画下書きの確認情報がないため保存できません。';
 const VIDEO_SAVE_STALE = '出典の期限が切れているか不明なため保存できません。';
 const ROUTE_AMBIGUOUS = 'レシピの指定が複数あるため開けません。';
@@ -77,6 +93,9 @@ const ROUTE_MALFORMED = 'レシピの指定が不正なため開けません。'
 type VideoEditGuard = VideoDraftSaveSession & {
   label: ConfirmedVideoDraftLabel;
   draftFingerprint: string;
+  videoId: string | null;
+  modelId: string | null;
+  fetchedAt: string | null;
 };
 
 export default function RecipeEditScreen() {
@@ -189,6 +208,9 @@ export default function RecipeEditScreen() {
             label: video.label,
             draftFingerprint: video.draftFingerprint,
             provenance: video.provenance,
+            videoId: video.videoId,
+            modelId: video.modelId,
+            fetchedAt: video.fetchedAt,
           });
           setTitle('');
           setDescription('');
@@ -308,16 +330,18 @@ export default function RecipeEditScreen() {
       Alert.alert('エラー', routeError === 'ambiguous_params' ? ROUTE_AMBIGUOUS : ROUTE_MALFORMED);
       return;
     }
+    let geminiPersist = false;
     if (parsedRoute.kind === 'video_draft') {
       const decision = assertVideoDraftSaveAllowed({ requested: true, session: videoGuard }, Date.now());
       if (!decision.ok) {
         const message =
-          decision.reason === 'missing_session'
-            ? VIDEO_SAVE_MISSING
-            : decision.reason === 'source_expired_or_unknown'
-              ? VIDEO_SAVE_STALE
-              : VIDEO_SAVE_BLOCKED;
+          decision.reason === 'missing_session' ? VIDEO_SAVE_MISSING : VIDEO_SAVE_STALE;
         Alert.alert('保存できません', message);
+        return;
+      }
+      geminiPersist = decision.persist === 'gemini_video';
+      if (geminiPersist && (videoGuard?.videoId == null || videoGuard.fetchedAt == null)) {
+        Alert.alert('保存できません', VIDEO_SAVE_MISSING);
         return;
       }
     }
@@ -369,7 +393,12 @@ export default function RecipeEditScreen() {
       totalMinutesNum = n;
     }
 
-    const payload = {
+    const stepsToSave = steps.filter((step) => step.text.trim()).map((step) => ({ text: step.text }));
+    const tagsToSave = tagsText
+      .split(/[,、]/)
+      .map((tag) => tag.trim())
+      .filter(Boolean);
+    const basePayload = {
       title,
       description: description || null,
       servings: servingsNum,
@@ -383,12 +412,29 @@ export default function RecipeEditScreen() {
       image_origin: originAfterEdit(imageOrigin, Boolean(imageUri?.trim()), api != null),
       api,
       ingredients: parsedIngredients,
-      steps: steps.filter((step) => step.text.trim()).map((step) => ({ text: step.text })),
-      tags: tagsText
-        .split(/[,、]/)
-        .map((tag) => tag.trim())
-        .filter(Boolean),
+      steps: stepsToSave,
+      tags: tagsToSave,
     };
+    const payload =
+      geminiPersist && videoGuard?.videoId && videoGuard.fetchedAt
+        ? toRecipeInput(draftForGeminiSave(parsedIngredients, stepsToSave), {
+            videoId: videoGuard.videoId,
+            modelId: videoGuard.modelId,
+            fetchedAt: videoGuard.fetchedAt,
+            sourceUrl: basePayload.source_url,
+            title: basePayload.title,
+            description: basePayload.description,
+            notes: basePayload.notes,
+            servings: basePayload.servings,
+            servings_unknown: basePayload.servings_unknown,
+            servings_origin: basePayload.servings_origin,
+            total_minutes: basePayload.total_minutes,
+            minutes_origin: basePayload.minutes_origin,
+            image_uri: basePayload.image_uri,
+            image_origin: basePayload.image_origin,
+            tags: basePayload.tags,
+          })
+        : basePayload;
 
     saveLock.current = true;
     setSaving(true);

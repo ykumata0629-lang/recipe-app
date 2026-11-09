@@ -118,6 +118,13 @@ export const MIGRATIONS: Migration[] = [
         AND length(trim(image_uri)) > 0;
     `,
   },
+  {
+    version: 6,
+    // gemini_video reuses api_channel_title as the model id. No new column.
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_recipes_api_source ON recipes(api_source);
+    `,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

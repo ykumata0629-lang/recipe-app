@@ -12,6 +12,9 @@ function session(fingerprint: string): ConfirmedVideoDraftInput {
     recipeDraft: { ingredients: [], steps: [{ text: fingerprint }] },
     provenance: { earliestExpiresAt: '2026-07-01T00:00:00.000Z' },
     sourceUrl: null,
+    videoId: null,
+    modelId: null,
+    fetchedAt: null,
     createdAtIso: '2026-06-01T00:00:00.000Z',
     label: 'synthetic',
   };

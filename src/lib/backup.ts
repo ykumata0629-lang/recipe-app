@@ -4,13 +4,17 @@
  * this document.
  *
  * image_uri is never written. Device-local paths are not portable, and restore
- * stores a null image. YouTube Data API content is not exported. Recipes that
- * still have api_source become a manual recipe with needsRefetch, a placeholder
- * title, the source URL, user notes, tags, timestamps, and only servings,
- * minutes, or image origin when that origin is exactly 'user'.
+ * stores a null image. YouTube Data API content is not exported. YouTube rows
+ * become a manual recipe with needsRefetch, a placeholder title, the source URL,
+ * user notes, tags, timestamps, and only servings, minutes, or image origin when
+ * that origin is exactly 'user'. A gemini_video row is user-owned: export keeps
+ * the title, description, ingredients, and steps, with needsRefetch false, and
+ * does not add API columns to the version 2 file.
  *
  * Format version 2 is what this app writes. Version 1 files are still accepted.
- * API-derived rows in a version 1 file are sanitized before insert.
+ * Any version 1 row with a non-empty api_source, including gemini_video, is
+ * sanitized before insert. Legitimate gemini content arrives only as version 2
+ * with needsRefetch false and no api_* keys.
  *
  * Ingredient `note` is the stored line (raw text when the amount was uncertain).
  * `raw_text` repeats that same string so the raw line is explicit in the file.
@@ -94,7 +98,10 @@ export type BackupRecipe = {
   ingredients: BackupIngredient[];
   steps: BackupStep[];
   tags: BackupTag[];
-  /** True when the row was YouTube API data and must be stored as a manual recipe. */
+  /**
+   * True when the row was YouTube API data and must be stored as a manual recipe.
+   * gemini_video exports set this false and keep the recipe body.
+   */
   needsRefetch: boolean;
 };
 
@@ -599,6 +606,8 @@ export function hasApiDerivedContent(recipe: {
   api_fetched_at: string | null;
   api_expires_at: string | null;
 }): boolean {
+  // Version 1 sanitization: any non-empty api_source is API-derived, including
+  // gemini_video. A relabeled YouTube body must not pass through as user content.
   return [
     recipe.api_source,
     recipe.api_video_id,
@@ -659,8 +668,10 @@ function manualFromV1(recipe: BackupRecipeV1): BackupRecipe {
 }
 
 /**
- * Shape written to SQLite. Version 1 API rows and version 2 needsRefetch rows
- * lose API content here. Call this inside the restore transaction, before insert.
+ * Shape written to SQLite. Version 1 rows with any non-empty api_source, and
+ * version 2 rows with needsRefetch, lose API content here. Version 2 has no
+ * api_* fields; a needsRefetch false body is restored as written. Call this
+ * inside the restore transaction, before insert.
  */
 export function prepareRestoredRecipe(
   version: 1 | 2,
@@ -668,6 +679,7 @@ export function prepareRestoredRecipe(
 ): BackupRecipe {
   if (version === 2) {
     const current = recipe as BackupRecipe;
+    // BackupRecipe has no api_* keys. Do not invent a second check here.
     if (!current.needsRefetch) return current;
     return sanitizeApiDerivedRecipe(current);
   }

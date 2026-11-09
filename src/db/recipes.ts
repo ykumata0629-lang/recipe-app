@@ -6,6 +6,11 @@ import {
   type FieldOrigin,
 } from '@/src/shared/youtube/derivedFields';
 import {
+  fromColumns,
+  isValidGeminiVideoApiColumns,
+  toColumns,
+} from '@/src/shared/youtube/geminiProvenance';
+import {
   INVALID_PROVENANCE_MESSAGE,
   isValidYoutubeApiColumns,
 } from '@/src/shared/youtube/provenance';
@@ -13,6 +18,7 @@ import { shouldPurgeYoutubeData } from '@/src/shared/youtube/purge';
 
 import { getDb } from './client';
 import type {
+  GeminiVideoApiColumns,
   Ingredient,
   ListRecipesOptions,
   Recipe,
@@ -23,6 +29,11 @@ import type {
   Tag,
   YoutubeApiColumns,
 } from './types';
+
+/** YouTube and Gemini video provenance cannot replace each other on update. */
+const API_SOURCE_SWITCH_MESSAGE = 'YouTube由来とGemini動画由来は切り替えできません';
+
+type StoredApiColumns = YoutubeApiColumns | GeminiVideoApiColumns;
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -93,16 +104,44 @@ function originForWrite(
   return 'api';
 }
 
-/** Reject a supplied API object that is not a valid YouTube provenance. Null clears it. */
-function apiForWrite(api: RecipeInput['api'], now: Date): YoutubeApiColumns | null {
+/** YouTube columns as-is. Gemini model id is written into api_channel_title. */
+function columnsForPersist(api: StoredApiColumns | null): {
+  api_source: string;
+  api_video_id: string;
+  api_channel_title: string | null;
+  api_fetched_at: string;
+  api_expires_at: string | null;
+} | null {
   if (api == null) return null;
-  if (!isValidYoutubeApiColumns(api, now)) {
-    throw new Error(INVALID_PROVENANCE_MESSAGE);
-  }
+  if (api.api_source === 'gemini_video') return toColumns(api);
   return api;
 }
 
-async function readStoredApi(id: string): Promise<YoutubeApiColumns | null> {
+/**
+ * Accept valid YouTube provenance or valid Gemini video provenance.
+ * Null clears stored API columns. Anything else is rejected.
+ * YouTube validation is unchanged: a Gemini object never satisfies it.
+ */
+function apiForWrite(api: RecipeInput['api'], now: Date): StoredApiColumns | null {
+  if (api == null) return null;
+  if (isValidYoutubeApiColumns(api, now)) return api;
+  if (isValidGeminiVideoApiColumns(api, now)) return api;
+  throw new Error(INVALID_PROVENANCE_MESSAGE);
+}
+
+function rejectApiSourceSwitch(
+  existingSource: string | null,
+  next: StoredApiColumns | null,
+): void {
+  if (next == null) return;
+  const fromYoutube = existingSource === 'youtube' && next.api_source === 'gemini_video';
+  const fromGemini = existingSource === 'gemini_video' && next.api_source === 'youtube';
+  if (fromYoutube || fromGemini) {
+    throw new Error(API_SOURCE_SWITCH_MESSAGE);
+  }
+}
+
+async function readStoredApi(id: string): Promise<StoredApiColumns | null> {
   const db = await getDb();
   const row = await db.getFirstAsync<{
     api_source: string | null;
@@ -116,6 +155,19 @@ async function readStoredApi(id: string): Promise<YoutubeApiColumns | null> {
     [id],
   );
   if (!row || row.api_source == null || row.api_source === '') return null;
+  if (row.api_source === 'gemini_video') {
+    const candidate = fromColumns({
+      api_source: 'gemini_video',
+      api_video_id: row.api_video_id ?? '',
+      api_channel_title: row.api_channel_title,
+      api_fetched_at: row.api_fetched_at ?? '',
+      api_expires_at: null,
+    });
+    if (!isValidGeminiVideoApiColumns(candidate, new Date())) {
+      throw new Error(INVALID_PROVENANCE_MESSAGE);
+    }
+    return candidate;
+  }
   const candidate = {
     api_source: 'youtube' as const,
     api_video_id: row.api_video_id ?? '',
@@ -318,7 +370,7 @@ async function insertChildren(
 
 export async function createRecipe(input: RecipeInput): Promise<string> {
   const now = new Date();
-  const api = apiForWrite(input.api, now);
+  const api = columnsForPersist(apiForWrite(input.api, now));
   const title = input.title.trim();
   if (!title) throw new Error('タイトルは必須です');
   const db = await getDb();
@@ -385,8 +437,9 @@ export async function updateRecipe(
     [id],
   );
   if (!existing) throw new Error('レシピが見つかりません');
+  if (suppliedApi !== undefined) rejectApiSourceSwitch(existing.api_source, suppliedApi);
 
-  const api = suppliedApi === undefined ? await readStoredApi(id) : suppliedApi;
+  const api = columnsForPersist(suppliedApi === undefined ? await readStoredApi(id) : suppliedApi);
   // A recipe saved without YouTube data had only user-entered values, so an unset
   // origin there is an established 'user' origin (first import onto a manual recipe).
   const storedManual = existing.api_source == null || existing.api_source === '';
@@ -450,7 +503,8 @@ export async function softDeleteRecipe(id: string): Promise<void> {
     [id],
   );
   if (!row) return;
-  if (row.api_source != null && row.api_source !== '') {
+  // Only YouTube API rows lose their body. gemini_video and manual stay intact.
+  if (row.api_source === 'youtube') {
     await clearApiDerivedContent(id, CLEARED_YOUTUBE_TITLE);
   }
   const ts = nowIso();
@@ -510,6 +564,6 @@ export async function clearYoutubeDerivedData(id: string): Promise<void> {
     `SELECT api_source FROM recipes WHERE id = ?`,
     [id],
   );
-  if (!row || row.api_source !== 'youtube') return;
+  if (!row || (row.api_source !== 'youtube' && row.api_source !== 'gemini_video')) return;
   await clearApiDerivedContent(id, CLEARED_YOUTUBE_TITLE);
 }

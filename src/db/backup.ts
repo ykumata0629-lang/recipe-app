@@ -118,7 +118,9 @@ function toPortableRecipe(
     minutes_origin: asOrigin(row.minutes_origin),
     image_origin: asOrigin(row.image_origin),
   };
-  if (row.api_source != null && row.api_source.trim() !== '') {
+  // YouTube API rows lose their body. gemini_video is user-owned and is exported
+  // like a manual recipe: body kept, needsRefetch false, no api_* keys.
+  if (row.api_source != null && row.api_source.trim() !== '' && row.api_source !== 'gemini_video') {
     return sanitizeApiDerivedRecipe(shared);
   }
   return {

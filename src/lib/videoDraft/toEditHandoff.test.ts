@@ -105,5 +105,22 @@ describe('toEditHandoff', () => {
     expect(JSON.stringify(built.session.provenance)).toBe(JSON.stringify(provenanceForSave(edited)));
     expect(built.session.provenance.video?.retrievedAt).toBe(RETRIEVED);
     expect(built.session.provenance.video?.expiresAt).toBe(FRESH_EXPIRY);
+    expect(built.session.fetchedAt).toBe(RETRIEVED);
+    expect(built.session.modelId).toBeNull();
+    expect(built.session.videoId).toBeNull();
+  });
+
+  it('copies the video id from a watch URL and keeps a caller model id', () => {
+    const built = buildConfirmedSession(readyState(), NOW, {
+      sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      label: 'synthetic',
+      createdAtIso: '2026-06-01T00:00:00.000Z',
+      modelId: null,
+    });
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.session.videoId).toBe('dQw4w9WgXcQ');
+    expect(built.session.modelId).toBeNull();
+    expect(built.session.fetchedAt).toBe(RETRIEVED);
   });
 });
