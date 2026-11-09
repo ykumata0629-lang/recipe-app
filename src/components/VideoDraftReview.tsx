@@ -27,7 +27,7 @@ type ProvenanceForSave = ReturnType<typeof provenanceForSave>;
 export type VideoDraftReviewProps = {
   draft: ReconcileDraft;
   nowMs: () => number;
-  onConfirm: (input: RecipeDraftInput, provenance: ProvenanceForSave) => void;
+  onConfirm: (input: RecipeDraftInput, provenance: ProvenanceForSave, state: ReviewState) => void;
   onCancel: () => void;
 };
 
@@ -270,7 +270,7 @@ export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel }: VideoDra
           if (state.draftFingerprint !== draftFingerprint(draft)) return;
           const confirmedAt = nowMs();
           if (!canConfirm(state, confirmedAt).ok) return;
-          onConfirm(toRecipeDraftInput(state, confirmedAt), provenanceForSave(state));
+          onConfirm(toRecipeDraftInput(state, confirmedAt), provenanceForSave(state), state);
         }}
       >
         <Text style={styles.primaryText}>この内容で確認する</Text>

@@ -1,10 +1,12 @@
 import { useRouter } from 'expo-router';
 import { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { VideoDraftReview } from '@/src/components/VideoDraftReview';
 import { md3 } from '@/constants/theme';
-import type { RecipeDraftInput } from '@/src/lib/videoDraft/reviewState';
+import { putConfirmedVideoDraft } from '@/src/lib/videoDraft/confirmedDraftStore';
+import type { RecipeDraftInput, ReviewState } from '@/src/lib/videoDraft/reviewState';
+import { buildConfirmedSession } from '@/src/lib/videoDraft/toEditHandoff';
 import type { ReconcileDraft } from '@/src/shared/reconcile/types';
 
 export default function VideoDraftDevRoute() {
@@ -21,17 +23,40 @@ export default function VideoDraftDevRoute() {
 
 const SIMULATED_NOW = Date.parse('2026-06-01T00:00:00.000Z');
 
+type HeldPreview = { input: RecipeDraftInput; state: ReviewState; nowMs: number };
+
 function VideoDraftDevBody({ draft }: { draft: ReconcileDraft }) {
   const router = useRouter();
-  const [preview, setPreview] = useState<RecipeDraftInput | null>(null);
+  const [preview, setPreview] = useState<HeldPreview | null>(null);
   const [realClock, setRealClock] = useState(false);
+
+  const openConfirmedInEditor = () => {
+    if (!preview) return;
+    const built = buildConfirmedSession(preview.state, preview.nowMs, {
+      sourceUrl: null,
+      label: 'synthetic',
+      createdAtIso: new Date(preview.nowMs).toISOString(),
+    });
+    if (!built.ok) {
+      Alert.alert('編集へ進めません', built.reasons.join('\n'));
+      return;
+    }
+    const id = putConfirmedVideoDraft(built.session);
+    router.push(`/recipe/edit?videoDraftId=${id}`);
+  };
 
   if (preview) {
     return (
       <ScrollView style={styles.container} contentContainerStyle={styles.content}>
         <Text style={styles.title}>架空データで確認する試作（動画取り込みはまだ動きません）</Text>
         <Text style={styles.note}>保存連携は未実装</Text>
-        <Text style={styles.json}>{JSON.stringify(preview, null, 2)}</Text>
+        <Text style={styles.note}>
+          本番の動画APIも、Gemini由来の出典をデータベースへ残す処理も、まだつながっていません。
+        </Text>
+        <Text style={styles.json}>{JSON.stringify(preview.input, null, 2)}</Text>
+        <Pressable style={styles.editLink} onPress={openConfirmedInEditor}>
+          <Text style={styles.editLinkText}>確認済み下書きを編集へ</Text>
+        </Pressable>
         <Pressable style={styles.cancel} onPress={() => router.back()}>
           <Text style={styles.cancelText}>戻る</Text>
         </Pressable>
@@ -53,7 +78,9 @@ function VideoDraftDevBody({ draft }: { draft: ReconcileDraft }) {
       <VideoDraftReview
         draft={draft}
         nowMs={realClock ? () => Date.now() : () => SIMULATED_NOW}
-        onConfirm={(input) => setPreview(input)}
+        onConfirm={(input, _provenance, state) =>
+          setPreview({ input, state, nowMs: realClock ? Date.now() : SIMULATED_NOW })
+        }
         onCancel={() => router.back()}
       />
     </View>
@@ -90,6 +117,14 @@ const styles = StyleSheet.create({
     color: md3.onSurface,
     fontFamily: 'monospace',
   },
+  editLink: {
+    marginTop: 16,
+    backgroundColor: '#2f6fed',
+    borderRadius: 12,
+    paddingVertical: 14,
+    alignItems: 'center',
+  },
+  editLinkText: { color: '#fff', fontSize: 16, fontWeight: '700' },
   cancel: { marginTop: 16, alignItems: 'center', paddingVertical: 12 },
   cancelText: { color: md3.onSurfaceVariant, fontSize: 15 },
 });
