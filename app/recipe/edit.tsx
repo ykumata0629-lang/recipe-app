@@ -1,5 +1,5 @@
 import { useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Pressable,
@@ -15,12 +15,17 @@ import {
   getRecipe,
   purgeExpiredYoutubeData,
   updateRecipe,
-  type IngredientInput,
-  type StepInput,
-  type YoutubeApiColumns,
-} from '@/src/db';
+} from '@/src/db/recipes';
+import type { IngredientInput, StepInput, YoutubeApiColumns } from '@/src/db/types';
 import { originAfterEdit } from '@/src/lib/fieldOrigin';
 import { clearImportSession, readImportSession } from '@/src/lib/importDraftStore';
+import {
+  clearConfirmedVideoDraft,
+  readConfirmedVideoDraft,
+  type ConfirmedVideoDraftLabel,
+} from '@/src/lib/videoDraft/confirmedDraftStore';
+import { parseEditRouteParams } from '@/src/lib/videoDraft/routeParams';
+import { assertVideoDraftSaveAllowed, type VideoDraftSaveSession } from '@/src/lib/videoDraft/saveGuard';
 import type { ParsedIngredient } from '@/src/shared/parse/ingredientLine';
 import { commitDecimalQuantity, parseDecimalQuantity } from '@/src/shared/parse/quantity';
 import type { FieldOrigin } from '@/src/shared/youtube/derivedFields';
@@ -34,10 +39,6 @@ let keySeq = 0;
 function nextKey(prefix: string): string {
   keySeq += 1;
   return `${prefix}-${keySeq}`;
-}
-
-function firstParam(value: string | string[] | undefined): string | undefined {
-  return Array.isArray(value) ? value[0] : value;
 }
 
 function blankIngredient(): IngRow {
@@ -65,10 +66,26 @@ function toStepRows(items: { text: string }[]): StepRow[] {
   return items.map((item) => ({ key: nextKey('step'), text: item.text }));
 }
 
+const IMPORT_MISS = '取り込み用の下書きが見つかりません。もう一度URLから取り込んでください。';
+const VIDEO_SAVE_BLOCKED =
+  '動画由来の出典を安全に保存する仕組みがまだありません。YouTube以外の api_source への対応（移行）が必要です。';
+const VIDEO_SAVE_MISSING = '動画下書きの確認情報がないため保存できません。';
+const VIDEO_SAVE_STALE = '出典の期限が切れているか不明なため保存できません。';
+const ROUTE_AMBIGUOUS = 'レシピの指定が複数あるため開けません。';
+const ROUTE_MALFORMED = 'レシピの指定が不正なため開けません。';
+
+type VideoEditGuard = VideoDraftSaveSession & {
+  label: ConfirmedVideoDraftLabel;
+  draftFingerprint: string;
+};
+
 export default function RecipeEditScreen() {
-  const params = useLocalSearchParams<{ id?: string; draftId?: string }>();
-  const id = firstParam(params.id);
-  const draftId = firstParam(params.draftId);
+  const params = useLocalSearchParams<{ id?: string; draftId?: string; videoDraftId?: string }>();
+  const parsedRoute = parseEditRouteParams(params);
+  const routeError = parsedRoute.ok ? null : parsedRoute.reason;
+  const id = parsedRoute.ok && parsedRoute.kind === 'manual' ? parsedRoute.id : undefined;
+  const draftId = parsedRoute.ok && parsedRoute.kind === 'youtube_import' ? parsedRoute.draftId : undefined;
+  const videoDraftId = parsedRoute.ok && parsedRoute.kind === 'video_draft' ? parsedRoute.videoDraftId : undefined;
   const isEdit = Boolean(id);
   const router = useRouter();
   const navigation = useNavigation();
@@ -91,12 +108,20 @@ export default function RecipeEditScreen() {
   const [saving, setSaving] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [videoGuard, setVideoGuard] = useState<VideoEditGuard | null>(null);
+  const saveLock = useRef(false);
 
   useEffect(() => {
     navigation.setOptions({
       title: isEdit ? 'レシピ編集' : 'レシピ追加',
     });
   }, [navigation, isEdit]);
+
+  useEffect(() => {
+    if (routeError == null) return;
+    Alert.alert('エラー', routeError === 'ambiguous_params' ? ROUTE_AMBIGUOUS : ROUTE_MALFORMED);
+    router.back();
+  }, [routeError, router]);
 
   useEffect(() => {
     if (!draftId) return;
@@ -107,6 +132,16 @@ export default function RecipeEditScreen() {
       clearImportSession(draftId);
     });
   }, [navigation, draftId]);
+
+  useEffect(() => {
+    if (!videoDraftId) return;
+    const nav = navigation as unknown as {
+      addListener: (type: 'beforeRemove', callback: () => void) => () => void;
+    };
+    return nav.addListener('beforeRemove', () => {
+      clearConfirmedVideoDraft(videoDraftId);
+    });
+  }, [navigation, videoDraftId]);
 
   const applyMerged = useCallback((merged: RefreshMerged) => {
     setTitle(merged.title);
@@ -128,6 +163,10 @@ export default function RecipeEditScreen() {
   }, []);
 
   useEffect(() => {
+    if (routeError != null) {
+      setLoaded(true);
+      return;
+    }
     let cancelled = false;
     (async () => {
       await purgeExpiredYoutubeData(new Date());
@@ -139,6 +178,32 @@ export default function RecipeEditScreen() {
         if (!recipe) {
           Alert.alert('エラー', 'レシピが見つかりません');
           router.back();
+          return;
+        }
+      }
+
+      if (videoDraftId) {
+        const video = readConfirmedVideoDraft(videoDraftId);
+        if (video) {
+          setVideoGuard({
+            label: video.label,
+            draftFingerprint: video.draftFingerprint,
+            provenance: video.provenance,
+          });
+          setTitle('');
+          setDescription('');
+          setSourceUrl(video.sourceUrl ?? '');
+          setIngredients(toIngRows(video.recipeDraft.ingredients));
+          setSteps(toStepRows(video.recipeDraft.steps));
+          setApi(null);
+          setImportNotice(null);
+        } else {
+          setVideoGuard(null);
+          setApi(null);
+          setImportNotice(IMPORT_MISS);
+        }
+        if (video) {
+          if (!cancelled) setLoaded(true);
           return;
         }
       }
@@ -221,27 +286,41 @@ export default function RecipeEditScreen() {
           setSourceUrl(session.sourceUrl);
           setImportNotice(session.notice);
         } else {
-          setImportNotice(
-            '取り込み用の下書きが見つかりません。もう一度URLから取り込んでください。',
-          );
+          setImportNotice(IMPORT_MISS);
         }
       } else if (draftId && !session) {
-        setImportNotice(
-          '取り込み用の下書きが見つかりません。もう一度URLから取り込んでください。',
-        );
+        setImportNotice(IMPORT_MISS);
       }
       if (!cancelled) setLoaded(true);
     })();
     return () => {
       cancelled = true;
     };
-  }, [id, draftId, router, applyMerged]);
+  }, [routeError, id, draftId, videoDraftId, router, applyMerged]);
 
   const updateIng = (key: string, patch: Partial<IngRow>) => {
     setIngredients((rows) => rows.map((row) => (row.key === key ? { ...row, ...patch } : row)));
   };
 
   const onSave = async () => {
+    if (saving || saveLock.current) return;
+    if (!parsedRoute.ok) {
+      Alert.alert('エラー', routeError === 'ambiguous_params' ? ROUTE_AMBIGUOUS : ROUTE_MALFORMED);
+      return;
+    }
+    if (parsedRoute.kind === 'video_draft') {
+      const decision = assertVideoDraftSaveAllowed({ requested: true, session: videoGuard }, Date.now());
+      if (!decision.ok) {
+        const message =
+          decision.reason === 'missing_session'
+            ? VIDEO_SAVE_MISSING
+            : decision.reason === 'source_expired_or_unknown'
+              ? VIDEO_SAVE_STALE
+              : VIDEO_SAVE_BLOCKED;
+        Alert.alert('保存できません', message);
+        return;
+      }
+    }
     if (!title.trim()) {
       Alert.alert('入力エラー', 'タイトルを入力してください');
       return;
@@ -311,6 +390,7 @@ export default function RecipeEditScreen() {
         .filter(Boolean),
     };
 
+    saveLock.current = true;
     setSaving(true);
     try {
       if (draftId) clearImportSession(draftId);
@@ -324,6 +404,7 @@ export default function RecipeEditScreen() {
     } catch (error) {
       Alert.alert('保存エラー', error instanceof Error ? error.message : String(error));
     } finally {
+      saveLock.current = false;
       setSaving(false);
     }
   };
@@ -509,6 +590,7 @@ export default function RecipeEditScreen() {
         style={styles.cancelBtn}
         onPress={() => {
           if (draftId) clearImportSession(draftId);
+          if (videoDraftId) clearConfirmedVideoDraft(videoDraftId);
           router.back();
         }}
       >
