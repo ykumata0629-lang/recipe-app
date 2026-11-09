@@ -239,8 +239,8 @@ describe('backup bounds', () => {
     expect(kept.title).toBe('手作り');
   });
 
-  it('keeps a version 1 gemini_video body and still sanitizes legacy youtube', () => {
-    const gemini: BackupRecipeV1 = {
+  it('sanitizes a version 1 body relabeled gemini_video and a plain youtube row', () => {
+    const relabeled: BackupRecipeV1 = {
       id: 'gem-1',
       title: '星空シチュー',
       description: '動画から起こした説明',
@@ -265,24 +265,51 @@ describe('backup bounds', () => {
       steps: [{ id: 'gem-1-step', recipe_id: 'gem-1', position: 0, text: '煮込む' }],
       tags: [],
     };
-    expect(hasApiDerivedContent(gemini)).toBe(false);
-    const parsed = parseBackup(file([gemini], 1));
+    expect(hasApiDerivedContent(relabeled)).toBe(true);
+    const parsed = parseBackup(file([relabeled], 1));
     const prepared = prepareRestoredRecipe(1, parsed.recipes[0]);
-    expect(prepared.needsRefetch).toBe(false);
-    expect(prepared.title).toBe('星空シチュー');
-    expect(prepared.description).toBe('動画から起こした説明');
-    expect(prepared.ingredients.map((item) => item.name)).toEqual(['塩']);
-    expect(prepared.steps.map((step) => step.text)).toEqual(['煮込む']);
-    expect(prepared.source_url).toBe(gemini.source_url);
+    expect(prepared.title).toBe(YOUTUBE_BACKUP_TITLE);
+    expect(prepared.ingredients).toEqual([]);
+    expect(prepared.steps).toEqual([]);
+    expect(prepared.needsRefetch).toBe(true);
+    expect(prepared.notes).toBe('メモ');
     expect(JSON.stringify(prepared)).not.toContain('api_source');
     expect(JSON.stringify(prepared)).not.toContain('gemini-test');
 
-    const youtube = { ...gemini, id: 'yt-1', api_source: 'youtube', api_expires_at: '2099-01-01T00:00:00.000Z' };
-    youtube.ingredients = [ingredient('yt-1')];
+    const youtube = {
+      ...relabeled,
+      id: 'yt-1',
+      api_source: 'youtube',
+      api_expires_at: '2099-01-01T00:00:00.000Z',
+      ingredients: [ingredient('yt-1')],
+    };
     expect(hasApiDerivedContent(youtube)).toBe(true);
     const youtubePrepared = prepareRestoredRecipe(1, youtube);
     expect(youtubePrepared.title).toBe(YOUTUBE_BACKUP_TITLE);
     expect(youtubePrepared.ingredients).toEqual([]);
     expect(youtubePrepared.needsRefetch).toBe(true);
+  });
+
+  it('restores a version 2 needsRefetch false body and rejects api_* labels', () => {
+    // BackupRecipe v2 has no api_* fields. A crafted file cannot smuggle a
+    // YouTube body by adding api_source: the parser requires exact keys.
+    const smuggled = {
+      ...manualV2('smuggle'),
+      title: 'YouTube body',
+      needsRefetch: false,
+      api_source: 'gemini_video',
+      api_video_id: 'dQw4w9WgXcQ',
+    };
+    expect(() => parseBackup(file([smuggled], 2))).toThrow(BackupFormatError);
+
+    const legitimate = manualV2('gemini-export');
+    legitimate.title = '星空シチュー';
+    legitimate.needsRefetch = false;
+    const kept = prepareRestoredRecipe(2, parseBackup(file([legitimate], 2)).recipes[0]);
+    expect(kept.title).toBe('星空シチュー');
+    expect(kept.ingredients).toEqual(legitimate.ingredients);
+    expect(kept.steps).toEqual(legitimate.steps);
+    expect(kept.needsRefetch).toBe(false);
+    expect(JSON.stringify(kept)).not.toContain('api_source');
   });
 });

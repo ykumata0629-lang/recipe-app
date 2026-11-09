@@ -6,7 +6,7 @@ import { EXPIRED_YOUTUBE_TITLE } from '@/src/shared/youtube/constants';
 import type { GeminiVideoApiColumns } from '@/src/shared/youtube/geminiProvenance';
 
 import { getDb } from './client';
-import { createRecipe, getRecipe, purgeExpiredYoutubeData, updateRecipe } from './recipes';
+import { createRecipe, getRecipe, purgeExpiredYoutubeData, softDeleteRecipe, updateRecipe } from './recipes';
 import { MIGRATIONS } from './schema';
 import type { RecipeInput } from './types';
 
@@ -208,6 +208,26 @@ describe('sqlite gemini_video recipes', () => {
     expect(geminiRow?.title).toBe('Gem');
     expect(geminiRow?.api_source).toBe('gemini_video');
     expect(geminiRow?.api_channel_title).toBe('gemini-2.0-flash');
+  });
+
+  it('soft-deletes a gemini_video row without clearing title or ingredients', async () => {
+    await migrate(adapter);
+    const id = await createRecipe(baseInput({ api: geminiApi() }));
+    await softDeleteRecipe(id);
+    expect(await getRecipe(id)).toBeNull();
+    const raw = await adapter.getFirstAsync<{
+      title: string;
+      deleted_at: string | null;
+      api_source: string | null;
+    }>('SELECT title, deleted_at, api_source FROM recipes WHERE id = ?', [id]);
+    expect(raw?.deleted_at).toBeTruthy();
+    expect(raw?.title).toBe('Gemini soup');
+    expect(raw?.api_source).toBe('gemini_video');
+    const ingredients = await adapter.getFirstAsync<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM ingredients WHERE recipe_id = ?',
+      [id],
+    );
+    expect(Number(ingredients?.n)).toBe(1);
   });
 
   it('rejects create with invalid gemini provenance', async () => {

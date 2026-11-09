@@ -503,7 +503,8 @@ export async function softDeleteRecipe(id: string): Promise<void> {
     [id],
   );
   if (!row) return;
-  if (row.api_source != null && row.api_source !== '') {
+  // Only YouTube API rows lose their body. gemini_video and manual stay intact.
+  if (row.api_source === 'youtube') {
     await clearApiDerivedContent(id, CLEARED_YOUTUBE_TITLE);
   }
   const ts = nowIso();
