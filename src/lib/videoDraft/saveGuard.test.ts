@@ -2,9 +2,19 @@ import { assertVideoDraftSaveAllowed, type VideoDraftSaveSession } from './saveG
 
 const NOW = Date.parse('2026-06-01T00:00:00.000Z');
 
-const videoMeta = {
+const freshMeta = {
   retrievedAt: '2026-05-01T00:00:00.000Z',
   expiresAt: '2026-07-01T00:00:00.000Z',
+};
+
+const expiredMeta = {
+  retrievedAt: '2026-05-01T00:00:00.000Z',
+  expiresAt: '2026-05-15T00:00:00.000Z',
+};
+
+const unknownMeta = {
+  retrievedAt: 'not-a-date',
+  expiresAt: 'also-not',
 };
 
 function session(provenance: VideoDraftSaveSession['provenance']): VideoDraftSaveSession {
@@ -12,23 +22,94 @@ function session(provenance: VideoDraftSaveSession['provenance']): VideoDraftSav
 }
 
 describe('assertVideoDraftSaveAllowed', () => {
-  it('refuses any session that still carries video provenance', () => {
-    expect(assertVideoDraftSaveAllowed(session({ video: videoMeta, earliestExpiresAt: videoMeta.expiresAt }), NOW)).toEqual({
+  it('G1 fails closed when a video-draft save has no session', () => {
+    expect(assertVideoDraftSaveAllowed({ requested: true, session: null }, NOW)).toEqual({
       ok: false,
-      reason: 'persistence_unsupported',
+      reason: 'missing_session',
     });
+  });
+
+  it('G2 allows every session when a video-draft save was not requested', () => {
+    expect(assertVideoDraftSaveAllowed({ requested: false, session: null }, NOW)).toEqual({ ok: true });
     expect(
       assertVideoDraftSaveAllowed(
-        session({ video: videoMeta, description: videoMeta, earliestExpiresAt: videoMeta.expiresAt }),
+        { requested: false, session: session({ video: freshMeta, earliestExpiresAt: freshMeta.expiresAt }) },
+        NOW,
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      assertVideoDraftSaveAllowed(
+        {
+          requested: false,
+          session: session({ description: expiredMeta, earliestExpiresAt: expiredMeta.expiresAt }),
+        },
+        NOW,
+      ),
+    ).toEqual({ ok: true });
+  });
+
+  it('G3 refuses any session that still carries video provenance', () => {
+    expect(
+      assertVideoDraftSaveAllowed(
+        { requested: true, session: session({ video: freshMeta, earliestExpiresAt: freshMeta.expiresAt }) },
+        NOW,
+      ),
+    ).toEqual({ ok: false, reason: 'persistence_unsupported' });
+    expect(
+      assertVideoDraftSaveAllowed(
+        {
+          requested: true,
+          session: session({
+            video: freshMeta,
+            description: freshMeta,
+            earliestExpiresAt: freshMeta.expiresAt,
+          }),
+        },
         NOW,
       ).ok,
     ).toBe(false);
   });
 
-  it('allows a missing session and description-only provenance', () => {
-    expect(assertVideoDraftSaveAllowed(null, NOW)).toEqual({ ok: true });
+  it('G4 checks every present description source and leaves expiry fields untouched', () => {
+    const fresh = session({ description: { ...freshMeta }, earliestExpiresAt: freshMeta.expiresAt });
+    expect(assertVideoDraftSaveAllowed({ requested: true, session: fresh }, NOW)).toEqual({ ok: true });
+    expect(fresh.provenance.description).toEqual(freshMeta);
+    expect(fresh.provenance.earliestExpiresAt).toBe(freshMeta.expiresAt);
+
     expect(
-      assertVideoDraftSaveAllowed(session({ description: videoMeta, earliestExpiresAt: videoMeta.expiresAt }), NOW),
+      assertVideoDraftSaveAllowed(
+        { requested: true, session: session({ description: expiredMeta, earliestExpiresAt: expiredMeta.expiresAt }) },
+        NOW,
+      ),
+    ).toEqual({ ok: false, reason: 'source_expired_or_unknown' });
+
+    expect(
+      assertVideoDraftSaveAllowed(
+        { requested: true, session: session({ description: unknownMeta, earliestExpiresAt: null }) },
+        NOW,
+      ),
+    ).toEqual({ ok: false, reason: 'source_expired_or_unknown' });
+
+    expect(
+      assertVideoDraftSaveAllowed(
+        {
+          requested: true,
+          session: session({ description: { retrievedAt: freshMeta.retrievedAt, expiresAt: null }, earliestExpiresAt: null }),
+        },
+        NOW,
+      ),
+    ).toEqual({ ok: false, reason: 'source_expired_or_unknown' });
+
+    expect(
+      assertVideoDraftSaveAllowed({ requested: true, session: session({ earliestExpiresAt: null }) }, NOW),
     ).toEqual({ ok: true });
+
+    const boundary = Date.parse(freshMeta.expiresAt);
+    expect(
+      assertVideoDraftSaveAllowed(
+        { requested: true, session: session({ description: freshMeta, earliestExpiresAt: freshMeta.expiresAt }) },
+        boundary,
+      ),
+    ).toEqual({ ok: false, reason: 'source_expired_or_unknown' });
   });
 });

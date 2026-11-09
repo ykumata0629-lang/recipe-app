@@ -1,5 +1,5 @@
 import { useRouter } from 'expo-router';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { VideoDraftReview } from '@/src/components/VideoDraftReview';
@@ -23,19 +23,27 @@ export default function VideoDraftDevRoute() {
 
 const SIMULATED_NOW = Date.parse('2026-06-01T00:00:00.000Z');
 
-type HeldPreview = { input: RecipeDraftInput; state: ReviewState; nowMs: number };
+type HeldPreview = { input: RecipeDraftInput; state: ReviewState };
 
 function VideoDraftDevBody({ draft }: { draft: ReconcileDraft }) {
   const router = useRouter();
   const [preview, setPreview] = useState<HeldPreview | null>(null);
   const [realClock, setRealClock] = useState(false);
+  const [simulatedNow, setSimulatedNow] = useState(SIMULATED_NOW);
+  const realClockRef = useRef(realClock);
+  const simulatedNowRef = useRef(simulatedNow);
+  realClockRef.current = realClock;
+  simulatedNowRef.current = simulatedNow;
+
+  const readNowMs = () => (realClockRef.current ? Date.now() : simulatedNowRef.current);
 
   const openConfirmedInEditor = () => {
     if (!preview) return;
-    const built = buildConfirmedSession(preview.state, preview.nowMs, {
+    const nowMs = readNowMs();
+    const built = buildConfirmedSession(preview.state, nowMs, {
       sourceUrl: null,
       label: 'synthetic',
-      createdAtIso: new Date(preview.nowMs).toISOString(),
+      createdAtIso: new Date(nowMs).toISOString(),
     });
     if (!built.ok) {
       Alert.alert('編集へ進めません', built.reasons.join('\n'));
@@ -45,10 +53,32 @@ function VideoDraftDevBody({ draft }: { draft: ReconcileDraft }) {
     router.push(`/recipe/edit?videoDraftId=${id}`);
   };
 
+  const clockControls = (
+    <>
+      <Text style={styles.clockLabel}>
+        {realClock ? '時計: 実時間' : '時計: 固定（シミュレーション 2026-06-01）'}
+      </Text>
+      <Pressable style={styles.clockToggle} onPress={() => setRealClock((current) => !current)}>
+        <Text style={styles.clockToggleText}>
+          {realClock ? '時計: 固定（シミュレーション 2026-06-01）' : '時計: 実時間'}
+        </Text>
+      </Pressable>
+      {realClock ? null : (
+        <Pressable
+          style={styles.clockToggle}
+          onPress={() => setSimulatedNow((current) => current + 60_000)}
+        >
+          <Text style={styles.clockToggleText}>シミュレーションを1分進める</Text>
+        </Pressable>
+      )}
+    </>
+  );
+
   if (preview) {
     return (
       <ScrollView style={styles.container} contentContainerStyle={styles.content}>
         <Text style={styles.title}>架空データで確認する試作（動画取り込みはまだ動きません）</Text>
+        {clockControls}
         <Text style={styles.note}>保存連携は未実装</Text>
         <Text style={styles.note}>
           本番の動画APIも、Gemini由来の出典をデータベースへ残す処理も、まだつながっていません。
@@ -67,20 +97,11 @@ function VideoDraftDevBody({ draft }: { draft: ReconcileDraft }) {
   return (
     <View style={styles.container}>
       <Text style={styles.title}>架空データで確認する試作（動画取り込みはまだ動きません）</Text>
-      <Text style={styles.clockLabel}>
-        {realClock ? '時計: 実時間' : '時計: 固定（シミュレーション 2026-06-01）'}
-      </Text>
-      <Pressable style={styles.clockToggle} onPress={() => setRealClock((current) => !current)}>
-        <Text style={styles.clockToggleText}>
-          {realClock ? '時計: 固定（シミュレーション 2026-06-01）' : '時計: 実時間'}
-        </Text>
-      </Pressable>
+      {clockControls}
       <VideoDraftReview
         draft={draft}
-        nowMs={realClock ? () => Date.now() : () => SIMULATED_NOW}
-        onConfirm={(input, _provenance, state) =>
-          setPreview({ input, state, nowMs: realClock ? Date.now() : SIMULATED_NOW })
-        }
+        nowMs={readNowMs}
+        onConfirm={(input, _provenance, state) => setPreview({ input, state })}
         onCancel={() => router.back()}
       />
     </View>
