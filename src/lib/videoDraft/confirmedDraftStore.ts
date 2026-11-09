@@ -12,6 +12,15 @@ export type ConfirmedVideoDraftSession = {
   recipeDraft: RecipeDraftInput;
   provenance: ReturnType<typeof provenanceForSave>;
   sourceUrl: string | null;
+  /**
+   * YouTube video id for a gemini_video save. Null when the handoff has no
+   * video source. Not an API column by itself.
+   */
+  videoId: string | null;
+  /** Model id may be null until the caller knows which model produced the draft. */
+  modelId: string | null;
+  /** Copied from review video provenance `retrievedAt`. Null without a video source. */
+  fetchedAt: string | null;
   createdAtIso: string;
   label: ConfirmedVideoDraftLabel;
 };

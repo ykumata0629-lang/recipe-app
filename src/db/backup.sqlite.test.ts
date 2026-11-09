@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import type { GeminiVideoApiColumns } from '@/src/shared/youtube/geminiProvenance';
 import { buildYoutubeProvenance, provenanceToApiColumns } from '@/src/shared/youtube/provenance';
 import {
   BACKUP_LIMITS,
@@ -365,6 +366,41 @@ describe('recipe backup round-trip', () => {
     expect(apiRow?.image_origin).toBeNull();
     expect(apiRow?.image_uri).toBeNull();
     expect(apiRow?.api_expires_at).toBeNull();
+  });
+
+  it('exports a gemini_video recipe as user content without API columns', async () => {
+    const api: GeminiVideoApiColumns = {
+      api_source: 'gemini_video',
+      api_video_id: 'dQw4w9WgXcQ',
+      api_model_id: 'gemini-test-model',
+      api_fetched_at: '2026-01-01T00:00:00.000Z',
+      api_expires_at: null,
+    };
+    const id = await createRecipe({
+      title: '星空シチュー',
+      description: '動画の説明',
+      servings: 2,
+      servings_unknown: true,
+      source_url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      notes: 'メモ',
+      ingredients: [{ name: '架空塩', quantity: null, unit: null, note: '【調味料】少々' }],
+      steps: [{ text: '煮込む' }],
+      tags: ['シチュー'],
+      api,
+    });
+    const file = await exportBackup(NOW);
+    const exported = file.recipes.find((recipe) => recipe.id === id);
+    expect(exported?.needsRefetch).toBe(false);
+    expect(exported?.title).toBe('星空シチュー');
+    expect(exported?.description).toBe('動画の説明');
+    expect(exported?.ingredients.map((item) => item.name)).toEqual(['架空塩']);
+    expect(exported?.steps.map((step) => step.text)).toEqual(['煮込む']);
+    expect(exported?.source_url).toBe('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    const text = serializeBackup(file);
+    expect(text).toContain('星空シチュー');
+    expect(text).toContain('【調味料】少々');
+    expect(text).not.toContain('gemini-test-model');
+    expect(text).not.toContain('"api_source"');
   });
 
   it('sanitizes version 1 API rows inside restore and does not keep or extend expiry', async () => {

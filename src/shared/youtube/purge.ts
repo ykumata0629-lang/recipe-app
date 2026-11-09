@@ -51,8 +51,9 @@ export type YoutubePurgePlan =
 /**
  * Local, offline decision. Compares stored expiry to the provided clock.
  * Does not fetch anything. User notes and source URL are kept.
- * Any api_source without valid YouTube metadata is cleared so derived
- * content cannot live without an expiry. A missing expiry is not a keep.
+ * `gemini_video` rows are user-owned after save and are never auto-purged.
+ * Any other non-empty api_source without valid YouTube metadata is cleared
+ * so derived content cannot live without an expiry. A missing expiry is not a keep.
  */
 export function shouldPurgeYoutubeData(
   recipe: {
@@ -65,6 +66,7 @@ export function shouldPurgeYoutubeData(
   now: Date,
 ): boolean {
   if (recipe.api_source == null || recipe.api_source === '') return false;
+  if (recipe.api_source === 'gemini_video') return false;
   const candidate = {
     api_source: recipe.api_source,
     api_video_id: recipe.api_video_id ?? '',

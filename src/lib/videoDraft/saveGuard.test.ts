@@ -48,13 +48,13 @@ describe('assertVideoDraftSaveAllowed', () => {
     ).toEqual({ ok: true });
   });
 
-  it('G3 refuses any session that still carries video provenance', () => {
+  it('G3 stores a fresh video session as gemini_video and refuses stale video sources', () => {
     expect(
       assertVideoDraftSaveAllowed(
         { requested: true, session: session({ video: freshMeta, earliestExpiresAt: freshMeta.expiresAt }) },
         NOW,
       ),
-    ).toEqual({ ok: false, reason: 'persistence_unsupported' });
+    ).toEqual({ ok: true, persist: 'gemini_video' });
     expect(
       assertVideoDraftSaveAllowed(
         {
@@ -66,8 +66,33 @@ describe('assertVideoDraftSaveAllowed', () => {
           }),
         },
         NOW,
-      ).ok,
-    ).toBe(false);
+      ),
+    ).toEqual({ ok: true, persist: 'gemini_video' });
+    expect(
+      assertVideoDraftSaveAllowed(
+        { requested: true, session: session({ video: expiredMeta, earliestExpiresAt: expiredMeta.expiresAt }) },
+        NOW,
+      ),
+    ).toEqual({ ok: false, reason: 'source_expired_or_unknown' });
+    expect(
+      assertVideoDraftSaveAllowed(
+        { requested: true, session: session({ video: unknownMeta, earliestExpiresAt: null }) },
+        NOW,
+      ),
+    ).toEqual({ ok: false, reason: 'source_expired_or_unknown' });
+    expect(
+      assertVideoDraftSaveAllowed(
+        {
+          requested: true,
+          session: session({
+            video: freshMeta,
+            description: expiredMeta,
+            earliestExpiresAt: expiredMeta.expiresAt,
+          }),
+        },
+        NOW,
+      ),
+    ).toEqual({ ok: false, reason: 'source_expired_or_unknown' });
   });
 
   it('G4 checks every present description source and leaves expiry fields untouched', () => {

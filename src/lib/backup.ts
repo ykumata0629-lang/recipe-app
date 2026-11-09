@@ -4,10 +4,12 @@
  * this document.
  *
  * image_uri is never written. Device-local paths are not portable, and restore
- * stores a null image. YouTube Data API content is not exported. Recipes that
- * still have api_source become a manual recipe with needsRefetch, a placeholder
- * title, the source URL, user notes, tags, timestamps, and only servings,
- * minutes, or image origin when that origin is exactly 'user'.
+ * stores a null image. YouTube Data API content is not exported. YouTube rows
+ * become a manual recipe with needsRefetch, a placeholder title, the source URL,
+ * user notes, tags, timestamps, and only servings, minutes, or image origin when
+ * that origin is exactly 'user'. A gemini_video row is user-owned: export keeps
+ * the title, description, ingredients, and steps, with needsRefetch false, and
+ * does not add API columns to the version 2 file.
  *
  * Format version 2 is what this app writes. Version 1 files are still accepted.
  * API-derived rows in a version 1 file are sanitized before insert.
@@ -94,7 +96,10 @@ export type BackupRecipe = {
   ingredients: BackupIngredient[];
   steps: BackupStep[];
   tags: BackupTag[];
-  /** True when the row was YouTube API data and must be stored as a manual recipe. */
+  /**
+   * True when the row was YouTube API data and must be stored as a manual recipe.
+   * gemini_video exports set this false and keep the recipe body.
+   */
   needsRefetch: boolean;
 };
 
@@ -599,6 +604,9 @@ export function hasApiDerivedContent(recipe: {
   api_fetched_at: string | null;
   api_expires_at: string | null;
 }): boolean {
+  // gemini_video is user content. A version 1 file is not expected to contain it.
+  // If one does, keep the body and drop the API columns in manualFromV1.
+  if (recipe.api_source === 'gemini_video') return false;
   return [
     recipe.api_source,
     recipe.api_video_id,

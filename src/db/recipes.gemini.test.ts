@@ -1,0 +1,225 @@
+/**
+ * @jest-environment node
+ */
+import { buildYoutubeProvenance, provenanceToApiColumns } from '@/src/shared/youtube/provenance';
+import { EXPIRED_YOUTUBE_TITLE } from '@/src/shared/youtube/constants';
+import type { GeminiVideoApiColumns } from '@/src/shared/youtube/geminiProvenance';
+
+import { getDb } from './client';
+import { createRecipe, getRecipe, purgeExpiredYoutubeData, updateRecipe } from './recipes';
+import { MIGRATIONS } from './schema';
+import type { RecipeInput } from './types';
+
+jest.mock('expo-sqlite', () => ({
+  openDatabaseAsync: jest.fn(),
+}));
+
+jest.mock('./client', () => ({
+  getDb: jest.fn(),
+}));
+
+jest.mock('@/src/lib/id', () => {
+  let n = 0;
+  return { newId: () => `gem-${++n}` };
+});
+
+const { DatabaseSync } = require('node:sqlite') as {
+  DatabaseSync: new (path: string) => {
+    exec(sql: string): void;
+    prepare(sql: string): {
+      run(...params: unknown[]): unknown;
+      all(...params: unknown[]): unknown[];
+      get(...params: unknown[]): unknown;
+    };
+    close(): void;
+  };
+};
+
+type Adapter = {
+  execAsync(sql: string): Promise<void>;
+  runAsync(sql: string, params?: unknown[]): Promise<void>;
+  getAllAsync<T>(sql: string, params?: unknown[]): Promise<T[]>;
+  getFirstAsync<T>(sql: string, params?: unknown[]): Promise<T | null>;
+  withTransactionAsync(task: () => Promise<void>): Promise<void>;
+  close(): void;
+};
+
+function createAdapter(): Adapter {
+  const db = new DatabaseSync(':memory:');
+  const bind = (params?: unknown[]) => (params == null ? [] : params);
+  return {
+    async execAsync(sql: string) {
+      db.exec(sql);
+    },
+    async runAsync(sql: string, params?: unknown[]) {
+      db.prepare(sql).run(...bind(params));
+    },
+    async getAllAsync<T>(sql: string, params?: unknown[]): Promise<T[]> {
+      return db.prepare(sql).all(...bind(params)) as T[];
+    },
+    async getFirstAsync<T>(sql: string, params?: unknown[]): Promise<T | null> {
+      const row = db.prepare(sql).get(...bind(params));
+      return (row as T) ?? null;
+    },
+    async withTransactionAsync(task: () => Promise<void>) {
+      db.exec('BEGIN');
+      try {
+        await task();
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    close() {
+      db.close();
+    },
+  };
+}
+
+const getDbMock = getDb as jest.MockedFunction<typeof getDb>;
+
+async function migrate(db: Adapter): Promise<void> {
+  await db.execAsync('PRAGMA foreign_keys = ON;');
+  const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
+  const current = row?.user_version ?? 0;
+  for (const migration of MIGRATIONS) {
+    if (migration.version <= current) continue;
+    await db.withTransactionAsync(async () => {
+      await db.execAsync(migration.sql);
+      await db.execAsync(`PRAGMA user_version = ${migration.version}`);
+    });
+  }
+}
+
+function geminiApi(overrides: Partial<GeminiVideoApiColumns> = {}): GeminiVideoApiColumns {
+  return {
+    api_source: 'gemini_video',
+    api_video_id: 'dQw4w9WgXcQ',
+    api_model_id: 'gemini-2.0-flash',
+    api_fetched_at: '2026-01-01T00:00:00.000Z',
+    api_expires_at: null,
+    ...overrides,
+  };
+}
+
+function baseInput(overrides: Partial<RecipeInput> = {}): RecipeInput {
+  return {
+    title: 'Gemini soup',
+    description: 'from video',
+    servings: 2,
+    ingredients: [{ name: '塩', quantity: 1, unit: 'g' }],
+    steps: [{ text: '混ぜる' }],
+    tags: [],
+    notes: 'keep me',
+    source_url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    ...overrides,
+  };
+}
+
+let adapter: Adapter;
+
+beforeEach(() => {
+  adapter = createAdapter();
+  getDbMock.mockReset();
+  getDbMock.mockImplementation(async () => adapter as never);
+});
+
+afterEach(() => {
+  adapter.close();
+});
+
+describe('sqlite gemini_video recipes', () => {
+  it('keeps a gemini_video row across purge and stores the model id', async () => {
+    await migrate(adapter);
+    const id = await createRecipe(baseInput({ api: geminiApi() }));
+    const created = await getRecipe(id);
+    expect(created?.api_source).toBe('gemini_video');
+    expect(created?.api_channel_title).toBe('gemini-2.0-flash');
+    expect(created?.api_expires_at).toBeNull();
+    expect(created?.ingredients).toHaveLength(1);
+
+    const cleared = await purgeExpiredYoutubeData(new Date('2030-01-01T00:00:00.000Z'));
+    expect(cleared).toBe(0);
+    const after = await getRecipe(id);
+    expect(after?.api_source).toBe('gemini_video');
+    expect(after?.api_video_id).toBe('dQw4w9WgXcQ');
+    expect(after?.api_channel_title).toBe('gemini-2.0-flash');
+    expect(after?.title).toBe('Gemini soup');
+    expect(after?.ingredients).toHaveLength(1);
+    expect(after?.steps).toHaveLength(1);
+
+    await updateRecipe(id, baseInput({ title: 'Renamed', api: undefined }));
+    const kept = await getRecipe(id);
+    expect(kept?.title).toBe('Renamed');
+    expect(kept?.api_source).toBe('gemini_video');
+    expect(kept?.api_channel_title).toBe('gemini-2.0-flash');
+    expect(kept?.api_expires_at).toBeNull();
+  });
+
+  it('still purges an expired youtube row', async () => {
+    await migrate(adapter);
+    const api = provenanceToApiColumns(
+      buildYoutubeProvenance({
+        videoId: 'dQw4w9WgXcQ',
+        channelTitle: 'Channel',
+        fetchedAt: '2026-01-01T00:00:00.000Z',
+      }),
+    );
+    const id = await createRecipe(
+      baseInput({
+        title: 'YT curry',
+        servings_origin: 'api',
+        api,
+      }),
+    );
+    const cleared = await purgeExpiredYoutubeData(new Date('2026-06-01T00:00:00.000Z'));
+    expect(cleared).toBe(1);
+    const row = await getRecipe(id);
+    expect(row?.title).toBe(EXPIRED_YOUTUBE_TITLE);
+    expect(row?.api_source).toBeNull();
+    expect(row?.notes).toBe('keep me');
+    expect(row?.ingredients).toHaveLength(0);
+  });
+
+  it('rejects switching a youtube row to gemini_video and the reverse', async () => {
+    await migrate(adapter);
+    const youtube = provenanceToApiColumns(
+      buildYoutubeProvenance({
+        videoId: 'dQw4w9WgXcQ',
+        channelTitle: 'Channel',
+        fetchedAt: new Date().toISOString(),
+      }),
+    );
+    const youtubeId = await createRecipe(baseInput({ title: 'YT', api: youtube }));
+    await expect(
+      updateRecipe(youtubeId, baseInput({ title: 'switched', api: geminiApi() })),
+    ).rejects.toThrow(/切り替えできません/);
+    const youtubeRow = await getRecipe(youtubeId);
+    expect(youtubeRow?.title).toBe('YT');
+    expect(youtubeRow?.api_source).toBe('youtube');
+    expect(youtubeRow?.api_channel_title).toBe('Channel');
+
+    const geminiId = await createRecipe(baseInput({ title: 'Gem', api: geminiApi() }));
+    await expect(
+      updateRecipe(geminiId, baseInput({ title: 'switched', api: youtube })),
+    ).rejects.toThrow(/切り替えできません/);
+    const geminiRow = await getRecipe(geminiId);
+    expect(geminiRow?.title).toBe('Gem');
+    expect(geminiRow?.api_source).toBe('gemini_video');
+    expect(geminiRow?.api_channel_title).toBe('gemini-2.0-flash');
+  });
+
+  it('rejects create with invalid gemini provenance', async () => {
+    await migrate(adapter);
+    await expect(
+      createRecipe(
+        baseInput({
+          api: geminiApi({ api_video_id: 'short' }),
+        }),
+      ),
+    ).rejects.toThrow(/来歴/);
+    const count = await adapter.getFirstAsync<{ n: number }>('SELECT COUNT(*) AS n FROM recipes');
+    expect(count?.n).toBe(0);
+  });
+});

@@ -115,6 +115,34 @@ describe('planYoutubePurge', () => {
     ).toBe(false);
   });
 
+  it('never purges gemini_video, and still purges expired or invalid youtube', () => {
+    const now = new Date('2030-01-01T00:00:00.000Z');
+    expect(
+      shouldPurgeYoutubeData(
+        snapshot({
+          api_source: 'gemini_video',
+          api_channel_title: 'gemini-2.0-flash',
+          api_fetched_at: '2020-01-01T00:00:00.000Z',
+          api_expires_at: null,
+        }),
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      shouldPurgeYoutubeData(
+        snapshot({
+          api_source: 'gemini_video',
+          api_fetched_at: '2020-01-01T00:00:00.000Z',
+          api_expires_at: '2020-01-31T00:00:00.000Z',
+        }),
+        now,
+      ),
+    ).toBe(false);
+    expect(shouldPurgeYoutubeData(snapshot(), now)).toBe(true);
+    expect(shouldPurgeYoutubeData(snapshot({ api_video_id: 'bad' }), now)).toBe(true);
+    expect(shouldPurgeYoutubeData(snapshot({ api_expires_at: null }), now)).toBe(true);
+  });
+
   it('clears a youtube row whose expiry cannot be parsed', () => {
     const plan = planYoutubePurge(snapshot({ api_expires_at: 'not-a-date' }), expiredAt);
     expect(plan.action).toBe('clear');

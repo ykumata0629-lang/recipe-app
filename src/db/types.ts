@@ -1,7 +1,8 @@
 import type { FieldOrigin } from '@/src/shared/youtube/derivedFields';
+import type { GeminiVideoApiColumns } from '@/src/shared/youtube/geminiProvenance';
 import type { YoutubeApiColumns } from '@/src/shared/youtube/provenance';
 
-export type { FieldOrigin, YoutubeApiColumns };
+export type { FieldOrigin, GeminiVideoApiColumns, YoutubeApiColumns };
 
 export type Recipe = {
   id: string;
@@ -95,10 +96,13 @@ export type RecipeInput = {
   /**
    * undefined: on update, keep stored API columns; on create, store null.
    * null: clear API columns.
-   * object: store YouTube Data API provenance. Edited title, description,
+   * YouTube object: store Data API provenance. Edited title, description,
    * ingredients, and steps stay API-derived until expiry or explicit deletion.
+   * Gemini object (policy B): user-owned after save. `api_expires_at` is null,
+   * so the row is not on the 30-day retention clock. The model id is stored in
+   * `api_channel_title`.
    */
-  api?: YoutubeApiColumns | null;
+  api?: YoutubeApiColumns | GeminiVideoApiColumns | null;
 };
 
 export type ListRecipesOptions = {

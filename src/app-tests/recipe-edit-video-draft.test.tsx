@@ -41,15 +41,24 @@ const freshDescription = {
   expiresAt: '2099-01-01T00:00:00.000Z',
 };
 
-function videoSession(idFingerprint: string) {
+function videoSession(idFingerprint: string, expiresAt: string = freshDescription.expiresAt) {
+  const meta = { retrievedAt: freshDescription.retrievedAt, expiresAt };
   return putConfirmedVideoDraft({
     draftFingerprint: idFingerprint,
-    recipeDraft: { ingredients: [], steps: [] },
-    provenance: {
-      video: freshDescription,
-      earliestExpiresAt: freshDescription.expiresAt,
+    recipeDraft: {
+      ingredients: [
+        { name: '架空塩', quantity: null, unit: null, note: '【調味料】少々', raw: '【調味料】少々' },
+      ],
+      steps: [{ text: '混ぜる' }],
     },
-    sourceUrl: null,
+    provenance: {
+      video: meta,
+      earliestExpiresAt: expiresAt,
+    },
+    sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    videoId: 'dQw4w9WgXcQ',
+    modelId: null,
+    fetchedAt: meta.retrievedAt,
     createdAtIso: '2026-06-01T00:00:00.000Z',
     label: 'synthetic',
   });
@@ -64,6 +73,9 @@ function descriptionOnlySession() {
       earliestExpiresAt: freshDescription.expiresAt,
     },
     sourceUrl: null,
+    videoId: null,
+    modelId: null,
+    fetchedAt: null,
     createdAtIso: '2026-06-01T00:00:00.000Z',
     label: 'synthetic',
   });
@@ -117,13 +129,34 @@ describe('recipe edit video draft mount', () => {
     expect(updateRecipeMock).not.toHaveBeenCalled();
   });
 
-  it('S3 blocks save when the live session still has video provenance', async () => {
+  it('S3 saves a fresh video session as gemini_video and keeps the draft note', async () => {
     const liveId = videoSession('with-video');
     mockParams.current = { videoDraftId: liveId };
     await render(<RecipeEditScreen />);
     await typeTitleAndSave('架空カレー');
-    expect(createRecipeMock).not.toHaveBeenCalled();
+    expect(createRecipeMock).toHaveBeenCalledTimes(1);
+    expect(createRecipeMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: '架空カレー',
+        api: {
+          api_source: 'gemini_video',
+          api_video_id: 'dQw4w9WgXcQ',
+          api_model_id: null,
+          api_fetched_at: freshDescription.retrievedAt,
+          api_expires_at: null,
+        },
+        ingredients: [expect.objectContaining({ name: '架空塩', quantity: null, note: '【調味料】少々' })],
+      }),
+    );
     expect(updateRecipeMock).not.toHaveBeenCalled();
+  });
+
+  it('blocks save when the video source is expired', async () => {
+    const liveId = videoSession('expired-video', '2020-01-01T00:00:00.000Z');
+    mockParams.current = { videoDraftId: liveId };
+    await render(<RecipeEditScreen />);
+    await typeTitleAndSave('架空カレー');
+    expect(createRecipeMock).not.toHaveBeenCalled();
     expect(Alert.alert).toHaveBeenCalledWith('保存できません', expect.any(String));
   });
 
