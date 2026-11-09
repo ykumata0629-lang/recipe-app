@@ -2,7 +2,9 @@ import type { ParsedIngredient } from '@/src/shared/parse/ingredientLine';
 import type {
   AmountCandidate,
   CoverageSummary,
+  DraftMaterial,
   DraftMaterialStatus,
+  DraftStep,
   ReconcileDraft,
   SourceMeta,
   StepSource,
@@ -32,10 +34,47 @@ export type SourceFreshnessReport = {
 const ISO_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})$/;
 
-/** Full ISO-8601 date-time with a timezone. Date-only and junk strings fail. */
+/**
+ * Full ISO-8601 date-time with a timezone. Date-only and junk strings fail.
+ * The calendar fields are checked by a UTC round-trip so impossible days
+ * (2026-02-29, 2026-02-30) and out-of-range clock fields are rejected.
+ */
 export function parseStrictIso(value: string): number | null {
-  if (typeof value !== 'string' || !ISO_RE.test(value)) return null;
-  const ms = Date.parse(value);
+  if (typeof value !== 'string') return null;
+  const match = ISO_RE.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] == null ? 0 : Number(match[6]);
+  const fraction = match[7] == null ? 0 : Number(match[7].padEnd(3, '0'));
+  const zone = match[8]!;
+  if (month < 1 || month > 12) return null;
+  if (hour >= 24 || minute >= 60 || second >= 60) return null;
+  let offsetMinutes = 0;
+  if (zone !== 'Z') {
+    const sign = zone.startsWith('-') ? -1 : 1;
+    const offsetHour = Number(zone.slice(1, 3));
+    const offsetMinute = Number(zone.slice(4, 6));
+    if (offsetHour > 14 || offsetMinute >= 60) return null;
+    offsetMinutes = sign * (offsetHour * 60 + offsetMinute);
+  }
+  const civil = Date.UTC(year, month - 1, day, hour, minute, second, fraction);
+  const check = new Date(civil);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second ||
+    check.getUTCMilliseconds() !== fraction
+  ) {
+    return null;
+  }
+  const ms = civil - offsetMinutes * 60_000;
   return Number.isFinite(ms) ? ms : null;
 }
 
@@ -114,7 +153,14 @@ export type ReviewState = {
   coverage: CoverageSummary;
   warnings: string[];
   acknowledgedIncomplete: boolean;
+  /**
+   * Exact warning list the user acknowledged. Null until
+   * `acknowledgeDraftWarnings`. A later change to `warnings` makes this stale.
+   */
+  acknowledgedDraftWarnings: string[] | null;
   provenance: { video?: SourceMeta; description?: SourceMeta };
+  /** Fingerprint of the draft this state was built from. */
+  draftFingerprint: string;
 };
 
 export type ReviewAction =
@@ -126,7 +172,106 @@ export type ReviewAction =
   | { type: 'removeRow'; rowId: string }
   | { type: 'restore'; rowId: string }
   | { type: 'acknowledgeIncomplete' }
-  | { type: 'acknowledgeRow'; rowId: string };
+  | { type: 'acknowledgeRow'; rowId: string }
+  | { type: 'acknowledgeDraftWarnings' }
+  | { type: 'syncDraft'; draft: ReconcileDraft };
+
+/** Draft warnings that are informational and do not block confirm. */
+const OPTIONAL_DRAFT_WARNINGS = new Set([
+  'video_absent',
+  'description_absent',
+  'video_incomplete',
+  'invalid_option',
+  'quantity_conflicts',
+  'aliases_present',
+]);
+
+/** Known draft warnings that always require an explicit acknowledgement. */
+const ACK_DRAFT_WARNINGS = new Set([
+  'input_truncated',
+  'invalid_observation',
+  'invalid_coverage',
+  'invalid_meta',
+  'expiry_before_retrieved',
+]);
+
+/** True for the integrity warnings above and for any code this build does not know. */
+export function draftWarningNeedsAck(code: string): boolean {
+  if (ACK_DRAFT_WARNINGS.has(code)) return true;
+  if (OPTIONAL_DRAFT_WARNINGS.has(code)) return false;
+  return true;
+}
+
+export function isDraftWarningsAcknowledged(state: ReviewState): boolean {
+  const acked = state.acknowledgedDraftWarnings;
+  if (!acked || acked.length !== state.warnings.length) return false;
+  return acked.every((code, index) => code === state.warnings[index]);
+}
+
+function stableStringify(value: unknown): string {
+  if (value === undefined) return 'null';
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(',')}}`;
+}
+
+/** Identity of one material or step, covering every source field. */
+export function rowFingerprint(row: DraftMaterial | DraftStep): string {
+  if ('candidates' in row) {
+    return stableStringify({
+      kind: 'material',
+      name: row.name,
+      group: row.group,
+      selectedAmountText: row.selectedAmountText,
+      status: row.status,
+      aliasOf: row.aliasOf ?? null,
+      flags: row.flags,
+      candidates: row.candidates.map((candidate) => ({
+        amountText: candidate.amountText,
+        source: candidate.source,
+        absSec: candidate.absSec ?? null,
+        evidence: candidate.evidence ?? null,
+        provenance: candidate.provenance ?? null,
+      })),
+    });
+  }
+  return stableStringify({
+    kind: 'step',
+    text: row.text,
+    absSec: row.absSec,
+    timeLabel: row.timeLabel,
+    clipId: row.clipId,
+    provenance: row.provenance,
+    sources: row.sources.map((source) => ({
+      clipId: source.clipId,
+      absSec: source.absSec,
+      provenance: source.provenance,
+    })),
+    flags: row.flags,
+  });
+}
+
+/** Deterministic fingerprint of the whole reconcile draft. */
+export function draftFingerprint(draft: ReconcileDraft): string {
+  return stableStringify({
+    materials: draft.materials,
+    steps: draft.steps,
+    coverage: draft.coverage,
+    warnings: draft.warnings,
+    provenance: draft.provenance,
+  });
+}
+
+function identityIds(fingerprints: string[]): string[] {
+  const seen = new Map<string, number>();
+  return fingerprints.map((fingerprint) => {
+    const occurrence = seen.get(fingerprint) ?? 0;
+    seen.set(fingerprint, occurrence + 1);
+    return `${occurrence}\u001f${fingerprint}`;
+  });
+}
 
 function emptyToNull(value: string): string | null {
   return value.trim() === '' ? null : value;
@@ -150,10 +295,10 @@ function isCardOnly(row: MaterialReviewRow): boolean {
   return row.candidates.every((candidate) => candidate.provenance === 'summary_card');
 }
 
-function materialFromDraft(material: ReconcileDraft['materials'][number], index: number): MaterialReviewRow {
+function materialFromDraft(material: ReconcileDraft['materials'][number], id: string): MaterialReviewRow {
   const selected = material.selectedAmountText;
   return {
-    id: `m${index}`,
+    id,
     removed: false,
     name: material.name,
     group: material.group,
@@ -169,9 +314,9 @@ function materialFromDraft(material: ReconcileDraft['materials'][number], index:
   };
 }
 
-function stepFromDraft(step: ReconcileDraft['steps'][number], index: number): StepReviewRow {
+function stepFromDraft(step: ReconcileDraft['steps'][number], id: string): StepReviewRow {
   return {
-    id: `s${index}`,
+    id,
     removed: false,
     text: step.text,
     absSec: step.absSec,
@@ -185,9 +330,11 @@ function stepFromDraft(step: ReconcileDraft['steps'][number], index: number): St
 }
 
 export function initReviewState(draft: ReconcileDraft): ReviewState {
+  const materialIds = identityIds(draft.materials.map((material) => rowFingerprint(material)));
+  const stepIds = identityIds(draft.steps.map((step) => rowFingerprint(step)));
   return {
-    materials: draft.materials.map(materialFromDraft),
-    steps: draft.steps.map(stepFromDraft),
+    materials: draft.materials.map((material, index) => materialFromDraft(material, materialIds[index]!)),
+    steps: draft.steps.map((step, index) => stepFromDraft(step, stepIds[index]!)),
     coverage: {
       processed: draft.coverage.processed.map((range) => [range[0], range[1]]),
       failed: draft.coverage.failed.map((range) => [range[0], range[1]]),
@@ -196,10 +343,12 @@ export function initReviewState(draft: ReconcileDraft): ReviewState {
     },
     warnings: [...draft.warnings],
     acknowledgedIncomplete: false,
+    acknowledgedDraftWarnings: null,
     provenance: {
       ...(draft.provenance.video ? { video: copyMeta(draft.provenance.video) } : {}),
       ...(draft.provenance.description ? { description: copyMeta(draft.provenance.description) } : {}),
     },
+    draftFingerprint: draftFingerprint(draft),
   };
 }
 
@@ -267,16 +416,26 @@ export function reviewReducer(state: ReviewState, action: ReviewAction): ReviewS
       return { ...state, acknowledgedIncomplete: true };
     case 'acknowledgeRow':
       return patchMaterial(state, action.rowId, (row) => ({ ...row, acknowledged: true }));
+    case 'acknowledgeDraftWarnings':
+      return { ...state, acknowledgedDraftWarnings: [...state.warnings] };
+    case 'syncDraft':
+      if (state.draftFingerprint === draftFingerprint(action.draft)) return state;
+      return mergeKeepingEdits(state, action.draft);
     default:
       return state;
   }
 }
 
-/** Re-init from `draft` but keep user edits on rows that still share the same index id. */
+/**
+ * Re-init from `draft`. User edits and acks carry over only when the row
+ * fingerprint (plus occurrence among exact duplicates) is unchanged.
+ * Changed or new rows start fresh: no ack and no chosen amount.
+ */
 export function mergeKeepingEdits(prev: ReviewState, draft: ReconcileDraft): ReviewState {
   const next = initReviewState(draft);
+  const prevById = new Map(prev.materials.map((row) => [row.id, row]));
   next.materials = next.materials.map((row) => {
-    const old = prev.materials.find((item) => item.id === row.id);
+    const old = prevById.get(row.id);
     if (!old) return row;
     return {
       ...row,
@@ -295,7 +454,31 @@ export function mergeKeepingEdits(prev: ReviewState, draft: ReconcileDraft): Rev
     return { ...row, text: old.text, removed: old.removed };
   });
   next.acknowledgedIncomplete = prev.acknowledgedIncomplete && !next.coverage.complete;
+  const sameWarnings =
+    prev.warnings.length === next.warnings.length &&
+    prev.warnings.every((code, index) => code === next.warnings[index]);
+  next.acknowledgedDraftWarnings =
+    sameWarnings && prev.acknowledgedDraftWarnings
+      ? [...prev.acknowledgedDraftWarnings]
+      : null;
   return next;
+}
+
+/** description_only row whose only non-empty description amount must not be dropped. */
+function singleDescriptionAmount(row: MaterialReviewRow): boolean {
+  if (row.status !== 'description_only') return false;
+  const amounts = new Set<string>();
+  for (const candidate of row.candidates) {
+    if (candidate.source !== 'description') continue;
+    if (candidate.amountText == null || candidate.amountText.trim() === '') continue;
+    amounts.add(candidate.amountText);
+  }
+  return amounts.size === 1;
+}
+
+/** User still has to pick 概要欄 or acknowledge an unknown amount. */
+export function descriptionAmountPending(row: MaterialReviewRow): boolean {
+  return !row.removed && singleDescriptionAmount(row) && !row.amountTouched && !row.acknowledged;
 }
 
 function materialUsesVideo(row: MaterialReviewRow): boolean {
@@ -316,6 +499,7 @@ function unresolvedReason(row: MaterialReviewRow): string | null {
   if (row.status === 'alias_candidate' && !row.acknowledged) return 'alias_candidate';
   if (row.status === 'quantity_conflict' && !row.amountTouched && !row.acknowledged) return 'quantity_conflict';
   if (row.status === 'quantity_missing' && !row.amountTouched && !row.acknowledged) return 'quantity_missing';
+  if (descriptionAmountPending(row)) return 'description_only';
   if (row.flags.includes('from_summary_card') && !row.amountTouched && !row.acknowledged) {
     return 'from_summary_card';
   }
@@ -325,6 +509,9 @@ function unresolvedReason(row: MaterialReviewRow): string | null {
 export function canConfirm(state: ReviewState, nowMs: number): { ok: boolean; reasons: string[] } {
   const reasons: string[] = [];
   if (!state.coverage.complete && !state.acknowledgedIncomplete) reasons.push('coverage_incomplete');
+  if (state.warnings.some(draftWarningNeedsAck) && !isDraftWarningsAcknowledged(state)) {
+    reasons.push('draft_warnings');
+  }
   for (const row of state.materials) {
     const reason = unresolvedReason(row);
     if (reason) reasons.push(`${reason}:${row.id}`);

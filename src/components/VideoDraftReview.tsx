@@ -1,10 +1,14 @@
-import { useMemo, useReducer, type Dispatch } from 'react';
+import { useEffect, useMemo, useReducer, type Dispatch } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { md3 } from '@/constants/theme';
 import {
   canConfirm,
+  descriptionAmountPending,
+  draftFingerprint,
+  draftWarningNeedsAck,
   initReviewState,
+  isDraftWarningsAcknowledged,
   provenanceForSave,
   reviewReducer,
   sourceFreshness,
@@ -74,8 +78,22 @@ function reasonLabel(reason: string, state: ReviewState): string {
   if (code === 'quantity_conflict') return `${name}: 分量の食い違いを選ぶか確認してください`;
   if (code === 'alias_candidate') return `${name}: 別名候補を確認してください`;
   if (code === 'quantity_missing') return `${name}: 分量なしを選ぶか確認してください`;
+  if (code === 'description_only') return `${name}: 概要欄の分量を選ぶか、分量不明を確認してください`;
   if (code === 'from_summary_card') return `${name}: 材料カード由来の分量を選んでください`;
+  if (code === 'draft_warnings') return '下書きの警告を確認してください';
   return reason;
+}
+
+const DRAFT_WARNING_JA: Record<string, string> = {
+  input_truncated: '入力が途中で切れています',
+  invalid_observation: '観察データが無効です',
+  invalid_coverage: '範囲の指定が無効です',
+  invalid_meta: '出典情報が無効です',
+  expiry_before_retrieved: '期限が取得日時より前です',
+};
+
+function draftWarningLabel(code: string): string {
+  return DRAFT_WARNING_JA[code] ?? `不明な警告: ${code}`;
 }
 
 function rowNeedsAttention(row: MaterialReviewRow): boolean {
@@ -138,6 +156,11 @@ function MaterialRowView({
           );
         })}
       </View>
+      {descriptionAmountPending(row) ? (
+        <Pressable style={styles.secondary} onPress={() => dispatch({ type: 'acknowledgeRow', rowId: row.id })}>
+          <Text style={styles.secondaryText}>分量不明を確認した</Text>
+        </Pressable>
+      ) : null}
       {rowNeedsAttention(row) ? (
         <Pressable style={styles.secondary} onPress={() => dispatch({ type: 'acknowledgeRow', rowId: row.id })}>
           <Text style={styles.secondaryText}>この行を確認した</Text>
@@ -170,11 +193,20 @@ function StepRowView({ row, dispatch }: { row: StepReviewRow; dispatch: Dispatch
 }
 
 export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel }: VideoDraftReviewProps) {
+  const fingerprint = useMemo(() => draftFingerprint(draft), [draft]);
   const [state, dispatch] = useReducer(reviewReducer, draft, initReviewState);
+  useEffect(() => {
+    if (state.draftFingerprint !== fingerprint) {
+      dispatch({ type: 'syncDraft', draft });
+    }
+  }, [draft, fingerprint, state.draftFingerprint]);
   const now = nowMs();
+  const stale = state.draftFingerprint !== fingerprint;
   const freshness = sourceFreshness(state.provenance, now);
   const gate = canConfirm(state, now);
   const reasons = useMemo(() => gate.reasons.map((reason) => reasonLabel(reason, state)), [gate.reasons, state]);
+  const pendingDraftWarnings = state.warnings.filter(draftWarningNeedsAck);
+  const draftWarningsAcked = isDraftWarningsAcknowledged(state);
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
@@ -201,6 +233,22 @@ export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel }: VideoDra
         <StepRowView key={row.id} row={row} dispatch={dispatch} />
       ))}
 
+      {pendingDraftWarnings.length > 0 ? (
+        <View style={styles.banner}>
+          <Text style={styles.bannerTitle}>下書きの警告</Text>
+          {pendingDraftWarnings.map((code, index) => (
+            <Text key={`${code}-${index}`} style={styles.warn}>
+              {draftWarningLabel(code)}
+            </Text>
+          ))}
+          {!draftWarningsAcked ? (
+            <Pressable style={styles.secondary} onPress={() => dispatch({ type: 'acknowledgeDraftWarnings' })}>
+              <Text style={styles.secondaryText}>警告を確認した</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
       <Text style={styles.section}>出典の新しさ</Text>
       <Text style={styles.bannerLine}>動画 {FRESHNESS_JA[freshness.video]}</Text>
       <Text style={styles.bannerLine}>概要欄 {FRESHNESS_JA[freshness.description]}</Text>
@@ -216,11 +264,13 @@ export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel }: VideoDra
       ) : null}
 
       <Pressable
-        style={[styles.primary, !gate.ok && styles.disabled]}
-        disabled={!gate.ok}
+        style={[styles.primary, (!gate.ok || stale) && styles.disabled]}
+        disabled={!gate.ok || stale}
         onPress={() => {
-          if (!canConfirm(state, nowMs()).ok) return;
-          onConfirm(toRecipeDraftInput(state, nowMs()), provenanceForSave(state));
+          if (state.draftFingerprint !== draftFingerprint(draft)) return;
+          const confirmedAt = nowMs();
+          if (!canConfirm(state, confirmedAt).ok) return;
+          onConfirm(toRecipeDraftInput(state, confirmedAt), provenanceForSave(state));
         }}
       >
         <Text style={styles.primaryText}>この内容で確認する</Text>

@@ -79,6 +79,15 @@ describe('架空 videoDraftDemo', () => {
     expect(canConfirm(next, NOW).ok).toBe(false);
     expect(canConfirm(next, NOW).reasons).toContain('coverage_incomplete');
 
+    const pepper = byName(next, '架空胡椒');
+    const pepperAmount = pepper.candidates.findIndex(
+      (candidate) => candidate.source === 'description' && candidate.amountText === '少々',
+    );
+    next = reviewReducer(next, { type: 'chooseCandidate', rowId: pepper.id, candidateIndex: pepperAmount });
+    expect(byName(next, '架空胡椒').chosenSource).toBe('description');
+    expect(byName(next, '架空胡椒').amountText).toBe('少々');
+    expect(canConfirm(next, NOW).reasons).toEqual(['coverage_incomplete']);
+
     next = reviewReducer(next, { type: 'acknowledgeIncomplete' });
     expect(canConfirm(next, NOW).ok).toBe(true);
     expect(canConfirm(next, NOW).reasons).toEqual([]);

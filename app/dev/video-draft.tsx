@@ -19,9 +19,12 @@ export default function VideoDraftDevRoute() {
   return <VideoDraftDevBody draft={demo.videoDraftDemo()} />;
 }
 
+const SIMULATED_NOW = Date.parse('2026-06-01T00:00:00.000Z');
+
 function VideoDraftDevBody({ draft }: { draft: ReconcileDraft }) {
   const router = useRouter();
   const [preview, setPreview] = useState<RecipeDraftInput | null>(null);
+  const [realClock, setRealClock] = useState(false);
 
   if (preview) {
     return (
@@ -39,9 +42,17 @@ function VideoDraftDevBody({ draft }: { draft: ReconcileDraft }) {
   return (
     <View style={styles.container}>
       <Text style={styles.title}>架空データで確認する試作（動画取り込みはまだ動きません）</Text>
+      <Text style={styles.clockLabel}>
+        {realClock ? '時計: 実時間' : '時計: 固定（シミュレーション 2026-06-01）'}
+      </Text>
+      <Pressable style={styles.clockToggle} onPress={() => setRealClock((current) => !current)}>
+        <Text style={styles.clockToggleText}>
+          {realClock ? '時計: 固定（シミュレーション 2026-06-01）' : '時計: 実時間'}
+        </Text>
+      </Pressable>
       <VideoDraftReview
         draft={draft}
-        nowMs={() => Date.parse('2026-06-01T00:00:00.000Z')}
+        nowMs={realClock ? () => Date.now() : () => SIMULATED_NOW}
         onConfirm={(input) => setPreview(input)}
         onCancel={() => router.back()}
       />
@@ -61,6 +72,15 @@ const styles = StyleSheet.create({
     paddingTop: 12,
     lineHeight: 22,
   },
+  clockLabel: {
+    marginTop: 8,
+    paddingHorizontal: 16,
+    fontSize: 13,
+    fontWeight: '700',
+    color: md3.onSurface,
+  },
+  clockToggle: { marginTop: 6, marginHorizontal: 16, alignSelf: 'flex-start', paddingVertical: 6 },
+  clockToggleText: { fontSize: 13, color: '#2f6fed', fontWeight: '700' },
   body: { fontSize: 16, color: md3.onSurface },
   note: { marginTop: 12, color: md3.onSurfaceVariant, fontSize: 14 },
   json: {
