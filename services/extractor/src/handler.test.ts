@@ -809,4 +809,88 @@ describe('extractor HTTP handler', () => {
     expect(res.body.includes('model_output')).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('logs only allowlisted fields for plan, start, and status', async () => {
+    enable();
+    delete process.env.YOUTUBE_API_KEY;
+    delete process.env.RECIPE_GEMINI_API_KEY;
+    const info = jest.spyOn(console, 'info').mockImplementation(() => undefined);
+    const handle = 'opaque-handle-do-not-log';
+    const headers = authHeaders();
+    const planned = await request({
+      port,
+      method: 'POST',
+      path: '/video-analyze/plan',
+      headers,
+      body: JSON.stringify({
+        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        durationSec: 30,
+        youtubeConsent: true,
+        geminiConsent: true,
+        note: handle,
+      }),
+    });
+    expect(planned.status).toBe(200);
+
+    const started = await request({
+      port,
+      method: 'POST',
+      path: '/video-analyze/start',
+      headers,
+      body: JSON.stringify({
+        videoId: 'dQw4w9WgXcQ',
+        start: 0,
+        end: 30,
+        youtubeConsent: true,
+        geminiConsent: true,
+      }),
+    });
+    expect(started.status).toBe(503);
+
+    process.env.RECIPE_GEMINI_API_KEY = 'test-gemini-key';
+    const polled = await request({
+      port,
+      method: 'GET',
+      path: `/video-analyze/status?handle=${encodeURIComponent(handle)}&start=0&end=30`,
+      headers,
+    });
+    expect(polled.status).toBe(400);
+
+    const allowed = new Set(['event', 'videoId', 'start', 'end', 'status', 'error', 'durationMs']);
+    const lines = info.mock.calls
+      .map((args) => args.map((part) => (typeof part === 'string' ? part : '')).join(''))
+      .filter((line) => line.startsWith('{') && line.includes('"event":"video_'));
+    expect(lines.length).toBeGreaterThanOrEqual(3);
+    let leaked = false;
+    const parsed: Record<string, unknown>[] = [];
+    for (const line of lines) {
+      if (
+        line.includes(TOKEN) ||
+        line.includes(handle) ||
+        line.includes('Bearer') ||
+        line.includes('test-gemini-key') ||
+        line.includes('Authorization')
+      ) {
+        leaked = true;
+      }
+      try {
+        const row = JSON.parse(line) as Record<string, unknown>;
+        parsed.push(row);
+        for (const key of Object.keys(row)) {
+          expect(allowed.has(key)).toBe(true);
+        }
+      } catch {
+        leaked = true;
+      }
+    }
+    expect(leaked).toBe(false);
+    const planLog = parsed.find((row) => row.event === 'video_plan' && row.status === 200);
+    const startLog = parsed.find((row) => row.event === 'video_start');
+    const statusLog = parsed.find((row) => row.event === 'video_status');
+    expect(planLog?.videoId).toBe('dQw4w9WgXcQ');
+    expect(typeof planLog?.durationMs).toBe('number');
+    expect(planLog != null && !('error' in planLog)).toBe(true);
+    expect(startLog).toMatchObject({ status: 503, error: 'gemini_not_configured', start: 0, end: 30 });
+    expect(statusLog).toMatchObject({ status: 400, error: 'invalid_handle', start: 0, end: 30 });
+  });
 });

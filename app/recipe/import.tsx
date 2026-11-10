@@ -34,25 +34,22 @@ import {
   type ImportOutcome,
 } from '@/src/lib/importFlow';
 import { requestVideoPlan, requestVideoStart, requestVideoStatus } from '@/src/lib/videoAnalyzeClient';
+import { descriptionLinesFromDraft, shouldOfferVideoAnalysis } from '@/src/lib/videoAnalyzeFlow';
+import { VIDEO_ANALYZE_FOREGROUND_HINT, waitForClipPoll } from '@/src/lib/videoAnalyzePollWait';
 import {
-  buildReconcileInput,
-  coverageFromClipResults,
-  descriptionLinesFromDraft,
-  runClipsSequentially,
-  shouldOfferVideoAnalysis,
-} from '@/src/lib/videoAnalyzeFlow';
+  registerVideoAnalysisListener,
+  startVideoAnalysis,
+  videoAnalysisInFlight,
+  type VideoAnalysisListener,
+} from '@/src/lib/videoAnalyzeRun';
 import {
-  clearVideoAnalyzeSession,
+  hydrateVideoAnalyzeSession,
   isSessionResumable,
-  putVideoAnalyzeSession,
   readVideoAnalyzeSession,
   type VideoAnalyzeSession,
   type VideoClipSessionStatus,
 } from '@/src/lib/videoAnalyzeSession';
-import { putVideoReviewSession } from '@/src/lib/videoReviewStore';
 import type { ExtractedDraft } from '@/src/shared/extract/types';
-import { GEMINI_MODEL_ID } from '@/src/shared/gemini/constants';
-import { reconcileDraft } from '@/src/shared/reconcile/reconcile';
 
 function firstParam(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
@@ -66,8 +63,6 @@ const STATUS_JA: Record<VideoClipSessionStatus, string> = {
   cancelled: '中止',
 };
 
-let analysisLock = false;
-
 function formatProgress(session: VideoAnalyzeSession): string {
   const n = Math.max(session.clips.length, 1);
   const active = session.clips.findIndex((clip) => clip.status === 'in_progress' || clip.status === 'unpolled');
@@ -79,12 +74,6 @@ function formatProgress(session: VideoAnalyzeSession): string {
     lines.push('長さが不明なため先頭3分だけを解析します');
   }
   return lines.join('\n');
-}
-
-/** User-facing text only. A thrown Error may contain a URL or token, so only a string is shown. */
-function analyzeFailureMessage(error: unknown): string {
-  if (typeof error === 'string' && error.trim()) return error;
-  return '動画解析に失敗しました';
 }
 
 function descriptionForSession(draft: ExtractedDraft | null): VideoAnalyzeSession['description'] {
@@ -115,14 +104,57 @@ export default function ImportScreen() {
   const [heldDraft, setHeldDraft] = useState<ExtractedDraft | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
   const [canResume, setCanResume] = useState(false);
+  const [analysisRunning, setAnalysisRunning] = useState(false);
   const heldRef = useRef<ExtractedDraft | null>(null);
   heldRef.current = heldDraft;
+  const routerRef = useRef(router);
+  routerRef.current = router;
 
   useEffect(() => {
     void getExtractorToken().then((value) => setToken(value ?? ''));
     void getYoutubeConsent().then((value) => setStoredConsent(value));
-    const existing = readVideoAnalyzeSession();
-    setCanResume(existing != null && isSessionResumable(existing, Date.now()));
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const listener: VideoAnalysisListener = {
+      onSession(session) {
+        setAnalysisRunning(true);
+        setBusy(true);
+        setCanResume(false);
+        setProgress(formatProgress(session));
+      },
+      onComplete(result) {
+        setAnalysisRunning(false);
+        setBusy(false);
+        if (result.type === 'review') {
+          setCanResume(false);
+          setProgress(null);
+          routerRef.current.push({ pathname: '/recipe/video-review', params: { reviewId: result.reviewId } });
+          return;
+        }
+        if (result.type === 'failed') {
+          setCanResume(result.canResume);
+          setNotice(result.message);
+          Alert.alert(result.message, result.message);
+          return;
+        }
+        setCanResume(result.canResume);
+        setNotice(result.message);
+        Alert.alert('動画解析に失敗しました', result.message);
+      },
+    };
+    const unsubscribe = registerVideoAnalysisListener(listener);
+    if (!videoAnalysisInFlight()) {
+      void hydrateVideoAnalyzeSession().then((existing) => {
+        if (cancelled || videoAnalysisInFlight()) return;
+        setCanResume(existing != null && isSessionResumable(existing, Date.now()));
+      });
+    }
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
@@ -217,76 +249,32 @@ export default function ImportScreen() {
   };
 
   const executeClips = async (session: VideoAnalyzeSession, authToken: string) => {
-    if (analysisLock) return;
-    analysisLock = true;
-    setBusy(true);
-    setProgress(formatProgress(session));
-    try {
-      putVideoAnalyzeSession(session);
-      const outcome = await runClipsSequentially({
-        session,
-        token: authToken,
-        youtubeConsent: true,
-        geminiConsent: true,
-        client: { requestVideoStart, requestVideoStatus },
-        nowMs: () => Date.now(),
-        sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-        onSession: (next) => {
-          putVideoAnalyzeSession(next);
-          setProgress(formatProgress(next));
-        },
-      });
-      const observations = outcome.clips.flatMap((clip) => clip.observations);
-      const everyClipFailed =
-        outcome.clips.length > 0 &&
-        outcome.clips.every(
-          (clip) =>
-            clip.status === 'failed' ||
-            clip.status === 'cancelled' ||
-            clip.status === 'start_failed' ||
-            clip.status === 'timeout',
-        );
-      if (everyClipFailed && observations.length === 0) {
-        const keepSession = outcome.session.clips.some((clip) => Boolean(clip.handle));
-        if (keepSession) {
-          setCanResume(isSessionResumable(outcome.session, Date.now()));
-        } else {
-          clearVideoAnalyzeSession();
-          setCanResume(false);
-        }
-        setNotice('動画解析に失敗しました');
-        Alert.alert('動画解析に失敗しました', '動画解析に失敗しました');
-        return;
+    if (videoAnalysisInFlight()) {
+      const existing = readVideoAnalyzeSession();
+      if (existing) {
+        setAnalysisRunning(true);
+        setBusy(true);
+        setCanResume(false);
+        setProgress(formatProgress(existing));
       }
-      const coverage = coverageFromClipResults(outcome.clips, outcome.session.durationSec ?? null);
-      const reconcileInput = buildReconcileInput({
-        observations,
-        coverage,
-        videoMeta: { retrievedAt: new Date().toISOString(), expiresAt: null },
-        ...(outcome.session.description ? { description: outcome.session.description } : {}),
-      });
-      const draft = reconcileDraft(reconcileInput);
-      const reviewId = putVideoReviewSession({
-        sourceUrl: outcome.session.sourceUrl,
-        videoId: outcome.session.videoId,
-        modelId: GEMINI_MODEL_ID,
-        draft,
-        title: heldRef.current?.title ?? null,
-      });
-      clearVideoAnalyzeSession();
-      setCanResume(false);
-      router.push({ pathname: '/recipe/video-review', params: { reviewId } });
-    } catch (error) {
-      const message = analyzeFailureMessage(error);
-      setNotice(message);
-      Alert.alert('動画解析に失敗しました', message);
-    } finally {
-      analysisLock = false;
-      setBusy(false);
+      return;
     }
+    setAnalysisRunning(true);
+    setBusy(true);
+    setCanResume(false);
+    setProgress(formatProgress(session));
+    await startVideoAnalysis({
+      session,
+      token: authToken,
+      title: heldRef.current?.title ?? null,
+      client: { requestVideoStart, requestVideoStatus },
+      nowMs: () => Date.now(),
+      sleep: (ms) => waitForClipPoll(ms),
+    });
   };
 
   const planAndRun = async (rawUrl: string) => {
+    if (videoAnalysisInFlight()) return;
     const saved = await persistExtractorToken(token.trim() || null, setExtractorToken);
     if (!saved.ok) {
       setNotice(saved.notice);
@@ -421,6 +409,10 @@ export default function ImportScreen() {
           <Text style={styles.primaryText}>{busy ? '取得中…' : 'このURLを取り込む'}</Text>
         </Pressable>
 
+        {offerAnalysis || canResume || analysisRunning || progress ? (
+          <Text style={styles.hint}>{VIDEO_ANALYZE_FOREGROUND_HINT}</Text>
+        ) : null}
+
         {offerAnalysis ? (
           <>
             <Text style={styles.hint}>
@@ -436,7 +428,7 @@ export default function ImportScreen() {
           </>
         ) : null}
 
-        {canResume ? (
+        {canResume && !analysisRunning ? (
           <Pressable
             style={[styles.secondary, busy && styles.disabled]}
             disabled={busy}

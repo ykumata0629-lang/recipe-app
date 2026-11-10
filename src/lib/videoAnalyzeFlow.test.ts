@@ -8,8 +8,15 @@ import {
   runClipsSequentially,
   shouldOfferVideoAnalysis,
 } from './videoAnalyzeFlow';
+import { waitUntilPollOrForeground, type PollActivity } from './videoAnalyzePollWait';
 import { putVideoAnalyzeSession, type VideoAnalyzeSession } from './videoAnalyzeSession';
 import type { VideoStartResult, VideoStatusResult } from './videoAnalyzeClient';
+
+jest.mock('@/src/lib/secureStore', () => ({
+  secureGet: jest.fn(async () => null),
+  secureSet: jest.fn(async () => undefined),
+  secureDelete: jest.fn(async () => undefined),
+}));
 
 function draft(): ExtractedDraft {
   return {
@@ -199,5 +206,89 @@ describe('runClipsSequentially', () => {
     expect(resumed.clips[0]?.observations[0]?.text).toBe('再取得');
     expect(resumed.clips[1]).toMatchObject({ status: 'failed', handle: 'id.20.ok', errorCode: 'gemini_failed' });
     expect(JSON.stringify(resumed.session).includes('再取得')).toBe(false);
+  });
+
+  it('polls on the interval while active, and immediately when the app returns to the foreground', async () => {
+    let listener: ((next: PollActivity) => void) | null = null;
+    let now = 0;
+    const timers: { at: number; cb: () => void; cancelled: boolean }[] = [];
+    const sleep = (ms: number) =>
+      waitUntilPollOrForeground(ms, {
+        subscribeActivity(next) {
+          listener = next;
+          return () => {
+            if (listener === next) listener = null;
+          };
+        },
+        schedule(callback, delay) {
+          const timer = { at: now + delay, cb: callback, cancelled: false };
+          timers.push(timer);
+          return () => {
+            timer.cancelled = true;
+          };
+        },
+      });
+    const advance = async (ms: number) => {
+      now += ms;
+      const due = timers.filter((timer) => !timer.cancelled && timer.at <= now);
+      for (const timer of due) timer.cancelled = true;
+      for (const timer of due) timer.cb();
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    };
+    let polls = 0;
+    const run = runClipsSequentially({
+      session: {
+        videoId: 'dQw4w9WgXcQ',
+        sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        createdAtIso: new Date().toISOString(),
+        clips: [{ start: 0, end: 30, handle: 'already-open', status: 'in_progress' }],
+      },
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: {
+        requestVideoStart: async () => ({ ok: false, code: 'gemini_error', message: '動画解析に失敗しました' }),
+        requestVideoStatus: async (): Promise<VideoStatusResult> => {
+          polls += 1;
+          if (polls < 3) return { ok: true, status: 'in_progress' };
+          return {
+            ok: true,
+            status: 'completed',
+            observations: [
+              {
+                kind: 'step',
+                text: '切る',
+                amountText: null,
+                group: null,
+                absSec: 1,
+                evidence: 'audio',
+                clipId: '0-30',
+                provenance: 'in_process',
+              },
+            ],
+          };
+        },
+      },
+      nowMs: () => 5_000,
+      sleep,
+      onSession: () => undefined,
+      pollIntervalMs: 8000,
+      giveUpMs: 60_000,
+    });
+
+    for (let i = 0; i < 20 && polls < 1; i += 1) await Promise.resolve();
+    expect(polls).toBe(1);
+    listener?.('background');
+    await Promise.resolve();
+    expect(polls).toBe(1);
+    await advance(7999);
+    expect(polls).toBe(1);
+    await advance(1);
+    expect(polls).toBe(2);
+
+    listener?.('active');
+    for (let i = 0; i < 20 && polls < 3; i += 1) await Promise.resolve();
+    expect(polls).toBe(3);
+    await run;
   });
 });

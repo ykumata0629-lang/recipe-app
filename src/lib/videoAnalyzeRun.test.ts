@@ -1,0 +1,237 @@
+import type { VideoObservation } from '@/src/shared/reconcile/types';
+
+import { secureDelete, secureGet, secureSet } from '@/src/lib/secureStore';
+import {
+  clearVideoAnalyzeSession,
+  flushVideoAnalyzeSessionStore,
+  forgetVideoAnalyzeSessionMemoryForTests,
+  hydrateVideoAnalyzeSession,
+  readVideoAnalyzeSession,
+  type VideoAnalyzeSession,
+} from './videoAnalyzeSession';
+import {
+  registerVideoAnalysisListener,
+  resetVideoAnalysisRunForTests,
+  startVideoAnalysis,
+  videoAnalysisInFlight,
+  type VideoAnalysisResult,
+} from './videoAnalyzeRun';
+
+jest.mock('@/src/lib/secureStore', () => ({
+  secureGet: jest.fn(async () => null),
+  secureSet: jest.fn(async () => undefined),
+  secureDelete: jest.fn(async () => undefined),
+}));
+
+const secureGetMock = jest.mocked(secureGet);
+const secureSetMock = jest.mocked(secureSet);
+const secureDeleteMock = jest.mocked(secureDelete);
+const store = new Map<string, string>();
+
+const HANDLE = 'run-handle-not-logged';
+
+function observation(): VideoObservation {
+  return {
+    kind: 'step',
+    text: '切る',
+    amountText: null,
+    group: null,
+    absSec: 1,
+    evidence: 'audio',
+    clipId: '0-30',
+    provenance: 'in_process',
+  };
+}
+
+function session(overrides: Partial<VideoAnalyzeSession> = {}): VideoAnalyzeSession {
+  return {
+    videoId: 'dQw4w9WgXcQ',
+    sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    createdAtIso: new Date().toISOString(),
+    clips: [{ start: 0, end: 30, handle: HANDLE, status: 'in_progress' }],
+    ...overrides,
+  };
+}
+
+async function tick(times = 20): Promise<void> {
+  for (let i = 0; i < times; i += 1) await Promise.resolve();
+}
+
+describe('startVideoAnalysis', () => {
+  beforeEach(() => {
+    store.clear();
+    secureGetMock.mockImplementation(async (key: string) => store.get(key) ?? null);
+    secureSetMock.mockImplementation(async (key: string, value: string) => {
+      store.set(key, value);
+    });
+    secureDeleteMock.mockImplementation(async (key: string) => {
+      store.delete(key);
+    });
+    resetVideoAnalysisRunForTests();
+    clearVideoAnalyzeSession();
+  });
+
+  afterEach(async () => {
+    resetVideoAnalysisRunForTests();
+    clearVideoAnalyzeSession();
+    await flushVideoAnalyzeSessionStore();
+  });
+
+  it('attaches a second caller while a loop is running and does not start the clip again', async () => {
+    let release = () => {};
+    let polls = 0;
+    const requestVideoStart = jest.fn(async () => ({
+      ok: true as const,
+      handle: 'should-not-start',
+      videoId: 'dQw4w9WgXcQ',
+      start: 0,
+      end: 30,
+    }));
+    const requestVideoStatus = jest.fn(async () => {
+      polls += 1;
+      if (polls === 1) return { ok: true as const, status: 'in_progress' as const };
+      return { ok: true as const, status: 'completed' as const, observations: [observation()] };
+    });
+    const firstSeen: string[] = [];
+    const stopFirst = registerVideoAnalysisListener({
+      onSession: (next) => firstSeen.push(next.clips[0]?.status ?? ''),
+      onComplete: () => undefined,
+    });
+    const first = startVideoAnalysis({
+      session: session(),
+      token: 'device-token',
+      title: '架空',
+      client: { requestVideoStart, requestVideoStatus },
+      nowMs: () => Date.now(),
+      sleep: () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    });
+    await tick();
+    expect(polls).toBe(1);
+    expect(videoAnalysisInFlight()).toBe(true);
+
+    const later: string[] = [];
+    let completed: VideoAnalysisResult | null = null;
+    const stopLater = registerVideoAnalysisListener({
+      onSession: (next) => later.push(next.clips[0]?.status ?? ''),
+      onComplete: (result) => {
+        completed = result;
+      },
+    });
+    expect(later[0]).toBe('in_progress');
+
+    const second = startVideoAnalysis({
+      session: session({ clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] }),
+      token: 'device-token',
+      title: null,
+      client: { requestVideoStart, requestVideoStatus },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(second).toBe(first);
+    expect(requestVideoStart).not.toHaveBeenCalled();
+
+    release();
+    const result = await first;
+    expect(result.type).toBe('review');
+    expect(polls).toBe(2);
+    expect(later.includes('completed')).toBe(true);
+    expect(completed?.type).toBe('review');
+    expect(videoAnalysisInFlight()).toBe(false);
+    expect(requestVideoStart).not.toHaveBeenCalled();
+    expect(firstSeen.includes('completed')).toBe(true);
+    await flushVideoAnalyzeSessionStore();
+    forgetVideoAnalyzeSessionMemoryForTests();
+    expect(await hydrateVideoAnalyzeSession()).toBeNull();
+    expect(store.size).toBe(0);
+    stopFirst();
+    stopLater();
+  });
+
+  it('starts a fresh resume after the lock is clear', async () => {
+    const requestVideoStart = jest.fn(async () => ({
+      ok: false as const,
+      code: 'gemini_error',
+      message: '動画解析に失敗しました',
+    }));
+    const requestVideoStatus = jest.fn(async () => ({
+      ok: true as const,
+      status: 'failed' as const,
+      errorCode: 'gemini_failed',
+    }));
+    const failed = await startVideoAnalysis({
+      session: session(),
+      token: 'device-token',
+      title: null,
+      client: { requestVideoStart, requestVideoStatus },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(failed).toMatchObject({ type: 'failed', canResume: false });
+    expect(videoAnalysisInFlight()).toBe(false);
+    expect(readVideoAnalyzeSession()).toBeNull();
+    await flushVideoAnalyzeSessionStore();
+    expect(store.size).toBe(0);
+
+    requestVideoStart.mockClear();
+    requestVideoStatus.mockReset();
+    requestVideoStatus.mockResolvedValue({
+      ok: true,
+      status: 'completed',
+      observations: [observation()],
+    });
+    const again = await startVideoAnalysis({
+      session: session(),
+      token: 'device-token',
+      title: null,
+      client: { requestVideoStart, requestVideoStatus },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(again.type).toBe('review');
+    expect(requestVideoStart).not.toHaveBeenCalled();
+    expect(requestVideoStatus).toHaveBeenCalledTimes(1);
+    expect(videoAnalysisInFlight()).toBe(false);
+  });
+
+  it('releases the lock when status throws and does not surface the error text', async () => {
+    const secret = 'thrown-handle-text';
+    const requestVideoStatus = jest.fn(async () => {
+      throw new Error(secret);
+    });
+    const result = await startVideoAnalysis({
+      session: session(),
+      token: 'device-token',
+      title: null,
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus,
+      },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(result.type).toBe('error');
+    expect(result.type === 'error' && result.message === '動画解析に失敗しました').toBe(true);
+    expect(result.type === 'error' && result.message.includes(secret)).toBe(false);
+    expect(videoAnalysisInFlight()).toBe(false);
+
+    const next = await startVideoAnalysis({
+      session: session(),
+      token: 'device-token',
+      title: null,
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: jest.fn(async () => ({
+          ok: true as const,
+          status: 'completed' as const,
+          observations: [observation()],
+        })),
+      },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(next.type).toBe('review');
+  });
+});

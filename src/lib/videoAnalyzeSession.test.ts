@@ -1,12 +1,27 @@
 import { SESSION_TTL_MS } from '@/src/shared/gemini/constants';
 
+import { secureDelete, secureGet, secureSet } from '@/src/lib/secureStore';
 import {
   clearVideoAnalyzeSession,
+  flushVideoAnalyzeSessionStore,
+  forgetVideoAnalyzeSessionMemoryForTests,
+  hydrateVideoAnalyzeSession,
   isSessionResumable,
   putVideoAnalyzeSession,
   readVideoAnalyzeSession,
   type VideoAnalyzeSession,
 } from './videoAnalyzeSession';
+
+jest.mock('@/src/lib/secureStore', () => ({
+  secureGet: jest.fn(async () => null),
+  secureSet: jest.fn(async () => undefined),
+  secureDelete: jest.fn(async () => undefined),
+}));
+
+const secureGetMock = jest.mocked(secureGet);
+const secureSetMock = jest.mocked(secureSet);
+const secureDeleteMock = jest.mocked(secureDelete);
+const store = new Map<string, string>();
 
 const NOW = Date.parse('2026-06-02T00:00:00.000Z');
 
@@ -21,8 +36,20 @@ function session(overrides: Partial<VideoAnalyzeSession> = {}): VideoAnalyzeSess
 }
 
 describe('videoAnalyzeSession', () => {
-  afterEach(() => {
+  beforeEach(() => {
+    store.clear();
+    secureGetMock.mockImplementation(async (key: string) => store.get(key) ?? null);
+    secureSetMock.mockImplementation(async (key: string, value: string) => {
+      store.set(key, value);
+    });
+    secureDeleteMock.mockImplementation(async (key: string) => {
+      store.delete(key);
+    });
+  });
+
+  afterEach(async () => {
     clearVideoAnalyzeSession();
+    await flushVideoAnalyzeSessionStore();
   });
 
   it('replaces the previous session and keeps only clip ids, not observations or secrets', () => {
@@ -91,5 +118,170 @@ describe('videoAnalyzeSession', () => {
     expect(stored?.description?.lines).toEqual([{ name: '架空塩', amountText: '少々', group: null }]);
     expect(stored?.description?.meta.expiresAt).toBe('2026-07-01T00:00:00.000Z');
     expect(JSON.stringify(stored)).not.toMatch(/candidates|apiKey|Bearer/i);
+  });
+});
+
+describe('videoAnalyzeSession persistence', () => {
+  const secretHandle = 'persist-handle-not-for-logs';
+
+  beforeEach(() => {
+    store.clear();
+    secureGetMock.mockImplementation(async (key: string) => store.get(key) ?? null);
+    secureSetMock.mockImplementation(async (key: string, value: string) => {
+      store.set(key, value);
+    });
+    secureDeleteMock.mockImplementation(async (key: string) => {
+      store.delete(key);
+    });
+  });
+
+  afterEach(async () => {
+    clearVideoAnalyzeSession();
+    await flushVideoAnalyzeSessionStore();
+    jest.restoreAllMocks();
+  });
+
+  function fresh(overrides: Partial<VideoAnalyzeSession> = {}): VideoAnalyzeSession {
+    return session({
+      createdAtIso: new Date().toISOString(),
+      clips: [{ start: 0, end: 30, handle: secretHandle, status: 'in_progress' }],
+      ...overrides,
+    });
+  }
+
+  function savedBlob(): string {
+    const blobs = [...store.values()];
+    return blobs[0] ?? '';
+  }
+
+  it('round-trips a resumable session and drops token, observations, and logs', async () => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((method) =>
+      jest.spyOn(console, method).mockImplementation(() => undefined),
+    );
+    const createdAtIso = new Date().toISOString();
+    putVideoAnalyzeSession(
+      fresh({
+        createdAtIso,
+        durationSec: null,
+        warning: 'duration_unknown',
+        description: {
+          lines: [{ name: '架空塩', amountText: '少々', group: null }],
+          meta: { retrievedAt: createdAtIso, expiresAt: null },
+        },
+      }),
+    );
+    await flushVideoAnalyzeSessionStore();
+    const key = secureSetMock.mock.calls.at(-1)?.[0] ?? '';
+    expect(key.includes(secretHandle)).toBe(false);
+    const poisoned = JSON.parse(savedBlob()) as Record<string, unknown>;
+    poisoned.token = 'device-token-secret';
+    poisoned.observations = [{ text: 'model text' }];
+    store.set(key, JSON.stringify(poisoned));
+    forgetVideoAnalyzeSessionMemoryForTests();
+
+    const hydrated = await hydrateVideoAnalyzeSession();
+    const blob = JSON.stringify(hydrated);
+    expect(hydrated?.videoId).toBe('dQw4w9WgXcQ');
+    expect(hydrated?.durationSec).toBeNull();
+    expect(hydrated?.warning).toBe('duration_unknown');
+    expect(hydrated?.description?.lines[0]?.name).toBe('架空塩');
+    expect(hydrated?.clips[0]?.status).toBe('in_progress');
+    expect(hydrated?.clips[0]?.handle === secretHandle).toBe(true);
+    expect(blob.includes('device-token-secret')).toBe(false);
+    expect(blob.includes('observations')).toBe(false);
+    expect(blob.includes('model text')).toBe(false);
+
+    let leaked = false;
+    for (const spy of spies) {
+      for (const args of spy.mock.calls) {
+        const text = args.map((part) => (typeof part === 'string' ? part : JSON.stringify(part))).join(' ');
+        if (text.includes(secretHandle) || text.includes('device-token-secret')) leaked = true;
+      }
+    }
+    expect(leaked).toBe(false);
+  });
+
+  it('deletes an expired record and does not resume it', async () => {
+    const created = Date.now() - 60_000;
+    putVideoAnalyzeSession(fresh({ createdAtIso: new Date(created).toISOString() }));
+    await flushVideoAnalyzeSessionStore();
+    forgetVideoAnalyzeSessionMemoryForTests();
+
+    const still = await hydrateVideoAnalyzeSession(created + SESSION_TTL_MS);
+    expect(still?.videoId).toBe('dQw4w9WgXcQ');
+    forgetVideoAnalyzeSessionMemoryForTests();
+
+    const expired = await hydrateVideoAnalyzeSession(created + SESSION_TTL_MS + 1);
+    expect(expired).toBeNull();
+    expect(readVideoAnalyzeSession()).toBeNull();
+    await flushVideoAnalyzeSessionStore();
+    expect(store.size).toBe(0);
+  });
+
+  it('clears storage on clear, replacement, and a never-resumable failure', async () => {
+    putVideoAnalyzeSession(fresh());
+    await flushVideoAnalyzeSessionStore();
+    expect(store.size).toBe(1);
+
+    clearVideoAnalyzeSession();
+    await flushVideoAnalyzeSessionStore();
+    forgetVideoAnalyzeSessionMemoryForTests();
+    expect(await hydrateVideoAnalyzeSession()).toBeNull();
+    expect(store.size).toBe(0);
+
+    putVideoAnalyzeSession(fresh({ videoId: 'abcdefghijk' }));
+    await flushVideoAnalyzeSessionStore();
+    putVideoAnalyzeSession(
+      fresh({
+        videoId: 'bcdefghijkl',
+        clips: [{ start: 4, end: 20, handle: null, status: 'unpolled' }],
+      }),
+    );
+    await flushVideoAnalyzeSessionStore();
+    forgetVideoAnalyzeSessionMemoryForTests();
+    expect((await hydrateVideoAnalyzeSession())?.videoId).toBe('bcdefghijkl');
+
+    putVideoAnalyzeSession(
+      fresh({
+        clips: [{ start: 0, end: 30, handle: secretHandle, status: 'failed' }],
+      }),
+    );
+    await flushVideoAnalyzeSessionStore();
+    expect(store.size).toBe(0);
+    expect(savedBlob().includes(secretHandle)).toBe(false);
+  });
+
+  it('keeps memory when the store fails and does not hydrate a record that failed to clear', async () => {
+    secureSetMock.mockImplementation(async () => {
+      throw new Error('store-full');
+    });
+    putVideoAnalyzeSession(fresh({ videoId: 'abcdefghijk' }));
+    await flushVideoAnalyzeSessionStore();
+    expect(readVideoAnalyzeSession()?.videoId).toBe('abcdefghijk');
+
+    secureSetMock.mockImplementation(async (key: string, value: string) => {
+      store.set(key, value);
+    });
+    clearVideoAnalyzeSession();
+    await flushVideoAnalyzeSessionStore();
+    putVideoAnalyzeSession(fresh());
+    await flushVideoAnalyzeSessionStore();
+    expect(store.size).toBe(1);
+
+    secureDeleteMock.mockImplementation(async () => {
+      throw new Error('store-locked');
+    });
+    clearVideoAnalyzeSession();
+    await flushVideoAnalyzeSessionStore();
+    expect(readVideoAnalyzeSession()).toBeNull();
+    expect(store.size).toBe(1);
+    expect(await hydrateVideoAnalyzeSession()).toBeNull();
+
+    secureDeleteMock.mockImplementation(async (key: string) => {
+      store.delete(key);
+    });
+    clearVideoAnalyzeSession();
+    await flushVideoAnalyzeSessionStore();
+    expect(store.size).toBe(0);
   });
 });

@@ -12,7 +12,7 @@
     },
     "android": {
       "package": "com.yusukekkk.recipeapp",
-      "versionCode": 1,
+      "versionCode": 3,
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
