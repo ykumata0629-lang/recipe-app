@@ -18,7 +18,10 @@ import { fetchWithTimeout, isTimeoutError, readBodyLimited, type FetchLike } fro
  * The server does not persist jobs. POST creates a Gemini interaction with
  * `background: true` (stored interactions default to store=true). Free-tier
  * stored interactions are kept by Google for about 1 day. Poll with GET
- * `/v1beta/interactions/{id}`. Callers never see that id. Start returns an
+ * `/v1beta/interactions/{id}`. A completed interaction stores model text on
+ * `steps` where `type === "model_output"` (`content[].text`, in order).
+ * Top-level `model_output` and `outputs` are fallbacks when that text is
+ * empty. Callers never see that id. Start returns an
  * opaque encrypt-then-MAC handle. Status accepts only that handle.
  * This process only enforces in-memory start caps and a short idempotency
  * map, which are NOT durable across processes or serverless isolates.
@@ -623,6 +626,12 @@ function toObservation(row: unknown, start: number, end: number): VideoObservati
   };
 }
 
+/**
+ * Rows from a model source (steps text, or a `model_output` / `outputs` fallback).
+ * Invalid rows inside a real observations array are dropped.
+ * Unparseable input returns []. `pollClip` does not treat that [] as a completed
+ * clip when the source was missing or was not an observations payload.
+ */
 export function observationsFromModelOutput(modelOutput: unknown, start: number, end: number): VideoObservation[] {
   const rows = observationRows(modelOutput);
   if (!rows) return [];
@@ -633,6 +642,61 @@ export function observationsFromModelOutput(modelOutput: unknown, start: number,
     if (observation) observations.push(observation);
   }
   return observations;
+}
+
+/**
+ * Text from `steps` entries with `type === "model_output"`.
+ * String `content[].text` values are concatenated in step order, then part
+ * order, with no separator. `user_input` and `thought` steps are ignored,
+ * and `signature` is not model output.
+ */
+function modelOutputStepText(payload: unknown): string | null {
+  const record = asRecord(payload);
+  if (!record || !Array.isArray(record.steps)) return null;
+  const parts: string[] = [];
+  for (const step of record.steps) {
+    const stepRecord = asRecord(step);
+    if (!stepRecord || stepRecord.type !== 'model_output') continue;
+    if (!Array.isArray(stepRecord.content)) continue;
+    for (const part of stepRecord.content) {
+      const partRecord = asRecord(part);
+      if (!partRecord || typeof partRecord.text !== 'string') continue;
+      parts.push(partRecord.text);
+    }
+  }
+  if (parts.length === 0) return null;
+  const text = parts.join('');
+  return text.trim() ? text : null;
+}
+
+/** Legacy shapes: JSON string, `{ observations }`, an array, or `{ text }`. */
+function fallbackModelSource(value: unknown): unknown | undefined {
+  if (typeof value === 'string') return value.trim() ? value : undefined;
+  if (Array.isArray(value)) return value;
+  const record = asRecord(value);
+  if (!record) return undefined;
+  if (Array.isArray(record.observations)) return value;
+  if (typeof record.text === 'string' && record.text.trim()) return value;
+  return undefined;
+}
+
+/**
+ * Source for a completed interaction's observations.
+ * Stored interactions expose model text under `steps` (`type === "model_output"`).
+ * When that text is missing or blank, fall back to top-level `model_output`,
+ * then top-level `outputs`. Non-empty steps text wins when a fallback is also
+ * present. Returns null when no model text or fallback source exists.
+ */
+export function extractCompletedModelSource(payload: unknown): unknown | null {
+  const fromSteps = modelOutputStepText(payload);
+  if (fromSteps != null) return fromSteps;
+  const record = asRecord(payload);
+  if (!record) return null;
+  const fromModelOutput = fallbackModelSource(record.model_output);
+  if (fromModelOutput !== undefined) return fromModelOutput;
+  const fromOutputs = fallbackModelSource(record.outputs);
+  if (fromOutputs !== undefined) return fromOutputs;
+  return null;
 }
 
 export async function pollClip(input: PollClipInput): Promise<PollClipResult> {
@@ -680,10 +744,14 @@ export async function pollClip(input: PollClipInput): Promise<PollClipResult> {
     return { ok: true, status: 'failed', errorCode };
   }
   if (status !== 'completed' || !record) return { ok: false, code: 'invalid_response' };
+  const source = extractCompletedModelSource(record);
+  // No model text is an error. Text that is not an observations payload is too.
+  // A real empty list (`[]` or `{ observations: [] }`) stays completed.
+  if (source == null || observationRows(source) == null) return { ok: false, code: 'invalid_response' };
   return {
     ok: true,
     status: 'completed',
-    observations: observationsFromModelOutput(record.model_output, input.start, input.end),
+    observations: observationsFromModelOutput(source, input.start, input.end),
   };
 }
 
