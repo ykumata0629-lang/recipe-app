@@ -188,6 +188,40 @@ describe('架空 reviewState', () => {
     const later = sourceFreshness({ video: freshMeta(SOONER_EXPIRY) }, Date.parse(SOONER_EXPIRY));
     expect(later.video).toBe('expired');
     expect(later.earliestExpiresAt).toBe(SOONER_EXPIRY);
+
+    const open = sourceFreshness({ video: { retrievedAt: RETRIEVED, expiresAt: null } }, NOW);
+    expect(open.video).toBe('fresh');
+    expect(open.earliestExpiresAt).toBeNull();
+    const missingRetrieved = sourceFreshness({ video: { retrievedAt: 'nope', expiresAt: null } }, NOW);
+    expect(missingRetrieved.video).toBe('unknown');
+  });
+
+  it('can confirm video content when expiresAt is null and retrievedAt is valid', () => {
+    const draft = baseDraft({
+      materials: [
+        {
+          name: '架空塩',
+          group: null,
+          candidates: [{ amountText: '少々', source: 'video', provenance: 'in_process' }],
+          selectedAmountText: '少々',
+          status: 'matched',
+          flags: [],
+        },
+      ],
+      steps: [
+        {
+          text: '架空の手順で混ぜる',
+          absSec: 30,
+          timeLabel: '目安',
+          clipId: 'clip-kakuu',
+          provenance: 'in_process',
+          sources: [{ clipId: 'clip-kakuu', absSec: 30, provenance: 'in_process' }],
+          flags: [],
+        },
+      ],
+      provenance: { video: { retrievedAt: RETRIEVED, expiresAt: null } },
+    });
+    expect(canConfirm(initReviewState(draft), NOW)).toEqual({ ok: true, reasons: [] });
   });
 
   it('does not change provenance timestamps after edits', () => {

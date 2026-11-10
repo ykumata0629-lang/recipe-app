@@ -86,8 +86,13 @@ function copyMeta(meta: SourceMeta | undefined): SourceMeta | undefined {
 function oneSource(meta: SourceMeta | undefined, nowMs: number): { freshness: Freshness; expiresMs: number | null; expiresAt: string | null } {
   if (!meta) return { freshness: 'unknown', expiresMs: null, expiresAt: null };
   const retrieved = parseStrictIso(meta.retrievedAt);
-  const expires = meta.expiresAt == null ? null : parseStrictIso(meta.expiresAt);
-  if (retrieved == null || expires == null || expires < retrieved) {
+  if (retrieved == null) return { freshness: 'unknown', expiresMs: null, expiresAt: null };
+  // Policy B: a saved Gemini video has no retention clock. null means it does not expire.
+  if (meta.expiresAt == null) {
+    return { freshness: 'fresh', expiresMs: null, expiresAt: null };
+  }
+  const expires = parseStrictIso(meta.expiresAt);
+  if (expires == null || expires < retrieved) {
     return { freshness: 'unknown', expiresMs: null, expiresAt: null };
   }
   return {

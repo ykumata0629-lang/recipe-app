@@ -19,6 +19,13 @@ const MESSAGES: Record<string, string> = {
   method_not_allowed: 'このメソッドは使えません',
   unsupported_media_type: 'Content-Type は application/json のみです',
   request_too_large: 'リクエストが大きすぎます',
+  gemini_not_configured: '動画解析が未設定です',
+  consent_required: '動画解析には、このリクエストでの同意が必要です',
+  invalid_duration: '動画の長さが不正です',
+  invalid_clip: '解析区間が不正です',
+  invalid_interaction: '解析IDが不正です',
+  quota_exhausted: '動画解析の利用枠に達しました',
+  gemini_error: '動画解析に失敗しました',
 };
 
 /** Static messages only — never interpolate URLs, response bodies, tokens, or the API key. */

@@ -6,6 +6,18 @@ import { lookupAddresses } from './dnsLookup';
 import { extractRecipeFromUrl } from './extract';
 import { emitEvent } from './httpUtil';
 import { failure } from './messages';
+import {
+  consumeStartCap,
+  fetchOfficialDuration,
+  refundStartCap,
+  isClipSpan,
+  isElevenCharVideoId,
+  isInteractionId,
+  parsePublicVideoId,
+  planClips,
+  pollClip,
+  startClip,
+} from './videoAnalyze';
 
 const MAX_BODY = 4 * 1024;
 
@@ -41,9 +53,14 @@ function pathnameOf(req: IncomingMessage): string {
   }
 }
 
-function routeOf(path: string): 'health' | 'extract' | 'other' {
+function routeOf(
+  path: string,
+): 'health' | 'extract' | 'video_plan' | 'video_start' | 'video_status' | 'other' {
   if (path === '/health') return 'health';
   if (path === '/extract' || path === '/api/extract' || path === '/') return 'extract';
+  if (path === '/video-analyze/plan' || path === '/api/video-analyze/plan') return 'video_plan';
+  if (path === '/video-analyze/start' || path === '/api/video-analyze/start') return 'video_start';
+  if (path === '/video-analyze/status' || path === '/api/video-analyze/status') return 'video_status';
   return 'other';
 }
 
@@ -125,6 +142,163 @@ function configuredHashes(): { enabled: boolean; hashes: string[] | null } {
   };
 }
 
+function bothConsents(body: Record<string, unknown>): boolean {
+  return body.youtubeConsent === true && body.geminiConsent === true;
+}
+
+function tokenHash(token: string): string {
+  return createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+/**
+ * Clip plan. Duration comes from the body or, when absent and a YouTube key
+ * is configured, videos.list?part=contentDetails. No job is stored.
+ */
+async function handleVideoPlan(res: ServerResponse, body: Record<string, unknown>): Promise<void> {
+  if (!bothConsents(body)) {
+    send(res, 403, failure('consent_required'));
+    return;
+  }
+  if (typeof body.url !== 'string') {
+    send(res, 400, failure('invalid_url'));
+    return;
+  }
+  const videoId = parsePublicVideoId(body.url);
+  if (!videoId) {
+    send(res, 400, failure('invalid_url'));
+    return;
+  }
+
+  let durationSec: number | null = null;
+  if (body.durationSec != null) {
+    if (typeof body.durationSec !== 'number' || !Number.isFinite(body.durationSec) || body.durationSec <= 0) {
+      send(res, 400, failure('invalid_duration'));
+      return;
+    }
+    durationSec = body.durationSec;
+  } else {
+    const apiKey = process.env.YOUTUBE_API_KEY?.trim() ?? '';
+    if (apiKey) {
+      durationSec = await fetchOfficialDuration({ videoId, apiKey, fetchImpl: fetch });
+    }
+  }
+
+  if (durationSec == null) {
+    send(res, 200, {
+      ok: true,
+      videoId,
+      durationSec: null,
+      clips: [{ start: 0, end: 180 }],
+      warning: 'duration_unknown',
+    });
+    return;
+  }
+
+  let clips;
+  try {
+    clips = planClips(durationSec);
+  } catch {
+    send(res, 400, failure('invalid_duration'));
+    return;
+  }
+  send(res, 200, { ok: true, videoId, durationSec, clips });
+}
+
+/** One background interaction. Caps are in-memory and not durable across isolates. */
+async function handleVideoStart(
+  res: ServerResponse,
+  body: Record<string, unknown>,
+  token: string,
+): Promise<void> {
+  if (!bothConsents(body)) {
+    send(res, 403, failure('consent_required'));
+    return;
+  }
+  const videoId = typeof body.videoId === 'string' ? body.videoId : '';
+  const start = typeof body.start === 'number' ? body.start : Number.NaN;
+  const end = typeof body.end === 'number' ? body.end : Number.NaN;
+  if (!isElevenCharVideoId(videoId) || !isClipSpan(start, end)) {
+    send(res, 400, failure('invalid_clip'));
+    return;
+  }
+  const apiKey = process.env.RECIPE_GEMINI_API_KEY?.trim() ?? '';
+  if (!apiKey) {
+    send(res, 503, failure('gemini_not_configured'));
+    return;
+  }
+  const nowMs = Date.now();
+  const hash = tokenHash(token);
+  const cap = consumeStartCap(hash, nowMs);
+  if (!cap.ok) {
+    send(res, 429, failure('rate_limited'));
+    return;
+  }
+  const started = await startClip({ videoId, start, end, fetchImpl: fetch, apiKey });
+  if (!started.ok) {
+    refundStartCap(hash, nowMs);
+    const status = started.code === 'quota_exhausted' ? 429 : started.code === 'timeout' ? 504 : 502;
+    send(res, status, failure(started.code === 'invalid_response' ? 'gemini_error' : started.code));
+    return;
+  }
+  send(res, 200, { ok: true, interactionId: started.interactionId, start, end, videoId });
+}
+
+/** One GET poll. The response never includes the raw Gemini payload. */
+async function handleVideoStatus(req: IncomingMessage, res: ServerResponse, hashes: readonly string[]): Promise<void> {
+  const token = bearerToken(req);
+  if (!tokenMatchesList(token, hashes)) {
+    send(res, 401, failure('unauthorized'));
+    return;
+  }
+  const ip = req.socket.remoteAddress ?? 'unknown';
+  if (!limiter.check(ip, Date.now()).ok) {
+    send(res, 429, failure('rate_limited'));
+    return;
+  }
+
+  let id = '';
+  let start = Number.NaN;
+  let end = Number.NaN;
+  try {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    id = url.searchParams.get('id') ?? '';
+    start = Number(url.searchParams.get('start'));
+    end = Number(url.searchParams.get('end'));
+  } catch {
+    send(res, 400, failure('invalid_interaction'));
+    return;
+  }
+  if (!isInteractionId(id)) {
+    send(res, 400, failure('invalid_interaction'));
+    return;
+  }
+  if (!isClipSpan(start, end)) {
+    send(res, 400, failure('invalid_clip'));
+    return;
+  }
+  const apiKey = process.env.RECIPE_GEMINI_API_KEY?.trim() ?? '';
+  if (!apiKey) {
+    send(res, 503, failure('gemini_not_configured'));
+    return;
+  }
+
+  const polled = await pollClip({ interactionId: id, start, end, fetchImpl: fetch, apiKey });
+  if (!polled.ok) {
+    const status = polled.code === 'quota_exhausted' ? 429 : polled.code === 'timeout' ? 504 : polled.code === 'invalid_interaction' ? 400 : 502;
+    send(res, status, failure(polled.code === 'invalid_response' ? 'gemini_error' : polled.code));
+    return;
+  }
+  if (polled.status === 'completed') {
+    send(res, 200, { ok: true, status: polled.status, observations: polled.observations });
+    return;
+  }
+  if (polled.status === 'failed') {
+    send(res, 200, { ok: true, status: polled.status, errorCode: polled.errorCode });
+    return;
+  }
+  send(res, 200, { ok: true, status: polled.status });
+}
+
 /**
  * Shared by the local server and the Vercel Node function.
  * Never logs the URL, query, body, bearer token, or API key.
@@ -136,7 +310,7 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
       send(res, 200, { ok: true });
       return;
     }
-    if (route !== 'extract') {
+    if (route === 'other') {
       send(res, 404, failure('invalid_url'));
       return;
     }
@@ -146,6 +320,16 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
       send(res, 503, failure('not_configured'));
       return;
     }
+
+    if (route === 'video_status') {
+      if (req.method !== 'GET') {
+        send(res, 405, failure('method_not_allowed'));
+        return;
+      }
+      await handleVideoStatus(req, res, config.hashes);
+      return;
+    }
+
     if (req.method !== 'POST') {
       send(res, 405, failure('method_not_allowed'));
       return;
@@ -176,7 +360,8 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
       return;
     }
 
-    if (!tokenMatchesList(bearerToken(req), config.hashes)) {
+    const token = bearerToken(req);
+    if (!tokenMatchesList(token, config.hashes)) {
       send(res, 401, failure('unauthorized'));
       return;
     }
@@ -188,13 +373,26 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
       return;
     }
 
-    let body: { url?: unknown; youtubeConsent?: unknown };
+    let parsed: unknown;
     try {
-      body = JSON.parse(raw) as { url?: unknown; youtubeConsent?: unknown };
+      parsed = JSON.parse(raw) as unknown;
     } catch {
       send(res, 400, failure('invalid_json'));
       return;
     }
+
+    if (route === 'video_plan' || route === 'video_start') {
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        send(res, 400, failure('invalid_json'));
+        return;
+      }
+      const record = parsed as Record<string, unknown>;
+      if (route === 'video_plan') await handleVideoPlan(res, record);
+      else await handleVideoStart(res, record, token ?? '');
+      return;
+    }
+
+    const body = parsed as { url?: unknown; youtubeConsent?: unknown };
     if (!body || typeof body.url !== 'string') {
       send(res, 400, failure('invalid_url'));
       return;

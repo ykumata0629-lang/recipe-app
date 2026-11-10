@@ -36,6 +36,10 @@ export default function RootLayout() {
           name="recipe/edit"
           options={{ title: 'レシピ編集', presentation: 'modal' }}
         />
+        <Stack.Screen
+          name="recipe/video-review"
+          options={{ title: '動画の確認', presentation: 'modal' }}
+        />
         <Stack.Screen name="+not-found" />
       </Stack>
     </DatabaseProvider>

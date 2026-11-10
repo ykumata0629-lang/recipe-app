@@ -1,8 +1,8 @@
 # レシピ取り込みサーバー
 
-アプリとは別のプロセスです。一般ページの schema.org Recipe（JSON-LD）と、YouTube 動画の **YouTube Data API v3** `videos.list`（`part=snippet`）だけを扱います。YouTube の HTML、oEmbed、字幕、音声、有料 AI は使いません。
+アプリとは別のプロセスです。一般ページの schema.org Recipe（JSON-LD）と、YouTube 動画の **YouTube Data API v3** `videos.list`（`part=snippet`、長さが必要なときだけ `part=contentDetails`）を扱います。サーバー側の任意機能として、Gemini による動画区間の解析（`video-analyze`）があります。YouTube の HTML、oEmbed、字幕、音声は取りません。Gemini のキーが無いときは動画解析は動きません。
 
-**このディレクトリはデプロイしていません。** Vercel 用の入口 `api/extract.ts` は置いてありますが、プロジェクトは作っておらず、公開 URL はありません。すべての URL や YouTube が自動でレシピになるわけではありません。JSON-LD が無いページは `no_recipe` です。YouTube は API キーが無いと取得しません。
+**このディレクトリはデプロイしていません。** この変更でもデプロイせず、Vercel の環境変数も設定しません。Vercel 用の入口は `api/extract.ts` と `api/video-analyze/plan.ts`、`start.ts`、`status.ts` です。プロジェクトは作っておらず、公開 URL はありません。すべての URL や YouTube が自動でレシピになるわけではありません。JSON-LD が無いページは `no_recipe` です。YouTube は API キーが無いと取得しません。
 
 ## 有効化（既定は停止）
 
@@ -24,6 +24,20 @@ YouTube のキー発行と配置は、このリポジトリの作業範囲外で
 ```
 
 呼び出しは固定の `https://www.googleapis.com/youtube/v3/videos` です。利用者の URL をホストに使いません。ログには API キー、リクエスト URL、クエリ、ボディ、トークンを出しません。
+
+動画解析のキーはサーバーの環境変数 `RECIPE_GEMINI_API_KEY` だけです。アプリのバンドルや `EXPO_PUBLIC_*` には置きません。未設定のとき `POST /video-analyze/start` と `GET /video-analyze/status` は **503** `gemini_not_configured`（メッセージは「動画解析が未設定です」）です。応答に環境変数名は入れません。
+
+## 動画解析（任意・サーバーのみ）
+
+経路は次の3つです。ローカルサーバーは `/video-analyze/...` と `/api/video-analyze/...` の両方を受けます。Vercel の関数は `api/video-analyze/` の3ファイルです。
+
+- `POST /video-analyze/plan` … 区間の計画だけ。ジョブは保存しません。本文に `youtubeConsent` と `geminiConsent` の両方が真偽値の `true` である必要があります。どちらかが欠ける、文字列の `"true"` である、などのときは **403** `consent_required` です。`durationSec` が無いときは、`YOUTUBE_API_KEY` があれば `videos.list` の `part=contentDetails` で長さを見ます。キーも長さも無いときは `{ "clips": [{ "start": 0, "end": 180 }], "warning": "duration_unknown" }` です。長い動画は 180 秒の窓を 10 秒重ね、最大 8 区間です。
+- `POST /video-analyze/start` … 1区間につき Gemini Interactions を `background: true` で1回作ります。成功時は `{ "ok": true, "interactionId": "..." }` です。キーは `x-goog-api-key` ヘッダだけで、URL には付けません。
+- `GET /video-analyze/status?id=&start=&end=` … その interaction を1回 GET します。ループはクライアントです。`completed` のときだけ `observations` を返します。Gemini の生ペイロード（`model_output` の原文を含む）は返しません。
+
+開始回数の上限はプロセス内のメモリだけです。**永続ではありません。** UTC の日が変わると、そのプロセスの中だけで数を戻します。1トークン（端末）あたり 1 日 6 回、全トークン合計 30 回です。再起動や別のサーバーレス実体では共有されません。日をまたいで残す制限にするには外部ストアが要ります。そのストアは作っておらず、接続もしていません。失敗した開始は枠を消費しません。
+
+サーバーはステートレスです。interaction id はクライアントが持ち、status をポーリングします。Gemini の無料枠では、保存された interaction（stored interactions）は Google 側で約 1 日残ります。このプロセスはジョブを保存しません。
 
 無料枠の既定値は 1 日 10,000 ユニットです。`videos.list` は 1 回につき 1 ユニットです。キーは未設定なので、この枠は使っていません。
 
@@ -88,7 +102,7 @@ JSON-LD の Recipe だけを採用します。接続前に `dns.lookup`（`all: 
 - Install Command: 空でよい（`dependencies` は空）
 - Build Command: 空でよい。共有コードは `shared-generated/` としてこのディレクトリの中に入れる
 - Include Files: 追加なし。`shared-generated` は Root Directory の内側にある
-- 関数: `api/extract.ts`（`export default function handler(req, res)`）
+- 関数: `api/extract.ts`、`api/video-analyze/plan.ts`、`api/video-analyze/start.ts`、`api/video-analyze/status.ts`（いずれも `export default function handler(req, res)`。型は `node:http`）
 
 Vercel の Root Directory を `services/extractor` にすると、親の `src/shared` はアップロードされません。抽出が使う純モジュールは `services/extractor/shared-generated/` にコピーします。モノレポで `src/shared` を直したあとは、デプロイ前に次を実行します。
 
@@ -100,7 +114,7 @@ node services/extractor/scripts/check-isolated.cjs
 
 `--check` は `src/shared` と `shared-generated` を比べるだけで、書き込みません。足りない、余分、または古いファイルがあると終了コード 1 です。
 
-`check-isolated` は親があればコピーし、`tsconfig.isolated.json`（`rootDir` はこのサービス）で `tsc --noEmit` します。サービス配下以外のファイルがコンパイルに入っていたら失敗します。環境変数 `EXTRACTOR_ENABLED`、`EXTRACTOR_TOKEN_SHA256_LIST`、必要なときだけ `YOUTUBE_API_KEY` は Vercel のプロジェクト設定に置きます。リポジトリには置きません。
+`check-isolated` は親があればコピーし、`tsconfig.isolated.json`（`rootDir` はこのサービス）で `tsc --noEmit` します。サービス配下以外のファイルがコンパイルに入っていたら失敗します。環境変数 `EXTRACTOR_ENABLED`、`EXTRACTOR_TOKEN_SHA256_LIST`、必要なときだけ `YOUTUBE_API_KEY` と `RECIPE_GEMINI_API_KEY` は Vercel のプロジェクト設定に置きます。リポジトリには置きません。この変更ではそれらを設定しません。
 
 ## チェック
 

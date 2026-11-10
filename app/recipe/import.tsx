@@ -1,5 +1,5 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Pressable,
@@ -10,6 +10,7 @@ import {
   View,
 } from 'react-native';
 
+import { GeminiConsentModal } from '@/components/GeminiConsentModal';
 import { YoutubeConsentModal } from '@/components/YoutubeConsentModal';
 import {
   clearYoutubeConsent,
@@ -32,10 +33,69 @@ import {
   outcomeOfConsentAction,
   type ImportOutcome,
 } from '@/src/lib/importFlow';
+import { requestVideoPlan, requestVideoStart, requestVideoStatus } from '@/src/lib/videoAnalyzeClient';
+import {
+  buildReconcileInput,
+  coverageFromClipResults,
+  descriptionLinesFromDraft,
+  runClipsSequentially,
+  shouldOfferVideoAnalysis,
+} from '@/src/lib/videoAnalyzeFlow';
+import {
+  clearVideoAnalyzeSession,
+  isSessionResumable,
+  putVideoAnalyzeSession,
+  readVideoAnalyzeSession,
+  type VideoAnalyzeSession,
+  type VideoClipSessionStatus,
+} from '@/src/lib/videoAnalyzeSession';
+import { putVideoReviewSession } from '@/src/lib/videoReviewStore';
 import type { ExtractedDraft } from '@/src/shared/extract/types';
+import { GEMINI_MODEL_ID } from '@/src/shared/gemini/constants';
+import { reconcileDraft } from '@/src/shared/reconcile/reconcile';
 
 function firstParam(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
+}
+
+const STATUS_JA: Record<VideoClipSessionStatus, string> = {
+  unpolled: '未開始',
+  in_progress: '解析中',
+  completed: '完了',
+  failed: '失敗',
+  cancelled: '中止',
+};
+
+let analysisLock = false;
+
+function formatProgress(session: VideoAnalyzeSession): string {
+  const n = Math.max(session.clips.length, 1);
+  const active = session.clips.findIndex((clip) => clip.status === 'in_progress' || clip.status === 'unpolled');
+  const index = active >= 0 ? active : Math.max(session.clips.length - 1, 0);
+  const clip = session.clips[index];
+  const state = clip ? STATUS_JA[clip.status] : '';
+  const lines = [`区間 ${index + 1}/${n}・${state}`];
+  if (session.warning === 'duration_unknown') {
+    lines.push('長さが不明なため先頭3分だけを解析します');
+  }
+  return lines.join('\n');
+}
+
+/** User-facing text only. A thrown Error may contain a URL or token, so only a string is shown. */
+function analyzeFailureMessage(error: unknown): string {
+  if (typeof error === 'string' && error.trim()) return error;
+  return '動画解析に失敗しました';
+}
+
+function descriptionForSession(draft: ExtractedDraft | null): VideoAnalyzeSession['description'] {
+  if (!draft?.provenance) return undefined;
+  return {
+    lines: descriptionLinesFromDraft(draft),
+    meta: {
+      retrievedAt: draft.provenance.fetchedAt,
+      expiresAt: draft.provenance.expiresAt,
+    },
+  };
 }
 
 export default function ImportScreen() {
@@ -48,12 +108,21 @@ export default function ImportScreen() {
   const [notice, setNotice] = useState<string | null>(null);
   const [choices, setChoices] = useState<ExtractedDraft[] | null>(null);
   const [consentOpen, setConsentOpen] = useState(false);
+  const [geminiOpen, setGeminiOpen] = useState(false);
   const [pendingUrl, setPendingUrl] = useState<string | null>(null);
+  const [consentPurpose, setConsentPurpose] = useState<'extract' | 'analyze'>('extract');
   const [storedConsent, setStoredConsent] = useState<YoutubeConsent | null>(null);
+  const [heldDraft, setHeldDraft] = useState<ExtractedDraft | null>(null);
+  const [progress, setProgress] = useState<string | null>(null);
+  const [canResume, setCanResume] = useState(false);
+  const heldRef = useRef<ExtractedDraft | null>(null);
+  heldRef.current = heldDraft;
 
   useEffect(() => {
     void getExtractorToken().then((value) => setToken(value ?? ''));
     void getYoutubeConsent().then((value) => setStoredConsent(value));
+    const existing = readVideoAnalyzeSession();
+    setCanResume(existing != null && isSessionResumable(existing, Date.now()));
   }, []);
 
   useEffect(() => {
@@ -88,6 +157,7 @@ export default function ImportScreen() {
       return;
     }
     if (outcome.type === 'needs-consent') {
+      setConsentPurpose('extract');
       setPendingUrl(outcome.url);
       setConsentOpen(true);
       return;
@@ -101,11 +171,18 @@ export default function ImportScreen() {
       setNotice(outcome.notice);
       return;
     }
+    if (shouldOfferVideoAnalysis(outcome.sourceUrl)) {
+      setHeldDraft(outcome.drafts[0] ?? null);
+      setChoices(null);
+      setNotice(outcome.notice);
+      return;
+    }
     openEditor('draft', outcome.drafts, outcome.sourceUrl, outcome.notice);
   };
 
   const run = async (rawUrl: string, decision?: YoutubeConsent) => {
     setChoices(null);
+    setHeldDraft(null);
     let fetching = false;
     try {
       const outcome = await decideImportAttempt({
@@ -138,6 +215,147 @@ export default function ImportScreen() {
       setBusy(false);
     }
   };
+
+  const executeClips = async (session: VideoAnalyzeSession, authToken: string) => {
+    if (analysisLock) return;
+    analysisLock = true;
+    setBusy(true);
+    setProgress(formatProgress(session));
+    try {
+      putVideoAnalyzeSession(session);
+      const outcome = await runClipsSequentially({
+        session,
+        token: authToken,
+        youtubeConsent: true,
+        geminiConsent: true,
+        client: { requestVideoStart, requestVideoStatus },
+        nowMs: () => Date.now(),
+        sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        onSession: (next) => {
+          putVideoAnalyzeSession(next);
+          setProgress(formatProgress(next));
+        },
+      });
+      const observations = outcome.clips.flatMap((clip) => clip.observations);
+      const everyClipFailed =
+        outcome.clips.length > 0 &&
+        outcome.clips.every(
+          (clip) =>
+            clip.status === 'failed' ||
+            clip.status === 'cancelled' ||
+            clip.status === 'start_failed' ||
+            clip.status === 'timeout',
+        );
+      if (everyClipFailed && observations.length === 0) {
+        const keepSession = outcome.session.clips.some((clip) => Boolean(clip.interactionId));
+        if (keepSession) {
+          setCanResume(isSessionResumable(outcome.session, Date.now()));
+        } else {
+          clearVideoAnalyzeSession();
+          setCanResume(false);
+        }
+        setNotice('動画解析に失敗しました');
+        Alert.alert('動画解析に失敗しました', '動画解析に失敗しました');
+        return;
+      }
+      const coverage = coverageFromClipResults(outcome.clips, outcome.session.durationSec ?? null);
+      const reconcileInput = buildReconcileInput({
+        observations,
+        coverage,
+        videoMeta: { retrievedAt: new Date().toISOString(), expiresAt: null },
+        ...(outcome.session.description ? { description: outcome.session.description } : {}),
+      });
+      const draft = reconcileDraft(reconcileInput);
+      const reviewId = putVideoReviewSession({
+        sourceUrl: outcome.session.sourceUrl,
+        videoId: outcome.session.videoId,
+        modelId: GEMINI_MODEL_ID,
+        draft,
+        title: heldRef.current?.title ?? null,
+      });
+      clearVideoAnalyzeSession();
+      setCanResume(false);
+      router.push({ pathname: '/recipe/video-review', params: { reviewId } });
+    } catch (error) {
+      const message = analyzeFailureMessage(error);
+      setNotice(message);
+      Alert.alert('動画解析に失敗しました', message);
+    } finally {
+      analysisLock = false;
+      setBusy(false);
+    }
+  };
+
+  const planAndRun = async (rawUrl: string) => {
+    const saved = await persistExtractorToken(token.trim() || null, setExtractorToken);
+    if (!saved.ok) {
+      setNotice(saved.notice);
+      Alert.alert('トークンを保存できません', saved.notice);
+      return;
+    }
+    setBusy(true);
+    const planned = await requestVideoPlan({
+      url: rawUrl,
+      youtubeConsent: true,
+      geminiConsent: true,
+      token: token.trim(),
+    });
+    if (!planned.ok) {
+      setBusy(false);
+      setNotice(planned.message);
+      Alert.alert('動画を解析できません', planned.message);
+      return;
+    }
+    const description = descriptionForSession(heldRef.current);
+    const session: VideoAnalyzeSession = {
+      videoId: planned.videoId,
+      sourceUrl: rawUrl,
+      createdAtIso: new Date().toISOString(),
+      durationSec: planned.durationSec,
+      clips: planned.clips.map((clip) => ({
+        start: clip.start,
+        end: clip.end,
+        interactionId: null,
+        status: 'unpolled',
+      })),
+      ...(planned.warning ? { warning: planned.warning } : {}),
+      ...(description ? { description } : {}),
+    };
+    await executeClips(session, token.trim());
+  };
+
+  const beginAnalyze = async () => {
+    const raw = url.trim();
+    if (!shouldOfferVideoAnalysis(raw)) return;
+    if (!token.trim()) {
+      Alert.alert('入力エラー', 'この端末の取り込みトークンが未入力です');
+      return;
+    }
+    const stored = await getYoutubeConsent();
+    setStoredConsent(stored);
+    setPendingUrl(raw);
+    if (stored !== 'granted') {
+      setConsentPurpose('analyze');
+      setConsentOpen(true);
+      return;
+    }
+    setGeminiOpen(true);
+  };
+
+  const resumeAnalysis = async () => {
+    const existing = readVideoAnalyzeSession();
+    if (!existing || !isSessionResumable(existing, Date.now())) {
+      setCanResume(false);
+      return;
+    }
+    if (!token.trim()) {
+      Alert.alert('入力エラー', 'この端末の取り込みトークンが未入力です');
+      return;
+    }
+    await executeClips(existing, token.trim());
+  };
+
+  const offerAnalysis = shouldOfferVideoAnalysis(url);
 
   return (
     <>
@@ -202,7 +420,51 @@ export default function ImportScreen() {
         >
           <Text style={styles.primaryText}>{busy ? '取得中…' : 'このURLを取り込む'}</Text>
         </Pressable>
+
+        {offerAnalysis ? (
+          <>
+            <Text style={styles.hint}>
+              Gemini の動画解析を使います。始める前に無料枠の確認を表示します。
+            </Text>
+            <Pressable
+              style={[styles.secondary, busy && styles.disabled]}
+              disabled={busy}
+              onPress={() => void beginAnalyze()}
+            >
+              <Text style={styles.secondaryText}>動画を解析する</Text>
+            </Pressable>
+          </>
+        ) : null}
+
+        {canResume ? (
+          <Pressable
+            style={[styles.secondary, busy && styles.disabled]}
+            disabled={busy}
+            onPress={() => void resumeAnalysis()}
+          >
+            <Text style={styles.secondaryText}>中断した解析を続ける</Text>
+          </Pressable>
+        ) : null}
+
+        {progress ? <Text style={styles.notice}>{progress}</Text> : null}
         {notice ? <Text style={styles.notice}>{notice}</Text> : null}
+
+        {heldDraft ? (
+          <Pressable
+            style={[styles.secondary, busy && styles.disabled]}
+            disabled={busy}
+            onPress={() =>
+              openEditor(
+                'draft',
+                [heldDraft],
+                heldDraft.sourceUrl || url.trim(),
+                notice,
+              )
+            }
+          >
+            <Text style={styles.secondaryText}>概要欄だけで編集する</Text>
+          </Pressable>
+        ) : null}
 
         {choices && choices.length > 1 ? (
           <View style={styles.picker}>
@@ -238,6 +500,10 @@ export default function ImportScreen() {
             setStoredConsent(nextChoice);
             setConsentOpen(false);
             const next = pendingUrl;
+            if (consentPurpose === 'analyze') {
+              if (next) setGeminiOpen(true);
+              return;
+            }
             setPendingUrl(null);
             const modal = outcomeOfConsentAction('grant', next);
             if (modal.type === 'retry') await run(modal.url, modal.decision);
@@ -251,6 +517,10 @@ export default function ImportScreen() {
             setConsentOpen(false);
             const next = pendingUrl;
             setPendingUrl(null);
+            if (consentPurpose === 'analyze') {
+              setNotice('YouTubeデータの取得に同意していないため、動画の解析は始めません。');
+              return;
+            }
             const modal = outcomeOfConsentAction('decline', next);
             if (modal.type === 'url-only') openEditor('url-only', [], modal.url, modal.notice);
           })();
@@ -260,7 +530,23 @@ export default function ImportScreen() {
           setStoredConsent(consentChoiceAfter(storedConsent, 'dismiss'));
           setConsentOpen(false);
           setPendingUrl(null);
+          if (consentPurpose === 'analyze') return;
           if (modal.type === 'url-only') openEditor('url-only', [], modal.url, modal.notice);
+        }}
+      />
+      <GeminiConsentModal
+        visible={geminiOpen}
+        onGrant={() => {
+          const next = pendingUrl;
+          setGeminiOpen(false);
+          if (!next) return;
+          void planAndRun(next);
+        }}
+        onDecline={() => {
+          setGeminiOpen(false);
+        }}
+        onDismiss={() => {
+          setGeminiOpen(false);
         }}
       />
     </>
@@ -295,6 +581,15 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   primaryText: { color: '#fff', fontSize: 16, fontWeight: '700' },
+  secondary: {
+    marginTop: 10,
+    borderWidth: 1,
+    borderColor: '#2f6fed',
+    borderRadius: 12,
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  secondaryText: { color: '#2f6fed', fontSize: 16, fontWeight: '700' },
   disabled: { opacity: 0.6 },
   notice: {
     marginTop: 12,
