@@ -764,4 +764,49 @@ describe('extractor HTTP handler', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     fetchMock.mockRestore();
   });
+
+  it('returns 502 gemini_error when a completed interaction has no model text', async () => {
+    enable();
+    process.env.RECIPE_GEMINI_API_KEY = 'test-gemini-key';
+    const fetchMock = jest.spyOn(global, 'fetch').mockImplementation(async () =>
+      geminiJson(200, {
+        id: 'v1_TESTONLY_INTERACTION',
+        status: 'completed',
+        object: 'interaction',
+        steps: [
+          {
+            type: 'user_input',
+            content: [{ type: 'text', text: 'placeholder prompt, not production' }],
+          },
+          { type: 'thought', signature: 'test-signature-not-real' },
+        ],
+      }),
+    );
+    const handle = issueHandle({
+      token: TOKEN,
+      videoId: 'dQw4w9WgXcQ',
+      start: 0,
+      end: 30,
+      interactionId: 'interactionOk1',
+      apiKey: 'test-gemini-key',
+      issuedAtMs: Date.now(),
+    });
+    if (!handle) throw new Error('handle');
+    const res = await request({
+      port,
+      method: 'GET',
+      path: `/video-analyze/status?handle=${encodeURIComponent(handle)}&start=0&end=30`,
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(res.status).toBe(502);
+    expect(JSON.parse(res.body)).toEqual({
+      ok: false,
+      code: 'gemini_error',
+      message: '動画解析に失敗しました',
+    });
+    expect(res.body.includes('v1_TESTONLY_INTERACTION')).toBe(false);
+    expect(res.body.includes('test-signature-not-real')).toBe(false);
+    expect(res.body.includes('model_output')).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
