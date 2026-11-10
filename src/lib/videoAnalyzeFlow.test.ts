@@ -286,9 +286,65 @@ describe('runClipsSequentially', () => {
     await advance(1);
     expect(polls).toBe(2);
 
+    listener?.('background');
     listener?.('active');
     for (let i = 0; i < 20 && polls < 3; i += 1) await Promise.resolve();
     expect(polls).toBe(3);
     await run;
+  });
+
+  it('does not start or poll clips that already failed or were cancelled', async () => {
+    const calls: string[] = [];
+    const result = await runClipsSequentially({
+      session: {
+        videoId: 'dQw4w9WgXcQ',
+        sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        createdAtIso: new Date().toISOString(),
+        clips: [
+          { start: 0, end: 20, handle: 'id.0.failed', status: 'failed' },
+          { start: 20, end: 40, handle: 'id.20.cancelled', status: 'cancelled' },
+          { start: 40, end: 60, handle: null, status: 'failed' },
+          { start: 60, end: 80, handle: 'id.60.open', status: 'in_progress' },
+        ],
+      },
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: {
+        requestVideoStart: async () => {
+          calls.push('start');
+          return { ok: false, code: 'gemini_error', message: '動画解析に失敗しました' };
+        },
+        requestVideoStatus: async (input) => {
+          calls.push(`status:${input.start}`);
+          return {
+            ok: true,
+            status: 'completed',
+            observations: [
+              {
+                kind: 'step',
+                text: '切る',
+                amountText: null,
+                group: null,
+                absSec: 1,
+                evidence: 'audio',
+                clipId: '60-80',
+                provenance: 'in_process',
+              },
+            ],
+          };
+        },
+      },
+      nowMs: () => 1_000,
+      sleep: async () => undefined,
+      onSession: () => undefined,
+    });
+    expect(calls).toEqual(['status:60']);
+    expect(result.clips[0]).toMatchObject({ status: 'failed', handle: 'id.0.failed', observations: [] });
+    expect(result.clips[1]).toMatchObject({ status: 'cancelled', handle: 'id.20.cancelled', observations: [] });
+    expect(result.clips[2]).toMatchObject({ status: 'failed', handle: null, observations: [] });
+    expect(result.clips[3]?.status).toBe('completed');
+    expect(result.session.clips[0]?.status).toBe('failed');
+    expect(result.session.clips[2]?.handle).toBeNull();
   });
 });

@@ -8,7 +8,9 @@ import {
   hydrateVideoAnalyzeSession,
   isSessionResumable,
   putVideoAnalyzeSession,
+  readVideoAnalyzePersistNotice,
   readVideoAnalyzeSession,
+  VIDEO_ANALYZE_PERSIST_NOTICE,
   type VideoAnalyzeSession,
 } from './videoAnalyzeSession';
 
@@ -171,8 +173,10 @@ describe('videoAnalyzeSession persistence', () => {
       }),
     );
     await flushVideoAnalyzeSessionStore();
+    expect(readVideoAnalyzeSession()?.description?.lines[0]?.name).toBe('架空塩');
     const key = secureSetMock.mock.calls.at(-1)?.[0] ?? '';
     expect(key.includes(secretHandle)).toBe(false);
+    expect(savedBlob().includes('架空塩')).toBe(false);
     const poisoned = JSON.parse(savedBlob()) as Record<string, unknown>;
     poisoned.token = 'device-token-secret';
     poisoned.observations = [{ text: 'model text' }];
@@ -184,7 +188,7 @@ describe('videoAnalyzeSession persistence', () => {
     expect(hydrated?.videoId).toBe('dQw4w9WgXcQ');
     expect(hydrated?.durationSec).toBeNull();
     expect(hydrated?.warning).toBe('duration_unknown');
-    expect(hydrated?.description?.lines[0]?.name).toBe('架空塩');
+    expect(hydrated?.description).toBeUndefined();
     expect(hydrated?.clips[0]?.status).toBe('in_progress');
     expect(hydrated?.clips[0]?.handle === secretHandle).toBe(true);
     expect(blob.includes('device-token-secret')).toBe(false);
@@ -283,5 +287,70 @@ describe('videoAnalyzeSession persistence', () => {
     clearVideoAnalyzeSession();
     await flushVideoAnalyzeSessionStore();
     expect(store.size).toBe(0);
+  });
+
+  it('stores eight clips under a 2048-byte cap and keeps description in memory', async () => {
+    const handle = 'h'.repeat(200);
+    secureSetMock.mockImplementation(async (key: string, value: string) => {
+      if (value.length > 2048) throw new Error('over-cap');
+      store.set(key, value);
+    });
+    const createdAtIso = new Date().toISOString();
+    putVideoAnalyzeSession(
+      fresh({
+        createdAtIso,
+        durationSec: 1440,
+        warning: 'duration_unknown',
+        description: {
+          lines: [{ name: 'description-line-not-stored', amountText: 'x'.repeat(400), group: null }],
+          meta: { retrievedAt: createdAtIso, expiresAt: null },
+        },
+        clips: Array.from({ length: 8 }, (_, index) => ({
+          start: index * 180,
+          end: index * 180 + 170,
+          handle,
+          status: 'in_progress' as const,
+        })),
+      }),
+    );
+    await flushVideoAnalyzeSessionStore();
+    expect(readVideoAnalyzePersistNotice()).toBeNull();
+    expect(readVideoAnalyzeSession()?.description?.lines[0]?.name).toBe('description-line-not-stored');
+    expect(store.size).toBeGreaterThan(0);
+    for (const value of store.values()) {
+      expect(value.length).toBeLessThanOrEqual(2048);
+      expect(value.includes('description-line-not-stored')).toBe(false);
+    }
+    forgetVideoAnalyzeSessionMemoryForTests();
+    const hydrated = await hydrateVideoAnalyzeSession();
+    expect(hydrated?.clips).toHaveLength(8);
+    expect(hydrated?.clips.every((clip) => clip.handle === handle && clip.status === 'in_progress')).toBe(true);
+    expect(hydrated?.durationSec).toBe(1440);
+    expect(hydrated?.warning).toBe('duration_unknown');
+    expect(hydrated?.description).toBeUndefined();
+    expect(hydrated?.sourceUrl).toBe('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+  });
+
+  it('keeps a user-visible notice when the store rejects the session', async () => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((method) =>
+      jest.spyOn(console, method).mockImplementation(() => undefined),
+    );
+    const secret = 'persist-rejected-value';
+    secureSetMock.mockImplementation(async () => {
+      throw new Error(secret);
+    });
+    putVideoAnalyzeSession(fresh({ videoId: 'abcdefghijk' }));
+    await flushVideoAnalyzeSessionStore();
+    expect(readVideoAnalyzeSession()?.videoId).toBe('abcdefghijk');
+    expect(readVideoAnalyzePersistNotice()).toBe(VIDEO_ANALYZE_PERSIST_NOTICE);
+    expect(VIDEO_ANALYZE_PERSIST_NOTICE.includes(secret)).toBe(false);
+    let leaked = false;
+    for (const spy of spies) {
+      for (const args of spy.mock.calls) {
+        const text = args.map((part) => (typeof part === 'string' ? part : JSON.stringify(part))).join(' ');
+        if (text.includes(secret)) leaked = true;
+      }
+    }
+    expect(leaked).toBe(false);
   });
 });

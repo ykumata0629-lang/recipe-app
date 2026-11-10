@@ -165,6 +165,18 @@ export async function runClipsSequentially(input: {
       status: 'unpolled' as const,
     };
 
+    // failed and cancelled are terminal. Resume keeps them and does not start or poll again.
+    if (clip.status === 'failed' || clip.status === 'cancelled') {
+      results.push({
+        start: window.start,
+        end: window.end,
+        handle: clip.handle,
+        status: clip.status,
+        observations: [],
+      });
+      continue;
+    }
+
     if (!clip.handle) {
       const started = await input.client.requestVideoStart({
         videoId: session.videoId,

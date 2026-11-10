@@ -9,6 +9,7 @@ import {
 
 jest.mock('react-native', () => ({
   AppState: {
+    currentState: 'active',
     addEventListener: jest.fn(),
   },
 }));
@@ -93,16 +94,79 @@ describe('waitUntilPollOrForeground', () => {
     expect(resolved).toBe(true);
     expect(clock.pending()).toBe(false);
   });
+
+  it('waits the full interval when subscribeActivity reports active immediately', async () => {
+    let now = 0;
+    const timers: { at: number; cb: () => void; cancelled: boolean }[] = [];
+    let removed = false;
+    const sleep = (ms: number) =>
+      waitUntilPollOrForeground(ms, {
+        initialActivity: 'active',
+        subscribeActivity(next) {
+          next('active');
+          return () => {
+            removed = true;
+          };
+        },
+        schedule(callback, delay) {
+          const timer = { at: now + delay, cb: callback, cancelled: false };
+          timers.push(timer);
+          return () => {
+            timer.cancelled = true;
+          };
+        },
+      });
+    let resolved = false;
+    const pending = sleep(8000).then(() => {
+      resolved = true;
+    });
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+    expect(removed).toBe(false);
+    now += 7999;
+    const early = timers.filter((timer) => !timer.cancelled && timer.at <= now);
+    expect(early).toHaveLength(0);
+    now += 1;
+    const due = timers.filter((timer) => !timer.cancelled && timer.at <= now);
+    for (const timer of due) timer.cancelled = true;
+    for (const timer of due) timer.cb();
+    await pending;
+    expect(resolved).toBe(true);
+    expect(removed).toBe(true);
+  });
+
+  it('ends immediately when the first callback returns from background, and drops the timer', async () => {
+    let removed = false;
+    let scheduled = false;
+    const pending = waitUntilPollOrForeground(8000, {
+      initialActivity: 'background',
+      subscribeActivity(next) {
+        next('active');
+        return () => {
+          removed = true;
+        };
+      },
+      schedule() {
+        scheduled = true;
+        return () => {};
+      },
+    });
+    await pending;
+    expect(removed).toBe(true);
+    expect(scheduled).toBe(false);
+  });
 });
 
 describe('waitForClipPoll', () => {
   afterEach(() => {
     jest.useRealTimers();
     addEventListener.mockReset();
+    AppState.currentState = 'active';
   });
 
   it('subscribes to AppState and polls as soon as it is active again', async () => {
     jest.useFakeTimers();
+    AppState.currentState = 'background';
     let handler: ((state: string) => void) | null = null;
     const remove = jest.fn();
     addEventListener.mockImplementation((_type, next) => {
@@ -121,6 +185,28 @@ describe('waitForClipPoll', () => {
     expect(resolved).toBe(false);
 
     handler?.('active');
+    await pending;
+    expect(resolved).toBe(true);
+    expect(remove).toHaveBeenCalled();
+  });
+
+  it('waits the full interval when AppState emits active immediately while already active', async () => {
+    jest.useFakeTimers();
+    AppState.currentState = 'active';
+    const remove = jest.fn();
+    addEventListener.mockImplementation((_type, next) => {
+      next('active');
+      return { remove } as unknown as ReturnType<typeof AppState.addEventListener>;
+    });
+    let resolved = false;
+    const pending = waitForClipPoll(8000).then(() => {
+      resolved = true;
+    });
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+    await jest.advanceTimersByTimeAsync(7999);
+    expect(resolved).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
     await pending;
     expect(resolved).toBe(true);
     expect(remove).toHaveBeenCalled();

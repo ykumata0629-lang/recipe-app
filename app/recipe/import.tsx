@@ -45,7 +45,9 @@ import {
 import {
   hydrateVideoAnalyzeSession,
   isSessionResumable,
+  readVideoAnalyzePersistNotice,
   readVideoAnalyzeSession,
+  subscribeVideoAnalyzePersistNotice,
   type VideoAnalyzeSession,
   type VideoClipSessionStatus,
 } from '@/src/lib/videoAnalyzeSession';
@@ -105,6 +107,7 @@ export default function ImportScreen() {
   const [progress, setProgress] = useState<string | null>(null);
   const [canResume, setCanResume] = useState(false);
   const [analysisRunning, setAnalysisRunning] = useState(false);
+  const [persistNotice, setPersistNotice] = useState<string | null>(() => readVideoAnalyzePersistNotice());
   const heldRef = useRef<ExtractedDraft | null>(null);
   heldRef.current = heldDraft;
   const routerRef = useRef(router);
@@ -114,6 +117,8 @@ export default function ImportScreen() {
     void getExtractorToken().then((value) => setToken(value ?? ''));
     void getYoutubeConsent().then((value) => setStoredConsent(value));
   }, []);
+
+  useEffect(() => subscribeVideoAnalyzePersistNotice(setPersistNotice), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -248,6 +253,18 @@ export default function ImportScreen() {
     }
   };
 
+  // A filled field returns a string so the press handler can paint progress
+  // before its first await. An empty field reads the device store.
+  const resolveAuthToken = (): string | Promise<string> => {
+    const typed = token.trim();
+    if (typed) return typed;
+    return getExtractorToken().then((value) => {
+      const stored = value?.trim() ?? '';
+      if (stored) setToken(stored);
+      return stored;
+    });
+  };
+
   const executeClips = async (session: VideoAnalyzeSession, authToken: string) => {
     if (videoAnalysisInFlight()) {
       const existing = readVideoAnalyzeSession();
@@ -275,7 +292,13 @@ export default function ImportScreen() {
 
   const planAndRun = async (rawUrl: string) => {
     if (videoAnalysisInFlight()) return;
-    const saved = await persistExtractorToken(token.trim() || null, setExtractorToken);
+    const resolved = resolveAuthToken();
+    const authToken = typeof resolved === 'string' ? resolved : await resolved;
+    if (!authToken) {
+      Alert.alert('入力エラー', 'この端末の取り込みトークンが未入力です');
+      return;
+    }
+    const saved = await persistExtractorToken(authToken, setExtractorToken);
     if (!saved.ok) {
       setNotice(saved.notice);
       Alert.alert('トークンを保存できません', saved.notice);
@@ -286,7 +309,7 @@ export default function ImportScreen() {
       url: rawUrl,
       youtubeConsent: true,
       geminiConsent: true,
-      token: token.trim(),
+      token: authToken,
     });
     if (!planned.ok) {
       setBusy(false);
@@ -309,13 +332,15 @@ export default function ImportScreen() {
       ...(planned.warning ? { warning: planned.warning } : {}),
       ...(description ? { description } : {}),
     };
-    await executeClips(session, token.trim());
+    await executeClips(session, authToken);
   };
 
   const beginAnalyze = async () => {
     const raw = url.trim();
     if (!shouldOfferVideoAnalysis(raw)) return;
-    if (!token.trim()) {
+    const resolved = resolveAuthToken();
+    const authToken = typeof resolved === 'string' ? resolved : await resolved;
+    if (!authToken) {
       Alert.alert('入力エラー', 'この端末の取り込みトークンが未入力です');
       return;
     }
@@ -336,11 +361,13 @@ export default function ImportScreen() {
       setCanResume(false);
       return;
     }
-    if (!token.trim()) {
+    const resolved = resolveAuthToken();
+    const authToken = typeof resolved === 'string' ? resolved : await resolved;
+    if (!authToken) {
       Alert.alert('入力エラー', 'この端末の取り込みトークンが未入力です');
       return;
     }
-    await executeClips(existing, token.trim());
+    await executeClips(existing, authToken);
   };
 
   const offerAnalysis = shouldOfferVideoAnalysis(url);
@@ -439,6 +466,7 @@ export default function ImportScreen() {
         ) : null}
 
         {progress ? <Text style={styles.notice}>{progress}</Text> : null}
+        {persistNotice ? <Text style={styles.notice}>{persistNotice}</Text> : null}
         {notice ? <Text style={styles.notice}>{notice}</Text> : null}
 
         {heldDraft ? (

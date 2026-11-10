@@ -5,6 +5,19 @@ import type { DescriptionLine, SourceMeta } from '@/src/shared/reconcile/types';
 /** SecureStore key. Alphanumeric, ".", "-", and "_" only. Not a secret. */
 const STORAGE_KEY = 'video_analyze_session';
 
+/**
+ * Historical iOS SecureStore value cap. Each stored string stays at or under this size.
+ * Description lines stay in memory so the record can hold clip handles.
+ */
+const SECURE_VALUE_LIMIT = 2048;
+
+/** Matches the clip plan cap. Split handles use one key each, `video_analyze_session_h_<n>`. */
+const MAX_SPLIT_SLOTS = 8;
+
+/** Shown when this run cannot be written and will not survive leaving the app. */
+export const VIDEO_ANALYZE_PERSIST_NOTICE =
+  'この解析はアプリを離れると続きません。';
+
 /** Status of one clip inside the in-memory session. Observations are not stored here. */
 export type VideoClipSessionStatus = 'unpolled' | 'in_progress' | 'completed' | 'failed' | 'cancelled';
 
@@ -36,6 +49,31 @@ let revision = 0;
 let tail: Promise<void> = Promise.resolve();
 /** True until a requested delete is known to have removed storage. Blocks a stale hydrate. */
 let suppressHydrate = false;
+let persistNotice: string | null = null;
+const persistNoticeListeners = new Set<(notice: string | null) => void>();
+
+function setPersistNotice(notice: string | null): void {
+  if (persistNotice === notice) return;
+  persistNotice = notice;
+  for (const listener of [...persistNoticeListeners]) listener(notice);
+}
+
+export function readVideoAnalyzePersistNotice(): string | null {
+  return persistNotice;
+}
+
+/** The import screen subscribes. The callback runs immediately with the current notice. */
+export function subscribeVideoAnalyzePersistNotice(listener: (notice: string | null) => void): () => void {
+  persistNoticeListeners.add(listener);
+  listener(persistNotice);
+  return () => {
+    persistNoticeListeners.delete(listener);
+  };
+}
+
+function handleKey(index: number): string {
+  return `${STORAGE_KEY}_h_${index}`;
+}
 
 function copyClip(clip: VideoAnalyzeClipSession): VideoAnalyzeClipSession {
   return {
@@ -84,17 +122,86 @@ export function flushVideoAnalyzeSessionStore(): Promise<void> {
   return tail;
 }
 
+async function deleteSplitHandles(): Promise<boolean> {
+  let ok = true;
+  for (let index = 0; index < MAX_SPLIT_SLOTS; index += 1) {
+    try {
+      await secureDelete(handleKey(index));
+    } catch {
+      ok = false;
+    }
+  }
+  return ok;
+}
+
 async function deleteStored(): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       await secureDelete(STORAGE_KEY);
+      const handlesRemoved = await deleteSplitHandles();
       const still = await secureGet(STORAGE_KEY);
-      if (still == null || still === '') return true;
+      if ((still == null || still === '') && handlesRemoved) return true;
     } catch {
       // The stored record can contain a resume handle. Do not log it.
     }
   }
   return false;
+}
+
+function compactRecord(session: VideoAnalyzeSession, handlesInline: boolean): Record<string, unknown> {
+  return {
+    videoId: session.videoId,
+    sourceUrl: session.sourceUrl,
+    createdAtIso: session.createdAtIso,
+    ...(session.durationSec !== undefined ? { durationSec: session.durationSec } : {}),
+    ...(session.warning ? { warning: session.warning } : {}),
+    clips: session.clips.map((clip, index) => {
+      if (handlesInline) {
+        return { start: clip.start, end: clip.end, handle: clip.handle, status: clip.status };
+      }
+      if (clip.handle) return { start: clip.start, end: clip.end, status: clip.status, slot: index };
+      return { start: clip.start, end: clip.end, handle: null, status: clip.status };
+    }),
+  };
+}
+
+async function writeCompact(rev: number, snapshot: VideoAnalyzeSession): Promise<void> {
+  const inline = JSON.stringify(compactRecord(snapshot, true));
+  if (inline.length <= SECURE_VALUE_LIMIT) {
+    await secureSet(STORAGE_KEY, inline);
+    if (revision !== rev) return;
+    await deleteSplitHandles();
+    if (revision === rev) setPersistNotice(null);
+    return;
+  }
+  const shell = JSON.stringify(compactRecord(snapshot, false));
+  const handlesFit =
+    snapshot.clips.length <= MAX_SPLIT_SLOTS &&
+    shell.length <= SECURE_VALUE_LIMIT &&
+    snapshot.clips.every((clip) => (clip.handle?.length ?? 0) <= SECURE_VALUE_LIMIT);
+  if (!handlesFit) {
+    if (revision === rev) setPersistNotice(VIDEO_ANALYZE_PERSIST_NOTICE);
+    return;
+  }
+  await secureSet(STORAGE_KEY, shell);
+  if (revision !== rev) return;
+  for (let index = 0; index < snapshot.clips.length; index += 1) {
+    const handle = snapshot.clips[index]?.handle;
+    if (!handle) continue;
+    await secureSet(handleKey(index), handle);
+    if (revision !== rev) return;
+  }
+  for (let index = 0; index < MAX_SPLIT_SLOTS; index += 1) {
+    if (snapshot.clips[index]?.handle) continue;
+    try {
+      await secureDelete(handleKey(index));
+    } catch {
+      if (revision === rev) setPersistNotice(VIDEO_ANALYZE_PERSIST_NOTICE);
+      return;
+    }
+    if (revision !== rev) return;
+  }
+  if (revision === rev) setPersistNotice(null);
 }
 
 function persistSnapshot(rev: number, snapshot: VideoAnalyzeSession): void {
@@ -107,9 +214,10 @@ function persistSnapshot(rev: number, snapshot: VideoAnalyzeSession): void {
     }
     try {
       if (revision !== rev) return;
-      await secureSet(STORAGE_KEY, JSON.stringify(snapshot));
+      await writeCompact(rev, snapshot);
     } catch {
-      // Keep the in-memory session when the device store is unavailable.
+      // Keep the in-memory session. Do not log the value; it can contain a handle.
+      if (revision === rev) setPersistNotice(VIDEO_ANALYZE_PERSIST_NOTICE);
     }
   });
 }
@@ -130,6 +238,7 @@ export function readVideoAnalyzeSession(): VideoAnalyzeSession | null {
 export function clearVideoAnalyzeSession(): void {
   current = null;
   suppressHydrate = true;
+  setPersistNotice(null);
   const rev = ++revision;
   enqueue(async () => {
     if (revision !== rev) return;
@@ -178,8 +287,34 @@ function parseDescription(value: unknown): VideoAnalyzeSession['description'] | 
   };
 }
 
+async function readSplitHandles(raw: string): Promise<Map<number, string> | null> {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw) as unknown;
+  } catch {
+    return new Map();
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return new Map();
+  const clips = (value as { clips?: unknown }).clips;
+  if (!Array.isArray(clips)) return new Map();
+  const handles = new Map<number, string>();
+  for (const item of clips) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const slot = (item as { slot?: unknown }).slot;
+    if (typeof slot !== 'number' || !Number.isInteger(slot) || slot < 0 || slot >= MAX_SPLIT_SLOTS) continue;
+    if (handles.has(slot)) continue;
+    try {
+      const stored = await secureGet(handleKey(slot));
+      if (stored) handles.set(slot, stored);
+    } catch {
+      return null;
+    }
+  }
+  return handles;
+}
+
 /** Accept only the session fields we persist. Extra keys (token, observations) are dropped. */
-function parseStoredSession(raw: string): VideoAnalyzeSession | null {
+function parseStoredSession(raw: string, handles: ReadonlyMap<number, string> = new Map()): VideoAnalyzeSession | null {
   let value: unknown;
   try {
     value = JSON.parse(raw) as unknown;
@@ -198,12 +333,24 @@ function parseStoredSession(raw: string): VideoAnalyzeSession | null {
     const clip = item as Record<string, unknown>;
     if (typeof clip.start !== 'number' || !Number.isFinite(clip.start)) return null;
     if (typeof clip.end !== 'number' || !Number.isFinite(clip.end)) return null;
-    if (clip.handle != null && typeof clip.handle !== 'string') return null;
     if (typeof clip.status !== 'string' || !CLIP_STATUSES.has(clip.status as VideoClipSessionStatus)) return null;
+    let handle: string | null;
+    if (typeof clip.slot === 'number') {
+      if (!Number.isInteger(clip.slot) || clip.slot < 0 || clip.slot >= MAX_SPLIT_SLOTS) return null;
+      const stored = handles.get(clip.slot);
+      if (!stored) return null;
+      handle = stored;
+    } else if (clip.handle == null) {
+      handle = null;
+    } else if (typeof clip.handle === 'string') {
+      handle = clip.handle;
+    } else {
+      return null;
+    }
     clips.push({
       start: clip.start,
       end: clip.end,
-      handle: clip.handle == null ? null : clip.handle,
+      handle,
       status: clip.status as VideoClipSessionStatus,
     });
   }
@@ -249,7 +396,14 @@ export async function hydrateVideoAnalyzeSession(nowMs = Date.now()): Promise<Vi
   }
   if (current) return copySession(current);
   if (raw == null || raw === '') return null;
-  const parsed = parseStoredSession(raw);
+  const handles = await readSplitHandles(raw);
+  if (handles == null) {
+    return current && !suppressHydrate && isSessionResumable(current, nowMs) ? copySession(current) : null;
+  }
+  if (suppressHydrate || revision !== revAtStart) {
+    return current && isSessionResumable(current, nowMs) ? copySession(current) : null;
+  }
+  const parsed = parseStoredSession(raw, handles);
   if (!parsed || !isSessionResumable(parsed, nowMs)) {
     if (revision === revAtStart && !current) clearVideoAnalyzeSession();
     return null;

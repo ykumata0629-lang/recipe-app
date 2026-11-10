@@ -234,4 +234,140 @@ describe('startVideoAnalysis', () => {
     });
     expect(next.type).toBe('review');
   });
+
+  it('hides a thrown string unless it is an allowlisted message', async () => {
+    const secret = 'https://example.invalid/not-a-message';
+    const hidden = await startVideoAnalysis({
+      session: session(),
+      token: 'device-token',
+      title: null,
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: jest.fn(async () => {
+          throw secret;
+        }),
+      },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(hidden).toMatchObject({ type: 'error', message: '動画解析に失敗しました' });
+    expect(JSON.stringify(hidden).includes('example.invalid')).toBe(false);
+
+    const shown = await startVideoAnalysis({
+      session: session(),
+      token: 'device-token',
+      title: null,
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: jest.fn(async () => {
+          throw '取得がタイムアウトしました';
+        }),
+      },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(shown).toMatchObject({ type: 'error', message: '取得がタイムアウトしました' });
+  });
+
+  it('delivers a finished result to the next listener and drops it after that', async () => {
+    const result = await startVideoAnalysis({
+      session: session(),
+      token: 'device-token',
+      title: '架空',
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: jest.fn(async () => ({
+          ok: true as const,
+          status: 'completed' as const,
+          observations: [observation()],
+        })),
+      },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(result.type).toBe('review');
+    expect(videoAnalysisInFlight()).toBe(false);
+
+    let delivered: VideoAnalysisResult | null = null;
+    const stop = registerVideoAnalysisListener({
+      onSession: () => undefined,
+      onComplete: (next) => {
+        delivered = next;
+      },
+    });
+    expect(delivered).toEqual(result);
+    stop();
+
+    let again = false;
+    const stopLater = registerVideoAnalysisListener({
+      onSession: () => undefined,
+      onComplete: () => {
+        again = true;
+      },
+    });
+    expect(again).toBe(false);
+    stopLater();
+  });
+
+  it('does not hand the previous result to a listener on a new run', async () => {
+    await startVideoAnalysis({
+      session: session(),
+      token: 'device-token',
+      title: null,
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: jest.fn(async () => ({
+          ok: true as const,
+          status: 'completed' as const,
+          observations: [observation()],
+        })),
+      },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+
+    let release = () => {};
+    let polls = 0;
+    const running = startVideoAnalysis({
+      session: session({ clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] }),
+      token: 'device-token',
+      title: null,
+      client: {
+        requestVideoStart: jest.fn(async () => ({
+          ok: true as const,
+          handle: 'next-run-handle',
+          videoId: 'dQw4w9WgXcQ',
+          start: 0,
+          end: 30,
+        })),
+        requestVideoStatus: jest.fn(async () => {
+          polls += 1;
+          if (polls === 1) return { ok: true as const, status: 'in_progress' as const };
+          return { ok: true as const, status: 'completed' as const, observations: [observation()] };
+        }),
+      },
+      nowMs: () => Date.now(),
+      sleep: () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    });
+    await tick();
+    const events: string[] = [];
+    const stop = registerVideoAnalysisListener({
+      onSession: () => {
+        events.push('session');
+      },
+      onComplete: (next) => {
+        events.push(next.type);
+      },
+    });
+    expect(events).toEqual(['session']);
+    release();
+    const next = await running;
+    expect(next.type).toBe('review');
+    expect(events[0]).toBe('session');
+    expect(events.includes('review')).toBe(true);
+    stop();
+  });
 });

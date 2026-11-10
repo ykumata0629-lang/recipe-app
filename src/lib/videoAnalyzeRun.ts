@@ -42,6 +42,20 @@ type ActiveRun = {
 
 const listeners = new Set<VideoAnalysisListener>();
 let active: ActiveRun | null = null;
+/** Finished while no screen was listening. Delivered once, then cleared. */
+let pendingResult: VideoAnalysisResult | null = null;
+
+const USER_FACING_FAILURE_MESSAGES = new Set<string>([
+  '動画解析に失敗しました',
+  '取得がタイムアウトしました',
+  '取り込みサーバーに接続できませんでした',
+  '取り込みサーバーがトークンを拒否しました',
+  '取り込みサーバーが設定されていません',
+  '取り込み結果を解釈できませんでした',
+  'この端末の取り込みトークンが未入力です',
+  '取り込みサーバーが未設定です',
+  '取得に失敗しました',
+]);
 
 export function videoAnalysisInFlight(): boolean {
   return active != null;
@@ -50,10 +64,17 @@ export function videoAnalysisInFlight(): boolean {
 /**
  * The mounted import screen listens here. A remount replaces the previous
  * listener and immediately receives the in-flight session, if any.
+ * A result that finished with no listener is delivered once on the next
+ * registration, then dropped. A new run drops it too.
  */
 export function registerVideoAnalysisListener(listener: VideoAnalysisListener): () => void {
   listeners.add(listener);
   if (active) listener.onSession(active.session);
+  else if (pendingResult) {
+    const waiting = pendingResult;
+    pendingResult = null;
+    listener.onComplete(waiting);
+  }
   return () => {
     listeners.delete(listener);
   };
@@ -65,11 +86,23 @@ function emitSession(session: VideoAnalyzeSession): void {
 }
 
 function emitComplete(result: VideoAnalysisResult): void {
+  if (listeners.size === 0) {
+    pendingResult = result;
+    return;
+  }
+  pendingResult = null;
   for (const listener of [...listeners]) listener.onComplete(result);
 }
 
+function thrownText(error: unknown): string {
+  if (typeof error === 'string') return error;
+  if (error instanceof Error) return error.message;
+  return '';
+}
+
 function failureMessage(error: unknown): string {
-  if (typeof error === 'string' && error.trim()) return error;
+  const text = thrownText(error);
+  if (USER_FACING_FAILURE_MESSAGES.has(text)) return text;
   return '動画解析に失敗しました';
 }
 
@@ -79,6 +112,7 @@ function failureMessage(error: unknown): string {
  */
 export function startVideoAnalysis(input: StartVideoAnalysisInput): Promise<VideoAnalysisResult> {
   if (active) return active.promise;
+  pendingResult = null;
   let promise!: Promise<VideoAnalysisResult>;
   promise = runAnalysis(input, () => promise);
   active = { session: input.session, promise };
@@ -162,4 +196,5 @@ function finishOutcome(
 export function resetVideoAnalysisRunForTests(): void {
   listeners.clear();
   active = null;
+  pendingResult = null;
 }
