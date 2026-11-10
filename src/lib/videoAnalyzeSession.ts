@@ -432,8 +432,8 @@ export function clipCanRefetch(clip: VideoAnalyzeClipSession): boolean {
 }
 
 /**
- * A clip that has not been started yet. Resume should start it, not plan again.
- * Failed or cancelled clips with no handle are finished and are not "still to start".
+ * A clip that has not been started yet. Only a fresh run starts it.
+ * Resume never calls start, so this alone does not make a session resumable.
  */
 export function clipStillToStart(clip: VideoAnalyzeClipSession): boolean {
   return clip.handle == null && clip.status === 'unpolled';
@@ -441,12 +441,13 @@ export function clipStillToStart(clip: VideoAnalyzeClipSession): boolean {
 
 /**
  * Resumable when createdAt is a real timestamp, age is within 24h (not in the future),
- * and at least one clip can be re-fetched or is still unstarted.
+ * and at least one clip already has a handle that can be polled again.
+ * A session with only unstarted clips is not resumable: resume never starts a Gemini analysis.
  * Earlier clips may already be failed.
  */
 export function isSessionResumable(session: VideoAnalyzeSession, nowMs: number): boolean {
   const created = Date.parse(session.createdAtIso);
   if (!Number.isFinite(created) || created > nowMs) return false;
   if (nowMs - created > SESSION_TTL_MS) return false;
-  return session.clips.some((clip) => clipCanRefetch(clip) || clipStillToStart(clip));
+  return session.clips.some((clip) => clipCanRefetch(clip));
 }

@@ -19,7 +19,7 @@ import {
 
 const GIVE_UP_MS = 20 * 60 * 1000;
 
-export type ClipTerminalStatus = 'completed' | 'failed' | 'cancelled' | 'timeout' | 'start_failed';
+export type ClipTerminalStatus = 'completed' | 'failed' | 'cancelled' | 'timeout' | 'start_failed' | 'not_started';
 
 export type ClipRunResult = {
   start: number;
@@ -120,6 +120,30 @@ function sessionStatusFor(status: ClipTerminalStatus): VideoClipSessionStatus {
   return 'failed';
 }
 
+/** The handle can never succeed again. The clip is marked failed and is not polled again. */
+const DEAD_HANDLE_CODES = new Set<string>(['invalid_handle', 'expired_handle', 'invalid_clip', 'invalid_interaction']);
+
+/**
+ * The server or device setup refuses every poll. Stop the loop but keep the handle,
+ * so the user can fix the token or setting and resume without a new start.
+ */
+const STOP_POLLING_CODES = new Set<string>([
+  'unauthorized',
+  'not_configured',
+  'gemini_not_configured',
+  'extractor_not_configured',
+]);
+
+/** Thrown to stop the loop. The message is an allowlisted user-facing string. */
+export class VideoPollStoppedError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'VideoPollStoppedError';
+    this.code = code;
+  }
+}
+
 function withClip(session: VideoAnalyzeSession, clip: VideoAnalyzeClipSession): VideoAnalyzeSession {
   let found = false;
   const clips = session.clips.map((item) => {
@@ -147,7 +171,13 @@ export async function runClipsSequentially(input: {
   client: VideoAnalyzeCaller;
   nowMs: () => number;
   sleep: (ms: number) => Promise<void>;
-  onSession: (session: VideoAnalyzeSession) => void;
+  /** Awaited so a new handle is stored before the first poll. */
+  onSession: (session: VideoAnalyzeSession) => void | Promise<void>;
+  /**
+   * false on resume: clips without a handle are reported as not_started and
+   * requestVideoStart is never called. Defaults to true for a fresh run.
+   */
+  allowStart?: boolean;
   pollIntervalMs?: number;
   giveUpMs?: number;
 }): Promise<{ session: VideoAnalyzeSession; clips: ClipRunResult[] }> {
@@ -177,6 +207,17 @@ export async function runClipsSequentially(input: {
       continue;
     }
 
+    if (!clip.handle && input.allowStart === false) {
+      results.push({
+        start: window.start,
+        end: window.end,
+        handle: null,
+        status: 'not_started',
+        observations: [],
+      });
+      continue;
+    }
+
     if (!clip.handle) {
       const started = await input.client.requestVideoStart({
         videoId: session.videoId,
@@ -189,7 +230,7 @@ export async function runClipsSequentially(input: {
       if (!started.ok) {
         clip = { ...clip, handle: null, status: 'failed' };
         session = withClip(session, clip);
-        input.onSession(session);
+        await input.onSession(session);
         results.push({
           start: window.start,
           end: window.end,
@@ -202,7 +243,7 @@ export async function runClipsSequentially(input: {
       }
       clip = { start: window.start, end: window.end, handle: started.handle, status: 'unpolled' };
       session = withClip(session, clip);
-      input.onSession(session);
+      await input.onSession(session);
     }
 
     const handle = clip.handle;
@@ -220,7 +261,7 @@ export async function runClipsSequentially(input: {
       if (polled.ok && polled.status === 'completed') {
         clip = { ...clip, handle, status: 'completed' };
         session = withClip(session, clip);
-        input.onSession(session);
+        await input.onSession(session);
         terminal = {
           start: window.start,
           end: window.end,
@@ -234,7 +275,7 @@ export async function runClipsSequentially(input: {
         const status = polled.status;
         clip = { ...clip, handle, status: sessionStatusFor(status) };
         session = withClip(session, clip);
-        input.onSession(session);
+        await input.onSession(session);
         terminal = {
           start: window.start,
           end: window.end,
@@ -245,15 +286,32 @@ export async function runClipsSequentially(input: {
         };
         break;
       }
+      if (!polled.ok && STOP_POLLING_CODES.has(polled.code)) {
+        throw new VideoPollStoppedError(polled.code, polled.message);
+      }
+      if (!polled.ok && DEAD_HANDLE_CODES.has(polled.code)) {
+        clip = { ...clip, handle, status: 'failed' };
+        session = withClip(session, clip);
+        await input.onSession(session);
+        terminal = {
+          start: window.start,
+          end: window.end,
+          handle,
+          status: 'failed',
+          observations: [],
+          errorCode: polled.code,
+        };
+        break;
+      }
       if (polled.ok && polled.status === 'in_progress') {
         clip = { ...clip, handle, status: 'in_progress' };
         session = withClip(session, clip);
-        input.onSession(session);
+        await input.onSession(session);
       }
       if (input.nowMs() >= deadline) {
         clip = { ...clip, handle, status: 'failed' };
         session = withClip(session, clip);
-        input.onSession(session);
+        await input.onSession(session);
         terminal = {
           start: window.start,
           end: window.end,

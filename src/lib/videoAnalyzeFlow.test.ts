@@ -7,6 +7,7 @@ import {
   descriptionLinesFromDraft,
   runClipsSequentially,
   shouldOfferVideoAnalysis,
+  VideoPollStoppedError,
 } from './videoAnalyzeFlow';
 import { waitUntilPollOrForeground, type PollActivity } from './videoAnalyzePollWait';
 import { putVideoAnalyzeSession, type VideoAnalyzeSession } from './videoAnalyzeSession';
@@ -233,7 +234,7 @@ describe('runClipsSequentially', () => {
       const due = timers.filter((timer) => !timer.cancelled && timer.at <= now);
       for (const timer of due) timer.cancelled = true;
       for (const timer of due) timer.cb();
-      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      for (let i = 0; i < 30; i += 1) await Promise.resolve();
     };
     let polls = 0;
     const run = runClipsSequentially({
@@ -278,6 +279,8 @@ describe('runClipsSequentially', () => {
 
     for (let i = 0; i < 20 && polls < 1; i += 1) await Promise.resolve();
     expect(polls).toBe(1);
+    // Let the awaited session write settle so the poll gap is scheduled at t=0.
+    for (let i = 0; i < 30; i += 1) await Promise.resolve();
     listener?.('background');
     await Promise.resolve();
     expect(polls).toBe(1);
@@ -346,5 +349,134 @@ describe('runClipsSequentially', () => {
     expect(result.clips[3]?.status).toBe('completed');
     expect(result.session.clips[0]?.status).toBe('failed');
     expect(result.session.clips[2]?.handle).toBeNull();
+  });
+
+  describe('resume and stale handles', () => {
+    const base = {
+      videoId: 'dQw4w9WgXcQ',
+      sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      createdAtIso: new Date().toISOString(),
+    };
+    const completedStatus = async (): Promise<VideoStatusResult> => ({
+      ok: true,
+      status: 'completed',
+      observations: [],
+    });
+
+    it('never calls start on resume and reports unstarted clips as not_started', async () => {
+      const requestVideoStart = jest.fn(async (): Promise<VideoStartResult> => ({
+        ok: true,
+        handle: 'must-not-start',
+        videoId: 'dQw4w9WgXcQ',
+        start: 30,
+        end: 60,
+      }));
+      const requestVideoStatus = jest.fn(completedStatus);
+      const result = await runClipsSequentially({
+        session: {
+          ...base,
+          clips: [
+            { start: 0, end: 30, handle: 'stored-handle', status: 'in_progress' },
+            { start: 30, end: 60, handle: null, status: 'unpolled' },
+          ],
+        },
+        token: 'device-token',
+        youtubeConsent: true,
+        geminiConsent: true,
+        client: { requestVideoStart, requestVideoStatus },
+        nowMs: () => 0,
+        sleep: async () => undefined,
+        onSession: () => undefined,
+        allowStart: false,
+      });
+      expect(requestVideoStart).not.toHaveBeenCalled();
+      expect(requestVideoStatus).toHaveBeenCalledTimes(1);
+      expect(result.clips.map((clip) => clip.status)).toEqual(['completed', 'not_started']);
+      expect(result.session.clips[1]).toEqual({ start: 30, end: 60, handle: null, status: 'unpolled' });
+    });
+
+    it.each(['invalid_handle', 'expired_handle', 'invalid_clip', 'invalid_interaction'])(
+      'marks the clip failed after one %s poll instead of polling until give-up',
+      async (code) => {
+        const requestVideoStatus = jest.fn(async (): Promise<VideoStatusResult> => ({
+          ok: false,
+          code,
+          message: '取得に失敗しました',
+        }));
+        const sleep = jest.fn(async () => undefined);
+        const result = await runClipsSequentially({
+          session: { ...base, clips: [{ start: 0, end: 30, handle: 'stale-handle', status: 'in_progress' }] },
+          token: 'device-token',
+          youtubeConsent: true,
+          geminiConsent: true,
+          client: { requestVideoStart: jest.fn(), requestVideoStatus },
+          nowMs: () => 0,
+          sleep,
+          onSession: () => undefined,
+          allowStart: false,
+        });
+        expect(requestVideoStatus).toHaveBeenCalledTimes(1);
+        expect(sleep).not.toHaveBeenCalled();
+        expect(result.clips[0]).toMatchObject({ status: 'failed', errorCode: code });
+        expect(result.session.clips[0]?.status).toBe('failed');
+      },
+    );
+
+    it('stops on a rejected token and keeps the handle for a later resume', async () => {
+      const seen: VideoAnalyzeSession[] = [];
+      const run = runClipsSequentially({
+        session: { ...base, clips: [{ start: 0, end: 30, handle: 'kept-handle', status: 'in_progress' }] },
+        token: 'wrong-token',
+        youtubeConsent: true,
+        geminiConsent: true,
+        client: {
+          requestVideoStart: jest.fn(),
+          requestVideoStatus: jest.fn(async (): Promise<VideoStatusResult> => ({
+            ok: false,
+            code: 'unauthorized',
+            message: '取り込みサーバーがトークンを拒否しました',
+          })),
+        },
+        nowMs: () => 0,
+        sleep: async () => undefined,
+        onSession: (next) => {
+          seen.push(next);
+        },
+        allowStart: false,
+      });
+      await expect(run).rejects.toBeInstanceOf(VideoPollStoppedError);
+      await expect(run).rejects.toThrow('取り込みサーバーがトークンを拒否しました');
+      expect(seen.every((next) => next.clips[0]?.status !== 'failed')).toBe(true);
+    });
+
+    it('waits for the session write with the new handle before the first poll', async () => {
+      const order: string[] = [];
+      await runClipsSequentially({
+        session: { ...base, clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] },
+        token: 'device-token',
+        youtubeConsent: true,
+        geminiConsent: true,
+        client: {
+          requestVideoStart: async () => ({
+            ok: true,
+            handle: 'new-handle',
+            videoId: 'dQw4w9WgXcQ',
+            start: 0,
+            end: 30,
+          }),
+          requestVideoStatus: async () => {
+            order.push('poll');
+            return { ok: true, status: 'completed', observations: [] };
+          },
+        },
+        nowMs: () => 0,
+        sleep: async () => undefined,
+        onSession: async (next) => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 5));
+          if (next.clips[0]?.handle === 'new-handle' && next.clips[0].status === 'unpolled') order.push('stored');
+        },
+      });
+      expect(order).toEqual(['stored', 'poll']);
+    });
   });
 });

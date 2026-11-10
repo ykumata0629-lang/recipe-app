@@ -77,7 +77,8 @@ describe('videoAnalyzeSession', () => {
     expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, handle: 'interactionOk1', status: 'unpolled' }] }), NOW)).toBe(true);
     expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, handle: 'interactionOk1', status: 'failed' }] }), NOW)).toBe(false);
     expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, handle: 'interactionOk1', status: 'cancelled' }] }), NOW)).toBe(false);
-    expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] }), NOW)).toBe(true);
+    // Resume never calls start, so a session with only unstarted clips is not resumable.
+    expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] }), NOW)).toBe(false);
     expect(
       isSessionResumable(
         session({
@@ -88,7 +89,7 @@ describe('videoAnalyzeSession', () => {
         }),
         NOW,
       ),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       isSessionResumable(
         session({
@@ -238,7 +239,7 @@ describe('videoAnalyzeSession persistence', () => {
     putVideoAnalyzeSession(
       fresh({
         videoId: 'bcdefghijkl',
-        clips: [{ start: 4, end: 20, handle: null, status: 'unpolled' }],
+        clips: [{ start: 4, end: 20, handle: 'replacement-handle', status: 'unpolled' }],
       }),
     );
     await flushVideoAnalyzeSessionStore();

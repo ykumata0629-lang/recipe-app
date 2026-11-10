@@ -9,6 +9,7 @@ import {
 } from './videoAnalyzeFlow';
 import {
   clearVideoAnalyzeSession,
+  flushVideoAnalyzeSessionStore,
   isSessionResumable,
   putVideoAnalyzeSession,
   readVideoAnalyzeSession,
@@ -33,6 +34,8 @@ export type StartVideoAnalysisInput = {
   client: VideoAnalyzeCaller;
   nowMs: () => number;
   sleep: (ms: number) => Promise<void>;
+  /** 'resume' only polls clips that already have a handle. It never calls start. */
+  mode: 'fresh' | 'resume';
 };
 
 type ActiveRun = {
@@ -135,9 +138,12 @@ async function runAnalysis(
       client: input.client,
       nowMs: input.nowMs,
       sleep: input.sleep,
-      onSession: (next) => {
+      allowStart: input.mode === 'fresh',
+      onSession: async (next) => {
         putVideoAnalyzeSession(next);
         emitSession(next);
+        // A new handle must reach storage before polling, so process death cannot lose it.
+        await flushVideoAnalyzeSessionStore();
       },
     });
     result = finishOutcome(outcome, input);
@@ -166,7 +172,8 @@ function finishOutcome(
         clip.status === 'failed' ||
         clip.status === 'cancelled' ||
         clip.status === 'start_failed' ||
-        clip.status === 'timeout',
+        clip.status === 'timeout' ||
+        clip.status === 'not_started',
     );
   if (everyClipFailed && observations.length === 0) {
     const canResume = isSessionResumable(outcome.session, input.nowMs());

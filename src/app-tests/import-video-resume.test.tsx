@@ -207,6 +207,48 @@ describe('import video resume', () => {
     await releasePollAndSettle();
   });
 
+  it('resume after a cold start never starts a clip that has no handle', async () => {
+    putVideoAnalyzeSession({
+      videoId: 'dQw4w9WgXcQ',
+      sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      createdAtIso: new Date().toISOString(),
+      clips: [
+        { start: 0, end: 30, handle: 'screen-handle-not-logged', status: 'in_progress' },
+        { start: 30, end: 60, handle: null, status: 'unpolled' },
+      ],
+    });
+    await flushVideoAnalyzeSessionStore();
+    forgetVideoAnalyzeSessionMemoryForTests();
+    statusMock.mockResolvedValue({ ok: true, status: 'completed', observations: [CLIP_OBSERVATION] });
+
+    await render(<ImportScreen />);
+    expect(await screen.findByText('中断した解析を続ける')).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText('端末にだけ保存').props.value).toBe('device-token');
+    });
+    await fireEvent.press(screen.getByText('中断した解析を続ける'));
+    await waitFor(() => expect(mockPush).toHaveBeenCalled());
+    expect(startMock).not.toHaveBeenCalled();
+    expect(statusMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not offer resume for a stored session with no handle yet', async () => {
+    putVideoAnalyzeSession({
+      videoId: 'dQw4w9WgXcQ',
+      sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      createdAtIso: new Date().toISOString(),
+      clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }],
+    });
+    await flushVideoAnalyzeSessionStore();
+    forgetVideoAnalyzeSessionMemoryForTests();
+    await render(<ImportScreen />);
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText('端末にだけ保存').props.value).toBe('device-token');
+    });
+    expect(screen.queryByText('中断した解析を続ける')).toBeNull();
+    expect(startMock).not.toHaveBeenCalled();
+  });
+
   it('opens the review after the import screen remounts onto a finished run', async () => {
     await resumeAndLeaveDuringPoll();
     expect(mockPush).not.toHaveBeenCalled();

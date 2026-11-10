@@ -65,6 +65,8 @@ const STATUS_JA: Record<VideoClipSessionStatus, string> = {
   cancelled: '中止',
 };
 
+const ANALYSIS_ALREADY_RUNNING = '別の動画解析が進行中です。終わってから始めてください。';
+
 function formatProgress(session: VideoAnalyzeSession): string {
   const n = Math.max(session.clips.length, 1);
   const active = session.clips.findIndex((clip) => clip.status === 'in_progress' || clip.status === 'unpolled');
@@ -265,7 +267,7 @@ export default function ImportScreen() {
     });
   };
 
-  const executeClips = async (session: VideoAnalyzeSession, authToken: string) => {
+  const executeClips = async (session: VideoAnalyzeSession, authToken: string, mode: 'fresh' | 'resume') => {
     if (videoAnalysisInFlight()) {
       const existing = readVideoAnalyzeSession();
       if (existing) {
@@ -287,11 +289,16 @@ export default function ImportScreen() {
       client: { requestVideoStart, requestVideoStatus },
       nowMs: () => Date.now(),
       sleep: (ms) => waitForClipPoll(ms),
+      mode,
     });
   };
 
   const planAndRun = async (rawUrl: string) => {
-    if (videoAnalysisInFlight()) return;
+    if (videoAnalysisInFlight()) {
+      setNotice(ANALYSIS_ALREADY_RUNNING);
+      Alert.alert('動画解析', ANALYSIS_ALREADY_RUNNING);
+      return;
+    }
     const resolved = resolveAuthToken();
     const authToken = typeof resolved === 'string' ? resolved : await resolved;
     if (!authToken) {
@@ -332,7 +339,13 @@ export default function ImportScreen() {
       ...(planned.warning ? { warning: planned.warning } : {}),
       ...(description ? { description } : {}),
     };
-    await executeClips(session, authToken);
+    if (videoAnalysisInFlight()) {
+      setBusy(false);
+      setNotice(ANALYSIS_ALREADY_RUNNING);
+      Alert.alert('動画解析', ANALYSIS_ALREADY_RUNNING);
+      return;
+    }
+    await executeClips(session, authToken, 'fresh');
   };
 
   const beginAnalyze = async () => {
@@ -367,7 +380,7 @@ export default function ImportScreen() {
       Alert.alert('入力エラー', 'この端末の取り込みトークンが未入力です');
       return;
     }
-    await executeClips(existing, authToken);
+    await executeClips(existing, authToken, 'resume');
   };
 
   const offerAnalysis = shouldOfferVideoAnalysis(url);

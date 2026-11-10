@@ -101,6 +101,7 @@ describe('startVideoAnalysis', () => {
       session: session(),
       token: 'device-token',
       title: '架空',
+      mode: 'resume',
       client: { requestVideoStart, requestVideoStatus },
       nowMs: () => Date.now(),
       sleep: () =>
@@ -126,6 +127,7 @@ describe('startVideoAnalysis', () => {
       session: session({ clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] }),
       token: 'device-token',
       title: null,
+      mode: 'fresh',
       client: { requestVideoStart, requestVideoStatus },
       nowMs: () => Date.now(),
       sleep: async () => undefined,
@@ -165,6 +167,7 @@ describe('startVideoAnalysis', () => {
       session: session(),
       token: 'device-token',
       title: null,
+      mode: 'resume',
       client: { requestVideoStart, requestVideoStatus },
       nowMs: () => Date.now(),
       sleep: async () => undefined,
@@ -186,6 +189,7 @@ describe('startVideoAnalysis', () => {
       session: session(),
       token: 'device-token',
       title: null,
+      mode: 'resume',
       client: { requestVideoStart, requestVideoStatus },
       nowMs: () => Date.now(),
       sleep: async () => undefined,
@@ -205,6 +209,7 @@ describe('startVideoAnalysis', () => {
       session: session(),
       token: 'device-token',
       title: null,
+      mode: 'resume',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus,
@@ -221,6 +226,7 @@ describe('startVideoAnalysis', () => {
       session: session(),
       token: 'device-token',
       title: null,
+      mode: 'resume',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: jest.fn(async () => ({
@@ -241,6 +247,7 @@ describe('startVideoAnalysis', () => {
       session: session(),
       token: 'device-token',
       title: null,
+      mode: 'resume',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: jest.fn(async () => {
@@ -257,6 +264,7 @@ describe('startVideoAnalysis', () => {
       session: session(),
       token: 'device-token',
       title: null,
+      mode: 'resume',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: jest.fn(async () => {
@@ -274,6 +282,7 @@ describe('startVideoAnalysis', () => {
       session: session(),
       token: 'device-token',
       title: '架空',
+      mode: 'resume',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: jest.fn(async () => ({
@@ -314,6 +323,7 @@ describe('startVideoAnalysis', () => {
       session: session(),
       token: 'device-token',
       title: null,
+      mode: 'resume',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: jest.fn(async () => ({
@@ -332,6 +342,7 @@ describe('startVideoAnalysis', () => {
       session: session({ clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] }),
       token: 'device-token',
       title: null,
+      mode: 'fresh',
       client: {
         requestVideoStart: jest.fn(async () => ({
           ok: true as const,
@@ -352,7 +363,7 @@ describe('startVideoAnalysis', () => {
           release = resolve;
         }),
     });
-    await tick();
+    await tick(200);
     const events: string[] = [];
     const stop = registerVideoAnalysisListener({
       onSession: () => {
@@ -370,4 +381,133 @@ describe('startVideoAnalysis', () => {
     expect(events.includes('review')).toBe(true);
     stop();
   });
+
+  it('resume polls the stored handle and never starts an unstarted clip', async () => {
+    const requestVideoStart = jest.fn(async () => ({
+      ok: true as const,
+      handle: 'must-not-start',
+      videoId: 'dQw4w9WgXcQ',
+      start: 30,
+      end: 60,
+    }));
+    const requestVideoStatus = jest.fn(async () => ({
+      ok: true as const,
+      status: 'completed' as const,
+      observations: [observation()],
+    }));
+    const result = await startVideoAnalysis({
+      session: session({
+        clips: [
+          { start: 0, end: 30, handle: HANDLE, status: 'in_progress' },
+          { start: 30, end: 60, handle: null, status: 'unpolled' },
+        ],
+      }),
+      token: 'device-token',
+      title: null,
+      mode: 'resume',
+      client: { requestVideoStart, requestVideoStatus },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(requestVideoStart).not.toHaveBeenCalled();
+    expect(requestVideoStatus).toHaveBeenCalledTimes(1);
+    expect(result.type).toBe('review');
+    await flushVideoAnalyzeSessionStore();
+    expect(store.size).toBe(0);
+  });
+
+  it('resume with only unstarted clips fails without calling start and clears the session', async () => {
+    const requestVideoStart = jest.fn();
+    const result = await startVideoAnalysis({
+      session: session({ clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] }),
+      token: 'device-token',
+      title: null,
+      mode: 'resume',
+      client: { requestVideoStart, requestVideoStatus: jest.fn() },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(requestVideoStart).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ type: 'failed', canResume: false });
+    expect(videoAnalysisInFlight()).toBe(false);
+    await flushVideoAnalyzeSessionStore();
+    expect(store.size).toBe(0);
+  });
+
+  it('a fresh run stores the new handle before the first status poll', async () => {
+    const storedAtPoll: boolean[] = [];
+    const result = await startVideoAnalysis({
+      session: session({ clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] }),
+      token: 'device-token',
+      title: null,
+      mode: 'fresh',
+      client: {
+        requestVideoStart: jest.fn(async () => ({
+          ok: true as const,
+          handle: 'fresh-handle-not-logged',
+          videoId: 'dQw4w9WgXcQ',
+          start: 0,
+          end: 30,
+        })),
+        requestVideoStatus: jest.fn(async () => {
+          storedAtPoll.push([...store.values()].some((value) => value.includes('fresh-handle-not-logged')));
+          return { ok: true as const, status: 'completed' as const, observations: [observation()] };
+        }),
+      },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(storedAtPoll).toEqual([true]);
+    expect(result.type).toBe('review');
+  });
+
+  it('a rejected token stops the loop, releases the lock, and keeps the session resumable', async () => {
+    const result = await startVideoAnalysis({
+      session: session(),
+      token: 'wrong-token',
+      title: null,
+      mode: 'resume',
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: jest.fn(async () => ({
+          ok: false as const,
+          code: 'unauthorized',
+          message: '取り込みサーバーがトークンを拒否しました',
+        })),
+      },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(result).toMatchObject({
+      type: 'error',
+      message: '取り込みサーバーがトークンを拒否しました',
+      canResume: true,
+    });
+    expect(videoAnalysisInFlight()).toBe(false);
+    await flushVideoAnalyzeSessionStore();
+    forgetVideoAnalyzeSessionMemoryForTests();
+    expect((await hydrateVideoAnalyzeSession())?.clips[0]?.handle).toBe(HANDLE);
+  });
+
+  it('an expired handle ends the run without polling again and clears the session', async () => {
+    const requestVideoStatus = jest.fn(async () => ({
+      ok: false as const,
+      code: 'expired_handle',
+      message: '取得に失敗しました',
+    }));
+    const result = await startVideoAnalysis({
+      session: session(),
+      token: 'device-token',
+      title: null,
+      mode: 'resume',
+      client: { requestVideoStart: jest.fn(), requestVideoStatus },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(requestVideoStatus).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ type: 'failed', canResume: false });
+    await flushVideoAnalyzeSessionStore();
+    expect(store.size).toBe(0);
+  });
 });
+
