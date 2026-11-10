@@ -45,7 +45,7 @@ export function assertVideoDraftSaveAllowed(
   if (video && report.video !== 'fresh') {
     return { ok: false, reason: 'source_expired_or_unknown' };
   }
-  if (description && report.description !== 'fresh') {
+  if (description && (description.expiresAt == null || report.description !== 'fresh')) {
     return { ok: false, reason: 'source_expired_or_unknown' };
   }
   if (video) return { ok: true, persist: 'gemini_video' };

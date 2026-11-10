@@ -129,6 +129,20 @@ describe('assertVideoDraftSaveAllowed', () => {
       assertVideoDraftSaveAllowed({ requested: true, session: session({ earliestExpiresAt: null }) }, NOW),
     ).toEqual({ ok: true });
 
+    expect(
+      assertVideoDraftSaveAllowed(
+        {
+          requested: true,
+          session: session({
+            video: { retrievedAt: freshMeta.retrievedAt, expiresAt: null },
+            description: freshMeta,
+            earliestExpiresAt: freshMeta.expiresAt,
+          }),
+        },
+        NOW,
+      ),
+    ).toEqual({ ok: true, persist: 'gemini_video' });
+
     const boundary = Date.parse(freshMeta.expiresAt);
     expect(
       assertVideoDraftSaveAllowed(
