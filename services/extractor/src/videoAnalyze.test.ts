@@ -585,6 +585,93 @@ describe('pollClip', () => {
     });
     expect(dropped).toEqual({ ok: true, status: 'completed', observations: [] });
   });
+
+  it('maps legacy materials/steps JSON when observations is absent', async () => {
+    const legacy = {
+      materials: [
+        { name: '塩', amountText: '少々', group: null, timeSec: 1, evidence: 'onscreen' },
+        { name: '胡椒', amountText: null, group: null, timeSec: 2, evidence: 'both' },
+      ],
+      steps: [{ text: '切る', timeSec: 3 }],
+    };
+    const payload = {
+      status: 'completed',
+      steps: [{ type: 'model_output', content: [{ type: 'text', text: JSON.stringify(legacy) }] }],
+    };
+    const fetchImpl = jest.fn(async () => fakeResponse(200, payload));
+    const result = await pollClip({
+      interactionId: 'interactionOk1',
+      start: 0,
+      end: 59,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      apiKey: GEMINI_KEY,
+    });
+    expect(result).toEqual({
+      ok: true,
+      status: 'completed',
+      observations: [
+        {
+          kind: 'material',
+          name: '塩',
+          amountText: '少々',
+          group: null,
+          absSec: 1,
+          evidence: 'onscreen',
+          clipId: '0-59',
+          clipStartSec: 0,
+          clipEndSec: 59,
+          provenance: 'in_process',
+        },
+        {
+          kind: 'material',
+          name: '胡椒',
+          amountText: null,
+          group: null,
+          absSec: 2,
+          evidence: 'both',
+          clipId: '0-59',
+          clipStartSec: 0,
+          clipEndSec: 59,
+          provenance: 'in_process',
+        },
+        {
+          kind: 'step',
+          amountText: null,
+          group: null,
+          text: '切る',
+          absSec: 3,
+          evidence: 'audio',
+          clipId: '0-59',
+          clipStartSec: 0,
+          clipEndSec: 59,
+          provenance: 'in_process',
+        },
+      ],
+    });
+
+    const preferObservations = await pollClip({
+      interactionId: 'interactionOk1',
+      start: 0,
+      end: 30,
+      fetchImpl: jest.fn(async () =>
+        fakeResponse(200, {
+          status: 'completed',
+          model_output: {
+            observations: [{ ...material, timeSec: 1 }],
+            materials: [{ name: '胡椒', amountText: null, group: null, timeSec: 2, evidence: 'both' }],
+            steps: [{ text: '切る', timeSec: 3 }],
+          },
+        }),
+      ) as unknown as typeof fetch,
+      apiKey: GEMINI_KEY,
+    });
+    expect(preferObservations).toMatchObject({
+      ok: true,
+      status: 'completed',
+      observations: [{ name: '塩', absSec: 1 }],
+    });
+    expect(JSON.stringify(preferObservations)).not.toContain('胡椒');
+  });
 });
 
 describe('parseYoutubeIsoDuration', () => {

@@ -560,9 +560,60 @@ function parseJsonLoose(text: string): unknown {
   return JSON.parse(trimmed) as unknown;
 }
 
+/**
+ * Older trial prompts returned `{ materials, steps }` without `kind`.
+ * Map those rows into the observations shape. Prefer `observations` when both
+ * exist. Default `provenance` to `in_process`. Default `evidence` to `audio`
+ * only for this legacy shape when a step omits it; `toObservation` still
+ * rejects any other invalid evidence value.
+ */
+function rowsFromLegacyRecipe(record: Record<string, unknown>): unknown[] | null {
+  const hasMaterials = Array.isArray(record.materials);
+  const hasSteps = Array.isArray(record.steps);
+  if (!hasMaterials && !hasSteps) return null;
+  const rows: unknown[] = [];
+  if (hasMaterials) {
+    for (const row of record.materials as unknown[]) {
+      const item = asRecord(row);
+      if (!item) continue;
+      rows.push({
+        kind: 'material',
+        name: item.name,
+        amountText: item.amountText ?? null,
+        group: item.group ?? null,
+        ...(item.text !== undefined ? { text: item.text } : {}),
+        timeSec: item.timeSec,
+        evidence: item.evidence,
+        provenance: item.provenance ?? 'in_process',
+      });
+    }
+  }
+  if (hasSteps) {
+    for (const row of record.steps as unknown[]) {
+      const item = asRecord(row);
+      if (!item) continue;
+      rows.push({
+        kind: 'step',
+        ...(item.name !== undefined ? { name: item.name } : {}),
+        amountText: item.amountText ?? null,
+        group: item.group ?? null,
+        text: item.text,
+        timeSec: item.timeSec,
+        evidence: item.evidence ?? 'audio',
+        provenance: item.provenance ?? 'in_process',
+      });
+    }
+  }
+  return rows;
+}
+
 function observationRows(modelOutput: unknown): unknown[] | null {
   const record = asRecord(modelOutput);
   if (record && Array.isArray(record.observations)) return record.observations;
+  if (record) {
+    const legacy = rowsFromLegacyRecipe(record);
+    if (legacy) return legacy;
+  }
   if (Array.isArray(modelOutput)) return modelOutput;
   const text = outputText(modelOutput);
   if (text == null) return null;
@@ -571,6 +622,10 @@ function observationRows(modelOutput: unknown): unknown[] | null {
     if (Array.isArray(parsed)) return parsed;
     const wrapped = asRecord(parsed);
     if (wrapped && Array.isArray(wrapped.observations)) return wrapped.observations;
+    if (wrapped) {
+      const legacy = rowsFromLegacyRecipe(wrapped);
+      if (legacy) return legacy;
+    }
     return null;
   } catch {
     return null;
