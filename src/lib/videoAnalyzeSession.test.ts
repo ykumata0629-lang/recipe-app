@@ -15,7 +15,7 @@ function session(overrides: Partial<VideoAnalyzeSession> = {}): VideoAnalyzeSess
     videoId: 'dQw4w9WgXcQ',
     sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
     createdAtIso: '2026-06-01T00:00:00.000Z',
-    clips: [{ start: 0, end: 30, interactionId: 'interactionOk1', status: 'in_progress' }],
+    clips: [{ start: 0, end: 30, handle: 'interactionOk1', status: 'in_progress' }],
     ...overrides,
   };
 }
@@ -30,12 +30,12 @@ describe('videoAnalyzeSession', () => {
     putVideoAnalyzeSession(
       session({
         videoId: 'abcdefghijk',
-        clips: [{ start: 0, end: 10, interactionId: null, status: 'unpolled' }],
+        clips: [{ start: 0, end: 10, handle: null, status: 'unpolled' }],
       }),
     );
     const stored = readVideoAnalyzeSession();
     expect(stored?.videoId).toBe('abcdefghijk');
-    expect(stored?.clips).toEqual([{ start: 0, end: 10, interactionId: null, status: 'unpolled' }]);
+    expect(stored?.clips).toEqual([{ start: 0, end: 10, handle: null, status: 'unpolled' }]);
     expect(JSON.stringify(stored).includes('observations')).toBe(false);
     expect(JSON.stringify(stored)).not.toMatch(/token|apiKey|AIza/i);
     clearVideoAnalyzeSession();
@@ -44,17 +44,17 @@ describe('videoAnalyzeSession', () => {
 
   it('is resumable within 24h when a clip can be polled again', () => {
     expect(isSessionResumable(session(), NOW)).toBe(true);
-    expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, interactionId: 'interactionOk1', status: 'completed' }] }), NOW)).toBe(true);
-    expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, interactionId: 'interactionOk1', status: 'unpolled' }] }), NOW)).toBe(true);
-    expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, interactionId: 'interactionOk1', status: 'failed' }] }), NOW)).toBe(false);
-    expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, interactionId: 'interactionOk1', status: 'cancelled' }] }), NOW)).toBe(false);
-    expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, interactionId: null, status: 'unpolled' }] }), NOW)).toBe(true);
+    expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, handle: 'interactionOk1', status: 'completed' }] }), NOW)).toBe(true);
+    expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, handle: 'interactionOk1', status: 'unpolled' }] }), NOW)).toBe(true);
+    expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, handle: 'interactionOk1', status: 'failed' }] }), NOW)).toBe(false);
+    expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, handle: 'interactionOk1', status: 'cancelled' }] }), NOW)).toBe(false);
+    expect(isSessionResumable(session({ clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] }), NOW)).toBe(true);
     expect(
       isSessionResumable(
         session({
           clips: [
-            { start: 0, end: 30, interactionId: 'interactionOk1', status: 'failed' },
-            { start: 30, end: 60, interactionId: null, status: 'unpolled' },
+            { start: 0, end: 30, handle: 'interactionOk1', status: 'failed' },
+            { start: 30, end: 60, handle: null, status: 'unpolled' },
           ],
         }),
         NOW,
@@ -63,7 +63,7 @@ describe('videoAnalyzeSession', () => {
     expect(
       isSessionResumable(
         session({
-          clips: [{ start: 0, end: 30, interactionId: null, status: 'failed' }],
+          clips: [{ start: 0, end: 30, handle: null, status: 'failed' }],
         }),
         NOW,
       ),

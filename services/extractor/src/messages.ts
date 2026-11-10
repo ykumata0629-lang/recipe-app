@@ -24,6 +24,8 @@ const MESSAGES: Record<string, string> = {
   invalid_duration: '動画の長さが不正です',
   invalid_clip: '解析区間が不正です',
   invalid_interaction: '解析IDが不正です',
+  invalid_handle: '解析の再開情報が不正です',
+  expired_handle: '解析の再開期限が切れています',
   quota_exhausted: '動画解析の利用枠に達しました',
   gemini_error: '動画解析に失敗しました',
 };

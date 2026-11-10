@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import http from 'node:http';
 
+import { resetExtractorLimiterForTests } from './handler';
 import { createExtractorServer } from './server';
-import { resetVideoAnalyzeCapsForTests } from './videoAnalyze';
+import { issueHandle, resetVideoAnalyzeCapsForTests } from './videoAnalyze';
 
 const TOKEN = 'device-token-for-tests';
 const TOKEN_HASH = createHash('sha256').update(TOKEN, 'utf8').digest('hex');
@@ -74,6 +75,10 @@ describe('extractor HTTP handler', () => {
 
   afterAll(async () => {
     await close(server);
+  });
+
+  beforeEach(() => {
+    resetExtractorLimiterForTests();
   });
 
   afterEach(() => {
@@ -395,22 +400,105 @@ describe('extractor HTTP handler', () => {
 
     const first = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body });
     expect(first.status).toBe(200);
-    expect(JSON.parse(first.body)).toMatchObject({
+    const firstBody = JSON.parse(first.body) as { handle?: string; interactionId?: string };
+    expect(firstBody).toMatchObject({
       ok: true,
-      interactionId: 'interactionOk1',
       videoId: 'dQw4w9WgXcQ',
       start: 0,
       end: 30,
     });
+    expect(typeof firstBody.handle).toBe('string');
+    expect(firstBody.interactionId).toBeUndefined();
+    expect(first.body.includes('interactionOk1')).toBe(false);
 
     for (let i = 0; i < 5; i += 1) {
-      const again = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body });
+      const again = await request({
+        port,
+        method: 'POST',
+        path: '/video-analyze/start',
+        headers,
+        body: JSON.stringify({
+          videoId: 'dQw4w9WgXcQ',
+          start: i + 1,
+          end: 40 + i,
+          youtubeConsent: true,
+          geminiConsent: true,
+        }),
+      });
       expect(again.status).toBe(200);
+      expect(again.body.includes('interactionOk1')).toBe(false);
     }
-    const seventh = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body });
+    const seventh = await request({
+      port,
+      method: 'POST',
+      path: '/video-analyze/start',
+      headers,
+      body: JSON.stringify({
+        videoId: 'dQw4w9WgXcQ',
+        start: 20,
+        end: 50,
+        youtubeConsent: true,
+        geminiConsent: true,
+      }),
+    });
     expect(seventh.status).toBe(429);
     expect(JSON.parse(seventh.body)).toMatchObject({ ok: false, code: 'rate_limited' });
-    expect(JSON.parse(seventh.body).interactionId).toBeUndefined();
+    expect(JSON.parse(seventh.body).handle).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    fetchMock.mockRestore();
+  });
+
+  it('replays the same handle inside the idempotency window without another Gemini call or cap', async () => {
+    enable();
+    resetVideoAnalyzeCapsForTests();
+    process.env.RECIPE_GEMINI_API_KEY = 'test-gemini-key';
+    const headers = authHeaders();
+    const body = JSON.stringify({
+      videoId: 'dQw4w9WgXcQ',
+      start: 0,
+      end: 30,
+      youtubeConsent: true,
+      geminiConsent: true,
+    });
+    const fetchMock = jest.spyOn(global, 'fetch').mockImplementation(async () => geminiJson(200, { id: 'interactionOk1' }));
+    const first = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body });
+    const second = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body });
+    expect(first.status).toBe(200);
+    expect(JSON.parse(second.body).handle).toBe(JSON.parse(first.body).handle);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 5; i += 1) {
+      const other = await request({
+        port,
+        method: 'POST',
+        path: '/video-analyze/start',
+        headers,
+        body: JSON.stringify({
+          videoId: 'dQw4w9WgXcQ',
+          start: i + 1,
+          end: 31 + i,
+          youtubeConsent: true,
+          geminiConsent: true,
+        }),
+      });
+      expect(other.status).toBe(200);
+    }
+    const capped = await request({
+      port,
+      method: 'POST',
+      path: '/video-analyze/start',
+      headers,
+      body: JSON.stringify({
+        videoId: 'dQw4w9WgXcQ',
+        start: 10,
+        end: 40,
+        youtubeConsent: true,
+        geminiConsent: true,
+      }),
+    });
+    expect(capped.status).toBe(429);
+    const replay = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body });
+    expect(replay.status).toBe(200);
+    expect(JSON.parse(replay.body).handle).toBe(JSON.parse(first.body).handle);
     expect(fetchMock).toHaveBeenCalledTimes(6);
     fetchMock.mockRestore();
   });
@@ -439,10 +527,67 @@ describe('extractor HTTP handler', () => {
     expect(failed.body.includes('interactionOk2')).toBe(false);
 
     for (let i = 0; i < 6; i += 1) {
-      const again = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body });
+      const again = await request({
+        port,
+        method: 'POST',
+        path: '/video-analyze/start',
+        headers,
+        body: JSON.stringify({
+          videoId: 'dQw4w9WgXcQ',
+          start: i,
+          end: 30 + i,
+          youtubeConsent: true,
+          geminiConsent: true,
+        }),
+      });
       expect(again.status).toBe(200);
-      expect(JSON.parse(again.body).interactionId).toBe('interactionOk2');
+      expect(again.body.includes('interactionOk2')).toBe(false);
+      expect(JSON.parse(again.body).interactionId).toBeUndefined();
+      expect(typeof JSON.parse(again.body).handle).toBe('string');
     }
+    expect(calls).toBe(7);
+    fetchMock.mockRestore();
+  });
+
+  it('keeps the cap on timeout and invalid_response, and refunds a definite HTTP error', async () => {
+    enable();
+    resetVideoAnalyzeCapsForTests();
+    process.env.RECIPE_GEMINI_API_KEY = 'test-gemini-key';
+    const headers = authHeaders();
+    const clip = (start: number) =>
+      JSON.stringify({
+        videoId: 'dQw4w9WgXcQ',
+        start,
+        end: start + 20,
+        youtubeConsent: true,
+        geminiConsent: true,
+      });
+    let calls = 0;
+    const fetchMock = jest.spyOn(global, 'fetch').mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) {
+        const error = new Error('timeout');
+        error.name = 'TimeoutError';
+        throw error;
+      }
+      if (calls === 2) return geminiJson(200, { status: 'completed' });
+      if (calls === 3) return geminiJson(500, { error: { message: 'temporary' } });
+      return geminiJson(200, { id: 'interactionOk3' });
+    });
+    const timedOut = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body: clip(0) });
+    expect(timedOut.status).toBe(504);
+    expect(JSON.parse(timedOut.body)).toMatchObject({ ok: false, code: 'timeout' });
+    const malformed = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body: clip(1) });
+    expect(malformed.status).toBe(502);
+    expect(JSON.parse(malformed.body)).toMatchObject({ ok: false, code: 'gemini_error' });
+    const httpError = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body: clip(2) });
+    expect(httpError.status).toBe(502);
+    for (let i = 0; i < 4; i += 1) {
+      const ok = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body: clip(10 + i) });
+      expect(ok.status).toBe(200);
+    }
+    const blocked = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body: clip(40) });
+    expect(blocked.status).toBe(429);
     expect(calls).toBe(7);
     fetchMock.mockRestore();
   });
@@ -476,18 +621,44 @@ describe('extractor HTTP handler', () => {
       return geminiJson(200, { status: 'in_progress', model_output: sentinel });
     });
 
+    const handleFor = (interactionId: string, start: number, end: number, issuedAtMs = Date.now()) => {
+      const handle = issueHandle({
+        token: TOKEN,
+        videoId: 'dQw4w9WgXcQ',
+        start,
+        end,
+        interactionId,
+        apiKey: 'test-gemini-key',
+        issuedAtMs,
+      });
+      if (!handle) throw new Error('handle');
+      return handle;
+    };
+    const doneHandle = handleFor('interactionOk1', 0, 30);
+    const pendingHandle = handleFor('interactionPending1', 0, 30);
+
     const unauth = await request({
       port,
       method: 'GET',
-      path: '/video-analyze/status?id=interactionOk1&start=0&end=30',
+      path: `/video-analyze/status?handle=${encodeURIComponent(doneHandle)}&start=0&end=30`,
     });
     expect(unauth.status).toBe(401);
     expect(JSON.parse(unauth.body)).toMatchObject({ ok: false, code: 'unauthorized' });
 
-    const done = await request({
+    const rawId = await request({
       port,
       method: 'GET',
       path: '/video-analyze/status?id=interactionOk1&start=0&end=30',
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(rawId.status).toBe(400);
+    expect(JSON.parse(rawId.body)).toMatchObject({ ok: false, code: 'invalid_handle', message: '解析の再開情報が不正です' });
+    expect(rawId.body.includes('interactionOk1')).toBe(false);
+
+    const done = await request({
+      port,
+      method: 'GET',
+      path: `/video-analyze/status?handle=${encodeURIComponent(doneHandle)}&start=0&end=30`,
       headers: { authorization: `Bearer ${TOKEN}` },
     });
     expect(done.status).toBe(200);
@@ -512,11 +683,13 @@ describe('extractor HTTP handler', () => {
     });
     expect(done.body.includes(sentinel)).toBe(false);
     expect(done.body.includes('model_output')).toBe(false);
+    expect(done.body.includes('interactionOk1')).toBe(false);
+    expect(done.body.includes(doneHandle)).toBe(false);
 
     const pending = await request({
       port,
       method: 'GET',
-      path: '/video-analyze/status?id=interactionPending1&start=0&end=30',
+      path: `/video-analyze/status?handle=${encodeURIComponent(pendingHandle)}`,
       headers: { authorization: `Bearer ${TOKEN}` },
     });
     expect(pending.status).toBe(200);
@@ -527,11 +700,68 @@ describe('extractor HTTP handler', () => {
     const bad = await request({
       port,
       method: 'GET',
-      path: '/video-analyze/status?id=short&start=0&end=30',
+      path: '/video-analyze/status?handle=not-a-handle&start=0&end=30',
       headers: { authorization: `Bearer ${TOKEN}` },
     });
     expect(bad.status).toBe(400);
-    expect(JSON.parse(bad.body)).toMatchObject({ ok: false, code: 'invalid_interaction' });
+    expect(JSON.parse(bad.body)).toMatchObject({ ok: false, code: 'invalid_handle' });
+
+    const mismatch = await request({
+      port,
+      method: 'GET',
+      path: `/video-analyze/status?handle=${encodeURIComponent(doneHandle)}&start=1&end=30`,
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(mismatch.status).toBe(400);
+    expect(JSON.parse(mismatch.body)).toMatchObject({ ok: false, code: 'invalid_clip' });
+
+    const otherDevice = issueHandle({
+      token: 'other-device-token',
+      videoId: 'dQw4w9WgXcQ',
+      start: 0,
+      end: 30,
+      interactionId: 'interactionOk1',
+      apiKey: 'test-gemini-key',
+      issuedAtMs: Date.now(),
+    });
+    const foreign = await request({
+      port,
+      method: 'GET',
+      path: `/video-analyze/status?handle=${encodeURIComponent(otherDevice ?? '')}`,
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(foreign.status).toBe(403);
+    expect(JSON.parse(foreign.body)).toMatchObject({ ok: false, code: 'invalid_handle' });
+
+    const parts = doneHandle.split('.');
+    const mac = Buffer.from(parts[2] ?? '', 'base64url');
+    mac[0] = mac[0]! ^ 0xff;
+    parts[2] = mac.toString('base64url');
+    const flipped = await request({
+      port,
+      method: 'GET',
+      path: `/video-analyze/status?handle=${encodeURIComponent(parts.join('.'))}`,
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(flipped.status).toBe(403);
+    expect(JSON.parse(flipped.body)).toMatchObject({ ok: false, code: 'invalid_handle' });
+
+    const expiredHandle = handleFor('interactionOk1', 0, 30, Date.now() - 25 * 60 * 60 * 1000);
+    const expired = await request({
+      port,
+      method: 'GET',
+      path: `/video-analyze/status?handle=${encodeURIComponent(expiredHandle)}`,
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(expired.status).toBe(403);
+    expect(JSON.parse(expired.body)).toMatchObject({
+      ok: false,
+      code: 'expired_handle',
+      message: '解析の再開期限が切れています',
+    });
+    expect(expired.body.includes('interactionOk1')).toBe(false);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     fetchMock.mockRestore();
   });
 });

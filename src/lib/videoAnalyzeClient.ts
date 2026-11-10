@@ -1,7 +1,10 @@
 import type { VideoObservation } from '@/src/shared/reconcile/types';
 import { VIDEO_ID_PATTERN } from '@/src/shared/youtube/constants';
 
-const TIMEOUT_MS = 15_000;
+/** Plan stays shorter. Start and status must outlast the server Gemini timeout (20s). */
+export const VIDEO_PLAN_TIMEOUT_MS = 15_000;
+export const VIDEO_START_TIMEOUT_MS = 35_000;
+export const VIDEO_STATUS_TIMEOUT_MS = 35_000;
 
 export type VideoAnalyzeFetchOptions = {
   fetchImpl?: typeof fetch;
@@ -23,7 +26,7 @@ export type VideoPlanResult =
   | { ok: false; code: string; message: string };
 
 export type VideoStartResult =
-  | { ok: true; interactionId: string; videoId: string; start: number; end: number }
+  | { ok: true; handle: string; videoId: string; start: number; end: number }
   | { ok: false; code: string; message: string };
 
 export type VideoStatusResult =
@@ -32,7 +35,7 @@ export type VideoStatusResult =
   | { ok: true; status: 'failed'; errorCode: string }
   | { ok: false; code: string; message: string };
 
-const INTERACTION_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
+const HANDLE_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 function bad(code: string, message: string): { ok: false; code: string; message: string } {
   return { ok: false, code, message };
@@ -131,7 +134,7 @@ async function postJson(
 ): Promise<{ ok: true; status: number; json: unknown } | { ok: false; code: string; message: string }> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), options.timeoutMs ?? TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), options.timeoutMs ?? VIDEO_PLAN_TIMEOUT_MS);
   try {
     const res = await fetchImpl(url, {
       method: 'POST',
@@ -253,14 +256,14 @@ export async function requestVideoStart(
       end: input.end,
       ...consentFields(input.youtubeConsent, input.geminiConsent),
     },
-    input,
+    { ...input, timeoutMs: input.timeoutMs ?? VIDEO_START_TIMEOUT_MS },
   );
   if (!response.ok) return response;
   const failed = failureFrom(response.json);
   if (failed) return failed;
   const record = asRecord(response.json);
   if (!record || record.ok !== true) return bad('extractor_bad_response', '取り込み結果を解釈できませんでした');
-  if (typeof record.interactionId !== 'string' || !INTERACTION_ID_PATTERN.test(record.interactionId)) {
+  if (typeof record.handle !== 'string' || !HANDLE_PATTERN.test(record.handle)) {
     return bad('extractor_bad_response', '取り込み結果を解釈できませんでした');
   }
   if (typeof record.videoId !== 'string' || !VIDEO_ID_PATTERN.test(record.videoId)) {
@@ -269,14 +272,14 @@ export async function requestVideoStart(
   const start = finiteNumber(record.start);
   const end = finiteNumber(record.end);
   if (start == null || end == null) return bad('extractor_bad_response', '取り込み結果を解釈できませんでした');
-  return { ok: true, interactionId: record.interactionId, videoId: record.videoId, start, end };
+  return { ok: true, handle: record.handle, videoId: record.videoId, start, end };
 }
 
 export async function requestVideoStatus(
   input: {
-    id: string;
-    start: number;
-    end: number;
+    handle: string;
+    start?: number;
+    end?: number;
     token: string | null;
   } & VideoAnalyzeFetchOptions,
 ): Promise<VideoStatusResult> {
@@ -285,14 +288,12 @@ export async function requestVideoStatus(
   const base = extractorUrlBase(input.endpoint);
   if (!base) return bad('extractor_not_configured', '取り込みサーバーが未設定です');
 
-  const params = new URLSearchParams({
-    id: input.id,
-    start: String(input.start),
-    end: String(input.end),
-  });
+  const params = new URLSearchParams({ handle: input.handle });
+  if (typeof input.start === 'number' && Number.isFinite(input.start)) params.set('start', String(input.start));
+  if (typeof input.end === 'number' && Number.isFinite(input.end)) params.set('end', String(input.end));
   const fetchImpl = input.fetchImpl ?? fetch;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), input.timeoutMs ?? TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), input.timeoutMs ?? VIDEO_STATUS_TIMEOUT_MS);
   try {
     const res = await fetchImpl(`${base}/video-analyze/status?${params.toString()}`, {
       method: 'GET',

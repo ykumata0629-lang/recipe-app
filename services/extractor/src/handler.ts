@@ -9,14 +9,17 @@ import { failure } from './messages';
 import {
   consumeStartCap,
   fetchOfficialDuration,
+  issueHandle,
+  lookupIdempotentStart,
   refundStartCap,
+  rememberIdempotentStart,
   isClipSpan,
   isElevenCharVideoId,
-  isInteractionId,
   parsePublicVideoId,
   planClips,
   pollClip,
   startClip,
+  verifyHandle,
 } from './videoAnalyze';
 
 const MAX_BODY = 4 * 1024;
@@ -26,6 +29,11 @@ const MAX_BODY = 4 * 1024;
  * See createRateLimiter.
  */
 const limiter = createRateLimiter({ limit: 30, windowMs: 10 * 60 * 1000 });
+
+/** Test-only. Clears the per-process IP limiter. */
+export function resetExtractorLimiterForTests(): void {
+  limiter.reset();
+}
 
 function send(res: ServerResponse, status: number, body: unknown): void {
   if (res.writableEnded) return;
@@ -228,6 +236,14 @@ async function handleVideoStart(
   }
   const nowMs = Date.now();
   const hash = tokenHash(token);
+  const replay = lookupIdempotentStart(hash, videoId, start, end, nowMs);
+  if (replay) {
+    const still = verifyHandle(replay, token, apiKey, nowMs);
+    if (still.ok) {
+      send(res, 200, { ok: true, handle: replay, start, end, videoId });
+      return;
+    }
+  }
   const cap = consumeStartCap(hash, nowMs);
   if (!cap.ok) {
     send(res, 429, failure('rate_limited'));
@@ -235,12 +251,28 @@ async function handleVideoStart(
   }
   const started = await startClip({ videoId, start, end, fetchImpl: fetch, apiKey });
   if (!started.ok) {
-    refundStartCap(hash, nowMs);
+    // Ambiguous outcomes may have created a stored interaction. Keep the cap.
+    const clearFailure = started.code === 'quota_exhausted' || started.code === 'gemini_error';
+    if (clearFailure) refundStartCap(hash, nowMs);
     const status = started.code === 'quota_exhausted' ? 429 : started.code === 'timeout' ? 504 : 502;
     send(res, status, failure(started.code === 'invalid_response' ? 'gemini_error' : started.code));
     return;
   }
-  send(res, 200, { ok: true, interactionId: started.interactionId, start, end, videoId });
+  const handle = issueHandle({
+    token,
+    videoId,
+    start,
+    end,
+    interactionId: started.interactionId,
+    apiKey,
+    issuedAtMs: nowMs,
+  });
+  if (!handle) {
+    send(res, 502, failure('gemini_error'));
+    return;
+  }
+  rememberIdempotentStart(hash, videoId, start, end, handle, nowMs);
+  send(res, 200, { ok: true, handle, start, end, videoId });
 }
 
 /** One GET poll. The response never includes the raw Gemini payload. */
@@ -256,24 +288,20 @@ async function handleVideoStatus(req: IncomingMessage, res: ServerResponse, hash
     return;
   }
 
-  let id = '';
-  let start = Number.NaN;
-  let end = Number.NaN;
+  let handle = '';
+  let startRaw: string | null = null;
+  let endRaw: string | null = null;
   try {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    id = url.searchParams.get('id') ?? '';
-    start = Number(url.searchParams.get('start'));
-    end = Number(url.searchParams.get('end'));
+    handle = url.searchParams.get('handle') ?? '';
+    startRaw = url.searchParams.get('start');
+    endRaw = url.searchParams.get('end');
   } catch {
-    send(res, 400, failure('invalid_interaction'));
+    send(res, 400, failure('invalid_handle'));
     return;
   }
-  if (!isInteractionId(id)) {
-    send(res, 400, failure('invalid_interaction'));
-    return;
-  }
-  if (!isClipSpan(start, end)) {
-    send(res, 400, failure('invalid_clip'));
+  if (!handle) {
+    send(res, 400, failure('invalid_handle'));
     return;
   }
   const apiKey = process.env.RECIPE_GEMINI_API_KEY?.trim() ?? '';
@@ -282,7 +310,31 @@ async function handleVideoStatus(req: IncomingMessage, res: ServerResponse, hash
     return;
   }
 
-  const polled = await pollClip({ interactionId: id, start, end, fetchImpl: fetch, apiKey });
+  const verified = verifyHandle(handle, token ?? '', apiKey, Date.now());
+  if (!verified.ok) {
+    if (verified.structural) {
+      send(res, 400, failure('invalid_handle'));
+      return;
+    }
+    send(res, 403, failure(verified.code));
+    return;
+  }
+  if (startRaw != null || endRaw != null) {
+    const start = Number(startRaw);
+    const end = Number(endRaw);
+    if (start !== verified.start || end !== verified.end) {
+      send(res, 400, failure('invalid_clip'));
+      return;
+    }
+  }
+
+  const polled = await pollClip({
+    interactionId: verified.interactionId,
+    start: verified.start,
+    end: verified.end,
+    fetchImpl: fetch,
+    apiKey,
+  });
   if (!polled.ok) {
     const status = polled.code === 'quota_exhausted' ? 429 : polled.code === 'timeout' ? 504 : polled.code === 'invalid_interaction' ? 400 : 502;
     send(res, status, failure(polled.code === 'invalid_response' ? 'gemini_error' : polled.code));

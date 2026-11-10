@@ -84,14 +84,14 @@ describe('runClipsSequentially', () => {
       requestVideoStart: async (input: { start: number }): Promise<VideoStartResult> => {
         calls.push(`start:${input.start}`);
         if (input.start === 20) return { ok: false, code: 'gemini_error', message: '動画解析に失敗しました' };
-        return { ok: true, interactionId: `id-${input.start}`, videoId: 'dQw4w9WgXcQ', start: input.start, end: input.start + 20 };
+        return { ok: true, handle: `id.${input.start}.ok`, videoId: 'dQw4w9WgXcQ', start: input.start, end: input.start + 20 };
       },
-      requestVideoStatus: async (input: { id: string; start: number }): Promise<VideoStatusResult> => {
-        calls.push(`status:${input.id}`);
-        if (input.start === 0 && calls.filter((item) => item === 'status:id-0').length === 1) {
+      requestVideoStatus: async (input: { handle: string; start: number }): Promise<VideoStatusResult> => {
+        calls.push(`status:${input.handle}`);
+        if (input.start === 0 && calls.filter((item) => item === 'status:id.0.ok').length === 1) {
           return { ok: true, status: 'in_progress' };
         }
-        if (input.id === 'id-0') {
+        if (input.handle === 'id.0.ok') {
           return {
             ok: true,
             status: 'completed',
@@ -118,8 +118,8 @@ describe('runClipsSequentially', () => {
       sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
       createdAtIso: '2026-06-01T00:00:00.000Z',
       clips: [
-        { start: 0, end: 20, interactionId: null, status: 'unpolled' },
-        { start: 20, end: 40, interactionId: null, status: 'unpolled' },
+        { start: 0, end: 20, handle: null, status: 'unpolled' },
+        { start: 20, end: 40, handle: null, status: 'unpolled' },
       ],
     };
     const saved: VideoAnalyzeSession[] = [];
@@ -140,22 +140,22 @@ describe('runClipsSequentially', () => {
       giveUpMs: 60_000,
     });
 
-    expect(calls).toEqual(['start:0', 'status:id-0', 'status:id-0', 'start:20']);
-    expect(saved[0]?.clips[0]?.interactionId).toBe('id-0');
+    expect(calls).toEqual(['start:0', 'status:id.0.ok', 'status:id.0.ok', 'start:20']);
+    expect(saved[0]?.clips[0]?.handle).toBe('id.0.ok');
     expect(JSON.stringify(saved).includes('切る')).toBe(false);
     expect(first.clips[0]?.status).toBe('completed');
     expect(first.clips[0]?.observations).toHaveLength(1);
     expect(first.clips[1]?.status).toBe('start_failed');
     expect(first.session.clips[1]?.status).toBe('failed');
-    expect(first.session.clips[1]?.interactionId).toBeNull();
+    expect(first.session.clips[1]?.handle).toBeNull();
 
     const resumeCalls: string[] = [];
     const resumed = await runClipsSequentially({
       session: {
         ...first.session,
         clips: [
-          { start: 0, end: 20, interactionId: 'id-0', status: 'unpolled' },
-          { start: 20, end: 40, interactionId: 'id-20', status: 'in_progress' },
+          { start: 0, end: 20, handle: 'id.0.ok', status: 'unpolled' },
+          { start: 20, end: 40, handle: 'id.20.ok', status: 'in_progress' },
         ],
       },
       token: 'device-token',
@@ -167,8 +167,8 @@ describe('runClipsSequentially', () => {
           return { ok: false, code: 'gemini_error', message: 'no' };
         },
         requestVideoStatus: async (input) => {
-          resumeCalls.push(`status:${input.id}`);
-          if (input.id === 'id-0') {
+          resumeCalls.push(`status:${input.handle}`);
+          if (input.handle === 'id.0.ok') {
             return {
               ok: true,
               status: 'completed',
@@ -195,9 +195,9 @@ describe('runClipsSequentially', () => {
       },
       onSession: () => undefined,
     });
-    expect(resumeCalls).toEqual(['status:id-0', 'status:id-20']);
+    expect(resumeCalls).toEqual(['status:id.0.ok', 'status:id.20.ok']);
     expect(resumed.clips[0]?.observations[0]?.text).toBe('再取得');
-    expect(resumed.clips[1]).toMatchObject({ status: 'failed', interactionId: 'id-20', errorCode: 'gemini_failed' });
+    expect(resumed.clips[1]).toMatchObject({ status: 'failed', handle: 'id.20.ok', errorCode: 'gemini_failed' });
     expect(JSON.stringify(resumed.session).includes('再取得')).toBe(false);
   });
 });

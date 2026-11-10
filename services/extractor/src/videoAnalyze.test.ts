@@ -4,7 +4,13 @@ import {
   CLIP_OVERLAP_SEC,
   CLIP_WINDOW_SEC,
   consumeStartCap,
+  HANDLE_TTL_MS,
+  IDEMPOTENCY_WINDOW_MS,
+  issueHandle,
+  lookupIdempotentStart,
   refundStartCap,
+  rememberIdempotentStart,
+  verifyHandle,
   fetchOfficialDuration,
   GEMINI_API_REVISION,
   parseYoutubeIsoDuration,
@@ -312,5 +318,65 @@ describe('consumeStartCap', () => {
     refundStartCap(tokenA, day1);
     expect(consumeStartCap(tokenA, day1)).toEqual({ ok: true });
     refundStartCap('missing'.padEnd(64, 'z'), day1);
+  });
+});
+
+describe('video analyze handle', () => {
+  const token = 'device-token';
+  const interactionId = 'interactionOk1';
+  const now = Date.parse('2026-06-01T00:00:00.000Z');
+
+  function issued(overrides: Partial<Parameters<typeof issueHandle>[0]> = {}) {
+    return issueHandle({
+      token,
+      videoId: VIDEO_ID,
+      start: 0,
+      end: 30,
+      interactionId,
+      apiKey: GEMINI_KEY,
+      issuedAtMs: now,
+      ...overrides,
+    });
+  }
+
+  it('hides the interaction id and verifies only the same token', () => {
+    const handle = issued();
+    expect(handle).toBeTruthy();
+    expect(handle!.includes(interactionId)).toBe(false);
+    expect(handle!.split('.')).toHaveLength(3);
+    const ok = verifyHandle(handle!, token, GEMINI_KEY, now);
+    expect(ok).toEqual({ ok: true, interactionId, videoId: VIDEO_ID, start: 0, end: 30, issuedAtMs: now });
+    expect(verifyHandle(handle!, 'other-device', GEMINI_KEY, now)).toMatchObject({ ok: false, code: 'invalid_handle' });
+  });
+
+  it('rejects a flipped mac byte, an expired issue time, and a future issue time', () => {
+    const handle = issued()!;
+    const parts = handle.split('.');
+    const mac = Buffer.from(parts[2] ?? '', 'base64url');
+    mac[0] = mac[0]! ^ 0x01;
+    parts[2] = mac.toString('base64url');
+    expect(verifyHandle(parts.join('.'), token, GEMINI_KEY, now)).toMatchObject({ ok: false, code: 'invalid_handle' });
+    const expired = issued({ issuedAtMs: now - 25 * 60 * 60 * 1000 })!;
+    expect(verifyHandle(expired, token, GEMINI_KEY, now)).toMatchObject({ ok: false, code: 'expired_handle' });
+    expect(HANDLE_TTL_MS).toBe(24 * 60 * 60 * 1000);
+    const future = issued({ issuedAtMs: now + 61_000 })!;
+    expect(verifyHandle(future, token, GEMINI_KEY, now)).toMatchObject({ ok: false, code: 'invalid_handle' });
+  });
+
+  it('returns the same interaction id that was issued', () => {
+    const handle = issued()!;
+    const verified = verifyHandle(handle, token, GEMINI_KEY, now + 1000);
+    expect(verified.ok).toBe(true);
+    if (verified.ok) expect(verified.interactionId).toBe(interactionId);
+  });
+
+  it('replays a start inside the window and allows a new one after it', () => {
+    resetVideoAnalyzeCapsForTests();
+    const hash = 'ab'.repeat(32);
+    rememberIdempotentStart(hash, VIDEO_ID, 0, 30, 'handle-a', now);
+    expect(lookupIdempotentStart(hash, VIDEO_ID, 0, 30, now + IDEMPOTENCY_WINDOW_MS - 1)).toBe('handle-a');
+    expect(lookupIdempotentStart(hash, VIDEO_ID, 0, 30, now + IDEMPOTENCY_WINDOW_MS)).toBeNull();
+    resetVideoAnalyzeCapsForTests();
+    expect(lookupIdempotentStart(hash, VIDEO_ID, 0, 30, now)).toBeNull();
   });
 });

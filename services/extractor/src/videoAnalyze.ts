@@ -1,3 +1,13 @@
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  createHmac,
+  hkdfSync,
+  randomBytes,
+  timingSafeEqual,
+} from 'node:crypto';
+
 import type { VideoObservation } from '../shared-generated/reconcile/types';
 import { VIDEO_ID_PATTERN } from '../shared-generated/youtube/constants';
 import { canonicalYoutubeWatchUrl, extractYouTubeVideoId } from '../shared-generated/youtube/videoId';
@@ -8,8 +18,13 @@ import { fetchWithTimeout, isTimeoutError, readBodyLimited, type FetchLike } fro
  * The server does not persist jobs. POST creates a Gemini interaction with
  * `background: true` (stored interactions default to store=true). Free-tier
  * stored interactions are kept by Google for about 1 day. Poll with GET
- * `/v1beta/interactions/{id}`. This process only enforces in-memory start
- * caps, which are NOT durable across processes or serverless isolates.
+ * `/v1beta/interactions/{id}`. Callers never see that id. Start returns an
+ * opaque encrypt-then-MAC handle. Status accepts only that handle.
+ * This process only enforces in-memory start caps and a short idempotency
+ * map, which are NOT durable across processes or serverless isolates.
+ * Rotating RECIPE_GEMINI_API_KEY invalidates outstanding handles because the
+ * AES and HMAC keys are HKDF-derived from that key. There is no separate
+ * signing env var.
  */
 
 export const GEMINI_API_ORIGIN = 'https://generativelanguage.googleapis.com';
@@ -23,6 +38,13 @@ export const CLIP_MAX_COUNT = 8;
 export const GEMINI_TIMEOUT_MS = 20_000;
 export const START_CAP_PER_TOKEN = 6;
 export const START_CAP_GLOBAL = 30;
+/** Same window as Gemini free-tier stored interaction retention. */
+export const HANDLE_TTL_MS = 24 * 60 * 60 * 1000;
+/** Best-effort, this process only. Not shared across isolates. */
+export const IDEMPOTENCY_WINDOW_MS = 10 * 60 * 1000;
+const HANDLE_INFO = 'recipe-extractor/video-analyze-handle/v1';
+const HANDLE_SALT = 'recipe-extractor/video-analyze-handle/v1/salt';
+const HANDLE_FUTURE_SKEW_MS = 60_000;
 
 const MAX_RESPONSE_BYTES = 512_000;
 const NAME_MAX = 200;
@@ -86,9 +108,13 @@ type DayCount = { day: string; count: number };
 const startsByToken = new Map<string, DayCount>();
 let globalStarts: DayCount = { day: '', count: 0 };
 
+type RememberedStart = { handle: string; untilMs: number };
+const recentStarts = new Map<string, RememberedStart>();
+
 export function resetVideoAnalyzeCapsForTests(): void {
   startsByToken.clear();
   globalStarts = { day: '', count: 0 };
+  recentStarts.clear();
 }
 
 function utcDay(nowMs: number): string {
@@ -110,7 +136,7 @@ export function consumeStartCap(tokenHash: string, nowMs: number): { ok: true } 
 }
 
 /**
- * Give back one start on the same UTC day. A failed start must not keep the slot.
+ * Give back one start on the same UTC day. Clear failures return the slot.
  * A count that already rolled to another day, or is already 0, is left alone.
  */
 export function refundStartCap(tokenHash: string, nowMs: number): void {
@@ -122,6 +148,177 @@ export function refundStartCap(tokenHash: string, nowMs: number): void {
   if (mine && mine.day === day && mine.count > 0) {
     startsByToken.set(tokenHash, { day, count: mine.count - 1 });
   }
+}
+
+function idempotencyKey(tokenHash: string, videoId: string, start: number, end: number): string {
+  return `${tokenHash}|${videoId}|${start}|${end}`;
+}
+
+/**
+ * Same device token, video, and range inside the window.
+ * Returns the previously issued handle without calling Gemini again.
+ */
+export function lookupIdempotentStart(
+  tokenHash: string,
+  videoId: string,
+  start: number,
+  end: number,
+  nowMs: number,
+): string | null {
+  const key = idempotencyKey(tokenHash, videoId, start, end);
+  const row = recentStarts.get(key);
+  if (!row) return null;
+  if (nowMs >= row.untilMs) {
+    recentStarts.delete(key);
+    return null;
+  }
+  return row.handle;
+}
+
+export function rememberIdempotentStart(
+  tokenHash: string,
+  videoId: string,
+  start: number,
+  end: number,
+  handle: string,
+  nowMs: number,
+): void {
+  recentStarts.set(idempotencyKey(tokenHash, videoId, start, end), {
+    handle,
+    untilMs: nowMs + IDEMPOTENCY_WINDOW_MS,
+  });
+}
+
+export type IssuedHandleInput = {
+  token: string;
+  videoId: string;
+  start: number;
+  end: number;
+  interactionId: string;
+  apiKey: string;
+  issuedAtMs: number;
+};
+
+export type VerifiedHandle = {
+  ok: true;
+  interactionId: string;
+  videoId: string;
+  start: number;
+  end: number;
+  issuedAtMs: number;
+};
+
+export type VerifyHandleFailure = {
+  ok: false;
+  code: 'invalid_handle' | 'expired_handle';
+  /** True when the string is not a handle at all (missing parts or bad lengths). */
+  structural: boolean;
+};
+
+function bearerTokenHash(token: string): string {
+  return createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+function deriveHandleKeys(apiKey: string): { aesKey: Buffer; macKey: Buffer } | null {
+  const ikm = apiKey.trim();
+  if (!ikm) return null;
+  const derived = Buffer.from(hkdfSync('sha256', ikm, HANDLE_SALT, HANDLE_INFO, 64));
+  return { aesKey: derived.subarray(0, 32), macKey: derived.subarray(32, 64) };
+}
+
+function b64url(buf: Buffer): string {
+  return buf.toString('base64url');
+}
+
+function fromB64url(value: string): Buffer | null {
+  if (!value || !/^[A-Za-z0-9_-]+$/.test(value)) return null;
+  const buf = Buffer.from(value, 'base64url');
+  if (buf.length === 0) return null;
+  if (b64url(buf) !== value) return null;
+  return buf;
+}
+
+function canonNumber(value: number): string | null {
+  if (!Number.isFinite(value)) return null;
+  return String(value);
+}
+
+function equalHex(left: string, right: string): boolean {
+  if (left.length !== 64 || right.length !== 64) return false;
+  const a = Buffer.from(left, 'hex');
+  const b = Buffer.from(right, 'hex');
+  if (a.length !== 32 || b.length !== 32) return false;
+  return timingSafeEqual(a, b);
+}
+
+/** Opaque handle. The interaction id is encrypted and is not visible in the string. */
+export function issueHandle(input: IssuedHandleInput): string | null {
+  const keys = deriveHandleKeys(input.apiKey);
+  if (!keys) return null;
+  const tokenHash = bearerTokenHash(input.token);
+  const start = canonNumber(input.start);
+  const end = canonNumber(input.end);
+  if (
+    !start ||
+    !end ||
+    !isElevenCharVideoId(input.videoId) ||
+    !isClipSpan(input.start, input.end) ||
+    !isInteractionId(input.interactionId) ||
+    !Number.isSafeInteger(input.issuedAtMs) ||
+    input.issuedAtMs < 0
+  ) {
+    return null;
+  }
+  const plaintext = `v1|${tokenHash}|${input.videoId}|${start}|${end}|${input.interactionId}|${input.issuedAtMs}`;
+  const iv = randomBytes(16);
+  const cipher = createCipheriv('aes-256-ctr', keys.aesKey, iv);
+  const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const mac = createHmac('sha256', keys.macKey).update(Buffer.concat([iv, ciphertext])).digest();
+  return `${b64url(iv)}.${b64url(ciphertext)}.${b64url(mac)}`;
+}
+
+export function verifyHandle(
+  handle: string,
+  bearerToken: string,
+  apiKey: string,
+  nowMs: number,
+): VerifiedHandle | VerifyHandleFailure {
+  const invalid = (structural: boolean): VerifyHandleFailure => ({ ok: false, code: 'invalid_handle', structural });
+  if (typeof handle !== 'string') return invalid(true);
+  const parts = handle.split('.');
+  if (parts.length !== 3) return invalid(true);
+  const iv = fromB64url(parts[0] ?? '');
+  const ciphertext = fromB64url(parts[1] ?? '');
+  const mac = fromB64url(parts[2] ?? '');
+  if (!iv || !ciphertext || !mac || iv.length !== 16 || mac.length !== 32) return invalid(true);
+
+  const keys = deriveHandleKeys(apiKey);
+  if (!keys || !bearerToken) return invalid(false);
+  const expected = createHmac('sha256', keys.macKey).update(Buffer.concat([iv, ciphertext])).digest();
+  if (expected.length !== mac.length || !timingSafeEqual(expected, mac)) return invalid(false);
+
+  let plain: string;
+  try {
+    const decipher = createDecipheriv('aes-256-ctr', keys.aesKey, iv);
+    plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+  } catch {
+    return invalid(false);
+  }
+
+  const fields = plain.split('|');
+  if (fields.length !== 7) return invalid(false);
+  const [version, tokenHash, videoId, startRaw, endRaw, interactionId, issuedRaw] = fields;
+  if (version !== 'v1' || !tokenHash || !/^[0-9a-f]{64}$/.test(tokenHash)) return invalid(false);
+  if (!equalHex(tokenHash, bearerTokenHash(bearerToken))) return invalid(false);
+  if (!videoId || !isElevenCharVideoId(videoId) || !interactionId || !isInteractionId(interactionId)) return invalid(false);
+  const start = Number(startRaw);
+  const end = Number(endRaw);
+  if (canonNumber(start) !== startRaw || canonNumber(end) !== endRaw || !isClipSpan(start, end)) return invalid(false);
+  const issuedAtMs = Number(issuedRaw);
+  if (!Number.isSafeInteger(issuedAtMs) || issuedRaw !== String(issuedAtMs) || issuedAtMs < 0) return invalid(false);
+  if (issuedAtMs > nowMs + HANDLE_FUTURE_SKEW_MS) return invalid(false);
+  if (nowMs > issuedAtMs + HANDLE_TTL_MS) return { ok: false, code: 'expired_handle', structural: false };
+  return { ok: true, interactionId, videoId, start, end, issuedAtMs };
 }
 
 export function planClips(durationSec: number): ClipWindow[] {

@@ -1,6 +1,13 @@
 import { GEMINI_TERMS_URL, GEMINI_FREE_TIER_CONSENT_JA, GEMINI_MODEL_ID, POLL_INTERVAL_MS, SESSION_TTL_MS } from '@/src/shared/gemini/constants';
 
-import { requestVideoPlan, requestVideoStart, requestVideoStatus } from './videoAnalyzeClient';
+import {
+  VIDEO_PLAN_TIMEOUT_MS,
+  VIDEO_START_TIMEOUT_MS,
+  VIDEO_STATUS_TIMEOUT_MS,
+  requestVideoPlan,
+  requestVideoStart,
+  requestVideoStatus,
+} from './videoAnalyzeClient';
 
 const BASE = 'https://extractor.example';
 const TOKEN = 'local-device-token';
@@ -25,6 +32,14 @@ describe('gemini consent constants', () => {
 });
 
 describe('video analyze client', () => {
+  it('uses a start and status timeout longer than the server Gemini timeout', () => {
+    expect(VIDEO_PLAN_TIMEOUT_MS).toBe(15_000);
+    expect(VIDEO_START_TIMEOUT_MS).toBeGreaterThan(20_000);
+    expect(VIDEO_STATUS_TIMEOUT_MS).toBeGreaterThan(20_000);
+    expect(VIDEO_START_TIMEOUT_MS).toBe(35_000);
+    expect(VIDEO_STATUS_TIMEOUT_MS).toBe(35_000);
+  });
+
   it('does not call the network without a token or a base URL', async () => {
     let calls = 0;
     const fetchImpl = async () => {
@@ -78,7 +93,7 @@ describe('video analyze client', () => {
       if (href.endsWith('/video-analyze/start')) {
         return jsonResponse(200, {
           ok: true,
-          interactionId: 'interactionOk1',
+          handle: 'aaa.bbb.ccc',
           videoId: 'dQw4w9WgXcQ',
           start: 0,
           end: 30,
@@ -134,14 +149,14 @@ describe('video analyze client', () => {
     });
     expect(started).toEqual({
       ok: true,
-      interactionId: 'interactionOk1',
+      handle: 'aaa.bbb.ccc',
       videoId: 'dQw4w9WgXcQ',
       start: 0,
       end: 30,
     });
 
     const status = await requestVideoStatus({
-      id: 'interactionOk1',
+      handle: 'aaa.bbb.ccc',
       start: 0,
       end: 30,
       token: TOKEN,
@@ -176,7 +191,7 @@ describe('video analyze client', () => {
     expect(startBody.youtubeConsent).toBe(true);
     expect(startBody.geminiConsent).toBe(true);
     expect(seen[0]!.url).toBe(`${BASE}/video-analyze/plan`);
-    expect(seen[2]!.url).toBe(`${BASE}/video-analyze/status?id=interactionOk1&start=0&end=30`);
+    expect(seen[2]!.url).toBe(`${BASE}/video-analyze/status?handle=aaa.bbb.ccc&start=0&end=30`);
     const packed = JSON.stringify(seen);
     expect(packed.includes('RECIPE_GEMINI')).toBe(false);
     expect(packed.toLowerCase().includes('youtube_api')).toBe(false);

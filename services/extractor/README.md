@@ -32,12 +32,14 @@ YouTube のキー発行と配置は、このリポジトリの作業範囲外で
 経路は次の3つです。ローカルサーバーは `/video-analyze/...` と `/api/video-analyze/...` の両方を受けます。Vercel の関数は `api/video-analyze/` の3ファイルです。
 
 - `POST /video-analyze/plan` … 区間の計画だけ。ジョブは保存しません。本文に `youtubeConsent` と `geminiConsent` の両方が真偽値の `true` である必要があります。どちらかが欠ける、文字列の `"true"` である、などのときは **403** `consent_required` です。`durationSec` が無いときは、`YOUTUBE_API_KEY` があれば `videos.list` の `part=contentDetails` で長さを見ます。キーも長さも無いときは `{ "clips": [{ "start": 0, "end": 180 }], "warning": "duration_unknown" }` です。長い動画は 180 秒の窓を 10 秒重ね、最大 8 区間です。
-- `POST /video-analyze/start` … 1区間につき Gemini Interactions を `background: true` で1回作ります。成功時は `{ "ok": true, "interactionId": "..." }` です。キーは `x-goog-api-key` ヘッダだけで、URL には付けません。
-- `GET /video-analyze/status?id=&start=&end=` … その interaction を1回 GET します。ループはクライアントです。`completed` のときだけ `observations` を返します。Gemini の生ペイロード（`model_output` の原文を含む）は返しません。
+- `POST /video-analyze/start` … 1区間につき Gemini Interactions を `background: true` で1回作ります。成功時は `{ "ok": true, "handle": "..." }` だけです。`interactionId` は返しません。キーは `x-goog-api-key` ヘッダだけで、URL には付けません。
+- `GET /video-analyze/status?handle=` … 署名付きの handle を検証してから、束縛された interaction を1回 GET します。クエリの `id` は使いません。`id` だけのリクエストは Gemini を呼ばず **400** です。`start` と `end` を付けたときは handle の区間と一致する必要があります。ループはクライアントです。`completed` のときだけ `observations` を返します。応答にもログにも interaction id と handle は出しません。Gemini の生ペイロード（`model_output` の原文を含む）は返しません。
 
-開始回数の上限はプロセス内のメモリだけです。**永続ではありません。** UTC の日が変わると、そのプロセスの中だけで数を戻します。1トークン（端末）あたり 1 日 6 回、全トークン合計 30 回です。再起動や別のサーバーレス実体では共有されません。日をまたいで残す制限にするには外部ストアが要ります。そのストアは作っておらず、接続もしていません。失敗した開始は枠を消費しません。
+handle はサーバーだけが戻せます。平文は `v1|トークンSHA-256|videoId|start|end|interactionId|issuedAtMs` で、AES-256-CTR のあと HMAC-SHA256 です（encrypt-then-MAC）。鍵は新しい環境変数ではなく、`RECIPE_GEMINI_API_KEY`（前後の空白を除いた値）を IKM にした HKDF-SHA256 です。info は `recipe-extractor/video-analyze-handle/v1`、salt は `recipe-extractor/video-analyze-handle/v1/salt` で、どちらも固定の公開ラベルです。先頭 32 バイトが AES 鍵、残り 32 バイトが HMAC 鍵です。このキーをローテーションすると、未使用の handle は無効になります。有効期限は発行から 24 時間です（Gemini 無料枠の stored interaction の保存期間と同じです）。別の端末のトークンでは検証できません。
 
-サーバーはステートレスです。interaction id はクライアントが持ち、status をポーリングします。Gemini の無料枠では、保存された interaction（stored interactions）は Google 側で約 1 日残ります。このプロセスはジョブを保存しません。
+開始回数の上限はプロセス内のメモリだけです。**永続ではありません。** UTC の日が変わると、そのプロセスの中だけで数を戻します。1トークン（端末）あたり 1 日 6 回、全トークン合計 30 回です。再起動や別のサーバーレス実体では共有されません。日をまたいで残す制限にするには外部ストアが要ります。そのストアは作っておらず、接続もしていません。課金は接続していないので、Gemini 無料枠のクォータが実際の上限です。明確な失敗（`quota_exhausted` と、HTTP エラーとして確定した `gemini_error`）だけ枠を返します。タイムアウトと、応答が壊れていて interaction が作られたか分からない開始は枠を返しません。成功した開始は、同じプロセスの中で同じ端末トークン・動画・区間について 10 分間、同じ handle を返します。その間は Gemini を再度呼ばず、枠も追加で消費しません。この冪等マップもメモリ上のベストエフォートで、実体をまたいで共有しません。
+
+サーバーはジョブを保存しません。クライアントが持つのは handle だけです。Gemini の無料枠では、保存された interaction（stored interactions）は Google 側で約 1 日残ります。
 
 無料枠の既定値は 1 日 10,000 ユニットです。`videos.list` は 1 回につき 1 ユニットです。キーは未設定なので、この枠は使っていません。
 
@@ -114,7 +116,7 @@ node services/extractor/scripts/check-isolated.cjs
 
 `--check` は `src/shared` と `shared-generated` を比べるだけで、書き込みません。足りない、余分、または古いファイルがあると終了コード 1 です。
 
-`check-isolated` は親があればコピーし、`tsconfig.isolated.json`（`rootDir` はこのサービス）で `tsc --noEmit` します。サービス配下以外のファイルがコンパイルに入っていたら失敗します。環境変数 `EXTRACTOR_ENABLED`、`EXTRACTOR_TOKEN_SHA256_LIST`、必要なときだけ `YOUTUBE_API_KEY` と `RECIPE_GEMINI_API_KEY` は Vercel のプロジェクト設定に置きます。リポジトリには置きません。この変更ではそれらを設定しません。
+`check-isolated` は親があればコピーし、`tsconfig.isolated.json`（`rootDir` はこのサービス）で `tsc --noEmit` します。サービス配下以外のファイルがコンパイルに入っていたら失敗します。環境変数 `EXTRACTOR_ENABLED`、`EXTRACTOR_TOKEN_SHA256_LIST`、必要なときだけ `YOUTUBE_API_KEY` と `RECIPE_GEMINI_API_KEY` は Vercel のプロジェクト設定に置きます。リポジトリには置きません。この変更ではデプロイせず、それらの環境変数も設定しません。耐久のある回数制限は主張しません。
 
 ## チェック
 

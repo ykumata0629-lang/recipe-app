@@ -7,7 +7,7 @@ export type VideoClipSessionStatus = 'unpolled' | 'in_progress' | 'completed' | 
 export type VideoAnalyzeClipSession = {
   start: number;
   end: number;
-  interactionId: string | null;
+  handle: string | null;
   status: VideoClipSessionStatus;
 };
 
@@ -33,7 +33,7 @@ function copyClip(clip: VideoAnalyzeClipSession): VideoAnalyzeClipSession {
   return {
     start: clip.start,
     end: clip.end,
-    interactionId: clip.interactionId,
+    handle: clip.handle,
     status: clip.status,
   };
 }
@@ -78,22 +78,22 @@ export function clearVideoAnalyzeSession(): void {
 }
 
 /**
- * A clip can be polled again when it already has an interaction id and the
+ * A clip can be polled again when it already has a handle and the
  * last known status is unpolled, in_progress, or completed.
  * failed and cancelled are terminal and are not re-fetched.
- * A clip with no interaction id has nothing to resume.
+ * A clip with no handle has nothing to resume.
  */
 export function clipCanRefetch(clip: VideoAnalyzeClipSession): boolean {
-  if (!clip.interactionId) return false;
+  if (!clip.handle) return false;
   return clip.status === 'unpolled' || clip.status === 'in_progress' || clip.status === 'completed';
 }
 
 /**
  * A clip that has not been started yet. Resume should start it, not plan again.
- * Failed or cancelled clips with no id are finished and are not "still to start".
+ * Failed or cancelled clips with no handle are finished and are not "still to start".
  */
 export function clipStillToStart(clip: VideoAnalyzeClipSession): boolean {
-  return clip.interactionId == null && clip.status === 'unpolled';
+  return clip.handle == null && clip.status === 'unpolled';
 }
 
 /**

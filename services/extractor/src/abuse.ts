@@ -12,6 +12,9 @@ export function createRateLimiter(options: { limit: number; windowMs: number }) 
   const hits = new Map<string, number[]>();
 
   return {
+    reset(): void {
+      hits.clear();
+    },
     check(key: string, now: number): RateLimitResult {
       const windowStart = now - options.windowMs;
       const recent = (hits.get(key) ?? []).filter((at) => at > windowStart);

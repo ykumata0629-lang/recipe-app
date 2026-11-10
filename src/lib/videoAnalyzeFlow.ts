@@ -24,7 +24,7 @@ export type ClipTerminalStatus = 'completed' | 'failed' | 'cancelled' | 'timeout
 export type ClipRunResult = {
   start: number;
   end: number;
-  interactionId: string | null;
+  handle: string | null;
   status: ClipTerminalStatus;
   observations: VideoObservation[];
   errorCode?: string;
@@ -40,7 +40,7 @@ export type VideoAnalyzeCaller = {
     token: string | null;
   }) => Promise<VideoStartResult>;
   requestVideoStatus: (input: {
-    id: string;
+    handle: string;
     start: number;
     end: number;
     token: string | null;
@@ -136,7 +136,7 @@ function findClip(session: VideoAnalyzeSession, start: number, end: number): Vid
 
 /**
  * Start and poll each planned clip one at a time.
- * The interaction id is written into the session before polling so a later resume can skip start.
+ * The handle is written into the session before polling so a later resume can skip start.
  * Observations come only from status and are not stored on the session.
  */
 export async function runClipsSequentially(input: {
@@ -161,11 +161,11 @@ export async function runClipsSequentially(input: {
     let clip = findClip(session, window.start, window.end) ?? {
       start: window.start,
       end: window.end,
-      interactionId: null,
+      handle: null,
       status: 'unpolled' as const,
     };
 
-    if (!clip.interactionId) {
+    if (!clip.handle) {
       const started = await input.client.requestVideoStart({
         videoId: session.videoId,
         start: window.start,
@@ -175,44 +175,44 @@ export async function runClipsSequentially(input: {
         token: input.token,
       });
       if (!started.ok) {
-        clip = { ...clip, interactionId: null, status: 'failed' };
+        clip = { ...clip, handle: null, status: 'failed' };
         session = withClip(session, clip);
         input.onSession(session);
         results.push({
           start: window.start,
           end: window.end,
-          interactionId: null,
+          handle: null,
           status: 'start_failed',
           observations: [],
           errorCode: started.code,
         });
         continue;
       }
-      clip = { start: window.start, end: window.end, interactionId: started.interactionId, status: 'unpolled' };
+      clip = { start: window.start, end: window.end, handle: started.handle, status: 'unpolled' };
       session = withClip(session, clip);
       input.onSession(session);
     }
 
-    const interactionId = clip.interactionId;
-    if (!interactionId) continue;
+    const handle = clip.handle;
+    if (!handle) continue;
 
     const deadline = input.nowMs() + giveUpMs;
     let terminal: ClipRunResult | null = null;
     while (!terminal) {
       const polled = await input.client.requestVideoStatus({
-        id: interactionId,
+        handle,
         start: window.start,
         end: window.end,
         token: input.token,
       });
       if (polled.ok && polled.status === 'completed') {
-        clip = { ...clip, interactionId, status: 'completed' };
+        clip = { ...clip, handle, status: 'completed' };
         session = withClip(session, clip);
         input.onSession(session);
         terminal = {
           start: window.start,
           end: window.end,
-          interactionId,
+          handle,
           status: 'completed',
           observations: polled.observations,
         };
@@ -220,13 +220,13 @@ export async function runClipsSequentially(input: {
       }
       if (polled.ok && (polled.status === 'failed' || polled.status === 'cancelled')) {
         const status = polled.status;
-        clip = { ...clip, interactionId, status: sessionStatusFor(status) };
+        clip = { ...clip, handle, status: sessionStatusFor(status) };
         session = withClip(session, clip);
         input.onSession(session);
         terminal = {
           start: window.start,
           end: window.end,
-          interactionId,
+          handle,
           status,
           observations: [],
           ...(polled.status === 'failed' ? { errorCode: polled.errorCode } : {}),
@@ -234,18 +234,18 @@ export async function runClipsSequentially(input: {
         break;
       }
       if (polled.ok && polled.status === 'in_progress') {
-        clip = { ...clip, interactionId, status: 'in_progress' };
+        clip = { ...clip, handle, status: 'in_progress' };
         session = withClip(session, clip);
         input.onSession(session);
       }
       if (input.nowMs() >= deadline) {
-        clip = { ...clip, interactionId, status: 'failed' };
+        clip = { ...clip, handle, status: 'failed' };
         session = withClip(session, clip);
         input.onSession(session);
         terminal = {
           start: window.start,
           end: window.end,
-          interactionId,
+          handle,
           status: 'timeout',
           observations: [],
           errorCode: polled.ok ? 'timeout' : polled.code,

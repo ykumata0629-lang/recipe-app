@@ -247,7 +247,7 @@ export default function ImportScreen() {
             clip.status === 'timeout',
         );
       if (everyClipFailed && observations.length === 0) {
-        const keepSession = outcome.session.clips.some((clip) => Boolean(clip.interactionId));
+        const keepSession = outcome.session.clips.some((clip) => Boolean(clip.handle));
         if (keepSession) {
           setCanResume(isSessionResumable(outcome.session, Date.now()));
         } else {
@@ -315,7 +315,7 @@ export default function ImportScreen() {
       clips: planned.clips.map((clip) => ({
         start: clip.start,
         end: clip.end,
-        interactionId: null,
+        handle: null,
         status: 'unpolled',
       })),
       ...(planned.warning ? { warning: planned.warning } : {}),
