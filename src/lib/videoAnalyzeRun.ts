@@ -3,8 +3,10 @@ import { reconcileDraft } from '@/src/shared/reconcile/reconcile';
 
 import {
   buildReconcileInput,
+  clipFailureReasonJa,
   coverageFromClipResults,
   runClips,
+  type ClipRunResult,
   type VideoAnalyzeCaller,
 } from './videoAnalyzeFlow';
 import {
@@ -15,7 +17,7 @@ import {
   readVideoAnalyzeSession,
   type VideoAnalyzeSession,
 } from './videoAnalyzeSession';
-import { putVideoReviewSession } from './videoReviewStore';
+import { putVideoReviewSession, type VideoReviewClipFailure } from './videoReviewStore';
 
 export type VideoAnalysisResult =
   | { type: 'review'; reviewId: string; notice?: string }
@@ -213,6 +215,7 @@ function finishOutcome(
     ...(outcome.session.description ? { description: outcome.session.description } : {}),
   });
   const draft = reconcileDraft(reconcileInput);
+  const failedClips = reviewClipFailures(outcome.clips);
   const reviewId = putVideoReviewSession({
     sourceUrl: outcome.session.sourceUrl,
     videoId: outcome.session.videoId,
@@ -220,9 +223,21 @@ function finishOutcome(
     draft,
     title: input.title,
     ...(outcome.notice ? { notice: outcome.notice } : {}),
+    ...(failedClips.length > 0 ? { failedClips } : {}),
   });
   clearVideoAnalyzeSession();
   return outcome.notice ? { type: 'review', reviewId, notice: outcome.notice } : { type: 'review', reviewId };
+}
+
+/** Coverage 失敗 ranges are failed and cancelled clips. The phrase is fixed Japanese. */
+function reviewClipFailures(clips: ClipRunResult[]): VideoReviewClipFailure[] {
+  const rows: VideoReviewClipFailure[] = [];
+  for (const clip of clips) {
+    if (clip.status !== 'failed' && clip.status !== 'cancelled') continue;
+    const code = clip.status === 'cancelled' ? 'cancelled' : clip.errorCode;
+    rows.push({ start: clip.start, end: clip.end, reasonJa: clipFailureReasonJa(code) });
+  }
+  return rows;
 }
 
 /** Test-only. Does not cancel an in-flight loop; call it after the loop has settled. */

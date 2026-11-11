@@ -409,7 +409,7 @@ describe('runClips', () => {
       expect(result.session.clips[1]).toEqual({ start: 30, end: 60, handle: null, status: 'unpolled' });
     });
 
-    it.each(['invalid_handle', 'expired_handle', 'invalid_clip', 'invalid_interaction'])(
+    it.each(['invalid_handle', 'expired_handle'])(
       'marks the clip failed after one %s poll instead of polling until give-up',
       async (code) => {
         const requestVideoStatus = jest.fn(async (): Promise<VideoStatusResult> => ({
@@ -432,9 +432,93 @@ describe('runClips', () => {
         expect(requestVideoStatus).toHaveBeenCalledTimes(1);
         expect(sleep).not.toHaveBeenCalled();
         expect(result.clips[0]).toMatchObject({ status: 'failed', errorCode: code });
-        expect(result.session.clips[0]?.status).toBe('failed');
+        expect(result.session.clips[0]).toMatchObject({ status: 'failed', reason: code });
       },
     );
+
+    it.each(['invalid_clip', 'invalid_interaction'])(
+      'keeps polling after one %s and fails only after the same code repeats',
+      async (code) => {
+        const requestVideoStatus = jest.fn(async (): Promise<VideoStatusResult> => ({
+          ok: false,
+          code,
+          message: '取得に失敗しました',
+        }));
+        const result = await runClips({
+          session: { ...base, clips: [{ start: 0, end: 30, handle: 'stale-handle', status: 'in_progress' }] },
+          token: 'device-token',
+          youtubeConsent: true,
+          geminiConsent: true,
+          client: { requestVideoStart: jest.fn(), requestVideoStatus },
+          nowMs: () => 0,
+          sleep: async () => undefined,
+          onSession: () => undefined,
+          allowStart: false,
+          giveUpMs: 60_000,
+          pollIntervalMs: 1,
+          statusSpacingMs: 0,
+        });
+        expect(requestVideoStatus).toHaveBeenCalledTimes(2);
+        expect(result.clips[0]).toMatchObject({ status: 'failed', errorCode: code });
+        expect(result.session.clips[0]).toMatchObject({ status: 'failed', reason: code });
+      },
+    );
+
+    it('does not fail a clip when one invalid_interaction is followed by completion', async () => {
+      let polls = 0;
+      const result = await runClips({
+        session: { ...base, clips: [{ start: 0, end: 30, handle: 'stale-handle', status: 'in_progress' }] },
+        token: 'device-token',
+        youtubeConsent: true,
+        geminiConsent: true,
+        client: {
+          requestVideoStart: jest.fn(),
+          requestVideoStatus: async () => {
+            polls += 1;
+            if (polls === 1) return { ok: false, code: 'invalid_interaction', message: '解析IDが不正です' };
+            return { ok: true, status: 'completed', observations: [] };
+          },
+        },
+        nowMs: () => 0,
+        sleep: async () => undefined,
+        onSession: () => undefined,
+        allowStart: false,
+        giveUpMs: 60_000,
+        pollIntervalMs: 1,
+        statusSpacingMs: 0,
+      });
+      expect(polls).toBe(2);
+      expect(result.clips[0]?.status).toBe('completed');
+      expect(result.session.clips[0]?.reason).toBeUndefined();
+    });
+
+    it('restarts the soft-dead count when the code changes', async () => {
+      const codes = ['invalid_clip', 'invalid_interaction', 'invalid_interaction'];
+      let polls = 0;
+      const result = await runClips({
+        session: { ...base, clips: [{ start: 0, end: 30, handle: 'stale-handle', status: 'in_progress' }] },
+        token: 'device-token',
+        youtubeConsent: true,
+        geminiConsent: true,
+        client: {
+          requestVideoStart: jest.fn(),
+          requestVideoStatus: async () => {
+            const code = codes[polls] ?? 'invalid_interaction';
+            polls += 1;
+            return { ok: false, code, message: '取得に失敗しました' };
+          },
+        },
+        nowMs: () => 0,
+        sleep: async () => undefined,
+        onSession: () => undefined,
+        allowStart: false,
+        giveUpMs: 60_000,
+        pollIntervalMs: 1,
+        statusSpacingMs: 0,
+      });
+      expect(polls).toBe(3);
+      expect(result.clips[0]).toMatchObject({ status: 'failed', errorCode: 'invalid_interaction' });
+    });
 
     it('stops on a rejected token and keeps the handle for a later resume', async () => {
       const seen: VideoAnalyzeSession[] = [];
@@ -701,7 +785,7 @@ describe('runClips', () => {
         'not_started',
       ]);
       expect(result.clips[2]).toMatchObject({ errorCode: code, handle: null, observations: [] });
-      expect(result.session.clips[2]).toEqual({ start: 40, end: 60, handle: null, status: 'failed' });
+      expect(result.session.clips[2]).toEqual({ start: 40, end: 60, handle: null, status: 'failed', reason: code });
       expect(result.session.clips[3]).toEqual({ start: 60, end: 80, handle: null, status: 'unpolled' });
       expect(result.notice).toBe(notice);
       expect(noticeBeforePoll).toBe(notice);
@@ -958,6 +1042,7 @@ describe('runClips', () => {
     expect(result.clips[0]).toMatchObject({ errorCode: 'timeout', observations: [] });
     expect(result.clips[1]?.observations[0]?.text).toBe('先');
     expect(result.session.clips[0]?.status).toBe('failed');
+    expect(result.session.clips[0]?.reason).toBe('timeout');
     expect(result.session.clips[1]?.status).toBe('completed');
   });
 
@@ -1099,7 +1184,31 @@ describe('formatVideoAnalyzeProgress', () => {
           { start: 50, end: 60, handle: null, status: 'unpolled' },
         ]),
       ),
-    ).toBe('サーバーで解析中：区間 6 個のうち 完了 2・解析中 1・失敗 2・未開始 1');
+    ).toBe(
+      [
+        'サーバーで解析中：区間 6 個のうち 完了 2・解析中 1・失敗 2・未開始 1',
+        '区間 4（0:30〜0:40）：失敗（原因不明のエラー）',
+        '区間 5（0:40〜0:50）：失敗（Gemini 側で解析が中止されました）',
+      ].join('\n'),
+    );
+  });
+
+  it('names the Japanese reason for a failed clip', () => {
+    expect(
+      formatVideoAnalyzeProgress(
+        session([
+          { start: 0, end: 180, handle: 'a', status: 'completed' },
+          { start: 170, end: 350, handle: 'b', status: 'completed' },
+          { start: 340, end: 520, handle: 'c', status: 'completed' },
+          { start: 510, end: 608, handle: 'd', status: 'failed', reason: 'gemini_failed' },
+        ]),
+      ),
+    ).toBe(
+      [
+        'サーバーで解析中：区間 4 個のうち 完了 3・解析中 0・失敗 1',
+        '区間 4（8:30〜10:08）：失敗（Gemini 側で解析が失敗しました）',
+      ].join('\n'),
+    );
   });
 
   it('keeps the unknown-duration line and appends a start notice', () => {

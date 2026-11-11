@@ -33,6 +33,7 @@ export default function VideoReviewScreen() {
       draft={session.draft}
       nowMs={() => Date.now()}
       notice={session.notice}
+      failedClips={session.failedClips}
       onCancel={() => router.back()}
       onConfirm={(_input, _provenance, state) => {
         const now = new Date();

@@ -12,6 +12,7 @@ import type {
 
 import type { VideoStartResult, VideoStatusResult } from './videoAnalyzeClient';
 import {
+  clipReasonCode,
   type VideoAnalyzeClipSession,
   type VideoAnalyzeSession,
   type VideoClipSessionStatus,
@@ -133,11 +134,77 @@ export function formatVideoAnalyzeProgress(session: VideoAnalyzeSession): string
   if (failed > 0) parts.push(`失敗 ${failed}`);
   if (notStarted > 0) parts.push(`未開始 ${notStarted}`);
   const lines = [`サーバーで解析中：区間 ${session.clips.length} 個のうち ${parts.join('・')}`];
+  for (let index = 0; index < session.clips.length; index += 1) {
+    const clip = session.clips[index];
+    if (!clip || (clip.status !== 'failed' && clip.status !== 'cancelled')) continue;
+    const code = clip.reason ?? (clip.status === 'cancelled' ? 'cancelled' : undefined);
+    lines.push(formatClipFailureLine(index + 1, clip.start, clip.end, code));
+  }
   if (session.warning === 'duration_unknown') {
     lines.push('長さが不明なため先頭3分だけを解析します');
   }
   if (session.notice) lines.push(session.notice);
   return lines.join('\n');
+}
+
+function formatClipClock(sec: number): string {
+  const whole = Math.max(0, Math.floor(sec));
+  const minutes = Math.floor(whole / 60);
+  const seconds = whole % 60;
+  return `${minutes}:${seconds.toString().padStart(2, '0')}`;
+}
+
+const INVALID_HANDLE_JA = '解析の受付情報が無効になりました';
+const UNKNOWN_FAILURE_JA = '原因不明のエラー';
+
+/** Short Japanese line for one allowlisted failure code. Other codes share one fallback. */
+export function clipFailureReasonJa(code: string | undefined): string {
+  switch (code) {
+    case 'gemini_failed':
+      return 'Gemini 側で解析が失敗しました';
+    case 'quota_exhausted':
+      return 'Gemini の無料枠の上限に達しました';
+    case 'cancelled':
+      return 'Gemini 側で解析が中止されました';
+    case 'timeout':
+      return '時間内に終わりませんでした';
+    case 'expired_handle':
+      return '解析の受付期限（24時間）が切れました';
+    case 'invalid_handle':
+    case 'invalid_clip':
+    case 'invalid_interaction':
+      return INVALID_HANDLE_JA;
+    case 'rate_limited':
+      return '今日の解析回数の上限に達しました';
+    case 'gemini_error':
+      return 'Gemini に接続できませんでした';
+    case 'extractor_unreachable':
+      return '取り込みサーバーに接続できませんでした';
+    default:
+      return UNKNOWN_FAILURE_JA;
+  }
+}
+
+const KNOWN_FAILURE_REASON_JA = new Set<string>([
+  'Gemini 側で解析が失敗しました',
+  'Gemini の無料枠の上限に達しました',
+  'Gemini 側で解析が中止されました',
+  '時間内に終わりませんでした',
+  '解析の受付期限（24時間）が切れました',
+  INVALID_HANDLE_JA,
+  '今日の解析回数の上限に達しました',
+  'Gemini に接続できませんでした',
+  '取り込みサーバーに接続できませんでした',
+  UNKNOWN_FAILURE_JA,
+]);
+
+/** True only for the fixed Japanese phrases. Free text is not a reason. */
+export function isKnownClipFailureReasonJa(value: string): boolean {
+  return KNOWN_FAILURE_REASON_JA.has(value);
+}
+
+function formatClipFailureLine(index: number, start: number, end: number, code: string | undefined): string {
+  return `区間 ${index}（${formatClipClock(start)}〜${formatClipClock(end)}）：失敗（${clipFailureReasonJa(code)}）`;
 }
 
 function sessionStatusFor(status: ClipTerminalStatus): VideoClipSessionStatus {
@@ -147,8 +214,20 @@ function sessionStatusFor(status: ClipTerminalStatus): VideoClipSessionStatus {
   return 'failed';
 }
 
-/** The handle can never succeed again. The clip is marked failed and is not polled again. */
-const DEAD_HANDLE_CODES = new Set<string>(['invalid_handle', 'expired_handle', 'invalid_clip', 'invalid_interaction']);
+/**
+ * The handle itself is dead. One response is enough: invalid_handle never
+ * decodes, and expired_handle is past the 24h window.
+ */
+const HARD_DEAD_HANDLE_CODES = new Set<string>(['invalid_handle', 'expired_handle']);
+
+/**
+ * A single 400 can be a bad gateway or a one-off mismatch. invalid_interaction
+ * is also what a local id check returns, but a Gemini HTTP 400 on GET is
+ * gemini_error (retried), not this code. Confirm the same code twice in a row
+ * before the clip is failed.
+ */
+const SOFT_DEAD_HANDLE_CODES = new Set<string>(['invalid_clip', 'invalid_interaction']);
+const SOFT_DEAD_CONFIRMATIONS = 2;
 
 /**
  * The server or device setup refuses every poll. Stop the loop but keep the handle,
@@ -212,7 +291,29 @@ type OpenClip = {
   end: number;
   handle: string;
   clip: VideoAnalyzeClipSession;
+  softDeadCode?: string;
+  softDeadStreak: number;
 };
+
+function failureSessionClip(
+  start: number,
+  end: number,
+  handle: string | null,
+  status: 'failed' | 'cancelled',
+  code: string,
+): VideoAnalyzeClipSession {
+  return { start, end, handle, status, reason: code };
+}
+
+function failureResult(
+  start: number,
+  end: number,
+  handle: string | null,
+  status: ClipTerminalStatus,
+  code: string,
+): ClipRunResult {
+  return { start, end, handle, status, observations: [], errorCode: code };
+}
 
 /**
  * 1-based span from the clip whose start just failed through the last clip
@@ -285,13 +386,8 @@ export async function runClips(input: {
     // failed and cancelled are terminal. Resume keeps them and does not start or poll again.
     // completed still has no stored observations, so a handle is polled again.
     if (clip.status === 'failed' || clip.status === 'cancelled') {
-      results[index] = {
-        start: window.start,
-        end: window.end,
-        handle: clip.handle,
-        status: clip.status,
-        observations: [],
-      };
+      const code = clip.reason ?? (clip.status === 'cancelled' ? 'cancelled' : 'unknown');
+      results[index] = failureResult(window.start, window.end, clip.handle, clip.status, code);
       continue;
     }
 
@@ -318,17 +414,11 @@ export async function runClips(input: {
       if (!started.ok) {
         const span = unstartedSpan(session, index);
         notice = startFailureNotice(started.code, span.from, span.to);
-        clip = { ...clip, handle: null, status: 'failed' };
+        const code = clipReasonCode(started.code);
+        clip = failureSessionClip(window.start, window.end, null, 'failed', code);
         session = { ...withClip(session, clip), notice };
         await input.onSession(session);
-        results[index] = {
-          start: window.start,
-          end: window.end,
-          handle: null,
-          status: 'start_failed',
-          observations: [],
-          errorCode: started.code,
-        };
+        results[index] = failureResult(window.start, window.end, null, 'start_failed', code);
         stopStarts = true;
         continue;
       }
@@ -340,7 +430,7 @@ export async function runClips(input: {
 
     const handle = clip.handle;
     if (!handle) continue;
-    pending.push({ index, start: window.start, end: window.end, handle, clip });
+    pending.push({ index, start: window.start, end: window.end, handle, clip, softDeadStreak: 0 });
   }
 
   // One deadline for this run, taken when polling starts, shared by every open clip.
@@ -371,55 +461,53 @@ export async function runClips(input: {
         continue;
       }
       if (polled.ok && (polled.status === 'failed' || polled.status === 'cancelled')) {
-        const status = polled.status;
-        clip = { ...clip, handle, status: sessionStatusFor(status) };
+        const code = polled.status === 'failed' ? clipReasonCode(polled.errorCode) : 'cancelled';
+        const sessionStatus = sessionStatusFor(polled.status);
+        clip = failureSessionClip(item.start, item.end, handle, sessionStatus === 'cancelled' ? 'cancelled' : 'failed', code);
         session = withClip(session, clip);
         await input.onSession(session);
-        results[item.index] = {
-          start: item.start,
-          end: item.end,
-          handle,
-          status,
-          observations: [],
-          ...(polled.status === 'failed' ? { errorCode: polled.errorCode } : {}),
-        };
+        results[item.index] = failureResult(item.start, item.end, handle, polled.status, code);
         continue;
       }
       if (!polled.ok && STOP_POLLING_CODES.has(polled.code)) {
         throw new VideoPollStoppedError(polled.code, polled.message);
       }
-      if (!polled.ok && DEAD_HANDLE_CODES.has(polled.code)) {
-        clip = { ...clip, handle, status: 'failed' };
+      if (!polled.ok && HARD_DEAD_HANDLE_CODES.has(polled.code)) {
+        const code = clipReasonCode(polled.code);
+        clip = failureSessionClip(item.start, item.end, handle, 'failed', code);
         session = withClip(session, clip);
         await input.onSession(session);
-        results[item.index] = {
-          start: item.start,
-          end: item.end,
-          handle,
-          status: 'failed',
-          observations: [],
-          errorCode: polled.code,
-        };
+        results[item.index] = failureResult(item.start, item.end, handle, 'failed', code);
         continue;
       }
-      if (polled.ok && polled.status === 'in_progress') {
-        clip = { ...clip, handle, status: 'in_progress' };
-        item.clip = clip;
-        session = withClip(session, clip);
-        await input.onSession(session);
+      if (!polled.ok && SOFT_DEAD_HANDLE_CODES.has(polled.code)) {
+        const streak = item.softDeadCode === polled.code ? item.softDeadStreak + 1 : 1;
+        item.softDeadCode = polled.code;
+        item.softDeadStreak = streak;
+        if (streak >= SOFT_DEAD_CONFIRMATIONS) {
+          const code = clipReasonCode(polled.code);
+          clip = failureSessionClip(item.start, item.end, handle, 'failed', code);
+          session = withClip(session, clip);
+          await input.onSession(session);
+          results[item.index] = failureResult(item.start, item.end, handle, 'failed', code);
+          continue;
+        }
+      } else {
+        item.softDeadCode = undefined;
+        item.softDeadStreak = 0;
+        if (polled.ok && polled.status === 'in_progress') {
+          clip = { start: item.start, end: item.end, handle, status: 'in_progress' };
+          item.clip = clip;
+          session = withClip(session, clip);
+          await input.onSession(session);
+        }
       }
       if (input.nowMs() >= deadline) {
-        clip = { ...clip, handle, status: 'failed' };
+        const code = clipReasonCode(polled.ok ? 'timeout' : polled.code);
+        clip = failureSessionClip(item.start, item.end, handle, 'failed', code);
         session = withClip(session, clip);
         await input.onSession(session);
-        results[item.index] = {
-          start: item.start,
-          end: item.end,
-          handle,
-          status: 'timeout',
-          observations: [],
-          errorCode: polled.ok ? 'timeout' : polled.code,
-        };
+        results[item.index] = failureResult(item.start, item.end, handle, 'timeout', code);
         continue;
       }
       still.push(item);

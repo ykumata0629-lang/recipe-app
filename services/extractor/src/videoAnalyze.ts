@@ -99,8 +99,37 @@ export type PollClipInput = {
 export type PollClipResult =
   | { ok: true; status: 'in_progress' | 'cancelled' }
   | { ok: true; status: 'completed'; observations: VideoObservation[] }
-  | { ok: true; status: 'failed'; errorCode: 'quota_exhausted' | 'gemini_failed' }
+  | { ok: true; status: 'failed'; errorCode: 'quota_exhausted' | 'gemini_failed'; detail?: string }
   | { ok: false; code: 'quota_exhausted' | 'gemini_error' | 'timeout' | 'invalid_response' | 'invalid_interaction' };
+
+/** Numeric Gemini error.code joined with error.status. Never a free-text message. */
+const GEMINI_ERROR_STATUS = /^[A-Z_]{1,40}$/;
+const GEMINI_ERROR_DETAIL = /^(?:[0-9]{1,3}_[A-Z_]{1,40}|[0-9]{1,3}|[A-Z_]{1,40})$/;
+
+export function isGeminiErrorDetail(value: string): boolean {
+  return GEMINI_ERROR_DETAIL.test(value);
+}
+
+/**
+ * Allowlisted reason from a Gemini error object.
+ * Reads only a numeric `code` (0–999) and a `status` of A–Z and underscores.
+ * The message field is ignored so it cannot leak into logs or the client.
+ */
+export function geminiErrorDetail(error: unknown): string | undefined {
+  const record = asRecord(error);
+  if (!record) return undefined;
+  let code: string | undefined;
+  if (typeof record.code === 'number' && Number.isInteger(record.code) && record.code >= 0 && record.code <= 999) {
+    code = String(record.code);
+  }
+  let status: string | undefined;
+  if (typeof record.status === 'string' && GEMINI_ERROR_STATUS.test(record.status)) {
+    status = record.status;
+  }
+  const detail = code && status ? `${code}_${status}` : status ?? code;
+  if (!detail || !isGeminiErrorDetail(detail)) return undefined;
+  return detail;
+}
 
 type DayCount = { day: string; count: number };
 
@@ -796,7 +825,8 @@ export async function pollClip(input: PollClipInput): Promise<PollClipResult> {
   if (status === 'in_progress' || status === 'cancelled') return { ok: true, status };
   if (status === 'failed') {
     const errorCode = payloadMentionsQuota(200, record?.error ?? record) ? 'quota_exhausted' : 'gemini_failed';
-    return { ok: true, status: 'failed', errorCode };
+    const detail = geminiErrorDetail(record?.error);
+    return detail ? { ok: true, status: 'failed', errorCode, detail } : { ok: true, status: 'failed', errorCode };
   }
   if (status !== 'completed' || !record) return { ok: false, code: 'invalid_response' };
   const source = extractCompletedModelSource(record);

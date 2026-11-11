@@ -332,6 +332,40 @@ describe('videoAnalyzeSession persistence', () => {
     expect(hydrated?.sourceUrl).toBe('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
   });
 
+  it('round-trips an allowlisted clip reason and drops any other reason', async () => {
+    const createdAtIso = new Date().toISOString();
+    putVideoAnalyzeSession(
+      fresh({
+        createdAtIso,
+        clips: [
+          { start: 0, end: 30, handle: secretHandle, status: 'failed', reason: 'gemini_failed' },
+          { start: 30, end: 60, handle: 'open-handle', status: 'in_progress' },
+        ],
+      }),
+    );
+    await flushVideoAnalyzeSessionStore();
+    const stored = savedBlob();
+    expect(stored.length).toBeLessThanOrEqual(2048);
+    expect(stored.includes('gemini_failed')).toBe(true);
+    forgetVideoAnalyzeSessionMemoryForTests();
+    const hydrated = await hydrateVideoAnalyzeSession();
+    expect(hydrated?.clips[0]).toMatchObject({ status: 'failed', reason: 'gemini_failed', handle: secretHandle });
+    expect(hydrated?.clips[1]?.reason).toBeUndefined();
+
+    const key = [...store.keys()][0];
+    const parsed = JSON.parse(store.get(key ?? '') ?? '{}') as { clips: Array<Record<string, unknown>> };
+    parsed.clips[0]!.reason = 'see https://leak.example/secret message';
+    parsed.clips[1]!.reason = 'please_retry';
+    store.set(key ?? '', JSON.stringify(parsed));
+    forgetVideoAnalyzeSessionMemoryForTests();
+    const rejected = await hydrateVideoAnalyzeSession();
+    expect(rejected?.clips[0]).toMatchObject({ status: 'failed', handle: secretHandle });
+    expect(rejected?.clips[0]?.reason).toBeUndefined();
+    expect(rejected?.clips[1]?.reason).toBeUndefined();
+    expect(JSON.stringify(rejected).includes('leak.example')).toBe(false);
+    expect(JSON.stringify(rejected).includes('please_retry')).toBe(false);
+  });
+
   it('keeps a user-visible notice when the store rejects the session', async () => {
     const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((method) =>
       jest.spyOn(console, method).mockImplementation(() => undefined),

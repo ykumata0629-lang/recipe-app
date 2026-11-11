@@ -200,4 +200,42 @@ describe('video analyze client', () => {
       expect(call.headers.authorization).toBe(`Bearer ${TOKEN}`);
     }
   });
+
+  it('keeps an allowlisted errorDetail and drops free text', async () => {
+    const accepted = await requestVideoStatus({
+      handle: 'aaa.bbb.ccc',
+      token: TOKEN,
+      endpoint: BASE,
+      fetchImpl: async () =>
+        jsonResponse(200, {
+          ok: true,
+          status: 'failed',
+          errorCode: 'gemini_failed',
+          errorDetail: '400_INVALID_ARGUMENT',
+        }),
+    });
+    expect(accepted).toEqual({
+      ok: true,
+      status: 'failed',
+      errorCode: 'gemini_failed',
+      errorDetail: '400_INVALID_ARGUMENT',
+    });
+
+    const leak = 'see https://leak.example/secret message';
+    const dropped = await requestVideoStatus({
+      handle: 'aaa.bbb.ccc',
+      token: TOKEN,
+      endpoint: BASE,
+      fetchImpl: async () =>
+        jsonResponse(200, {
+          ok: true,
+          status: 'failed',
+          errorCode: 'not a code',
+          errorDetail: leak,
+        }),
+    });
+    expect(dropped).toEqual({ ok: true, status: 'failed', errorCode: 'unknown' });
+    expect(JSON.stringify(dropped).includes('leak.example')).toBe(false);
+    expect(JSON.stringify(dropped).includes(leak)).toBe(false);
+  });
 });

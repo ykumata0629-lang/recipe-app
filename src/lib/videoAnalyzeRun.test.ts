@@ -675,6 +675,10 @@ describe('startVideoAnalysis', () => {
     expect(withNotice).toBeTruthy();
     expect(formatVideoAnalyzeProgress(withNotice as VideoAnalyzeSession)).toContain(notice);
     expect(formatVideoAnalyzeProgress(withNotice as VideoAnalyzeSession)).toContain('完了 0・解析中 2・失敗 1・未開始 1');
+    expect(formatVideoAnalyzeProgress(withNotice as VideoAnalyzeSession)).toContain(
+      '区間 3（0:40〜1:00）：失敗（Gemini の無料枠の上限に達しました）',
+    );
+    expect(withNotice?.clips[2]?.reason).toBe('quota_exhausted');
     expect(polls).toBe(2);
     expect(videoAnalysisInFlight()).toBe(true);
     release();
@@ -686,6 +690,39 @@ describe('startVideoAnalysis', () => {
     }
     expect(videoAnalysisInFlight()).toBe(false);
     stop();
+    clearVideoReviewSession();
+  });
+
+  it('carries the Japanese reason for a failed clip onto the review handoff', async () => {
+    const result = await startVideoAnalysis({
+      session: session({
+        durationSec: 608,
+        clips: [
+          { start: 0, end: 180, handle: HANDLE, status: 'in_progress' },
+          { start: 510, end: 608, handle: 'clip-4-handle', status: 'in_progress' },
+        ],
+      }),
+      token: 'device-token',
+      title: null,
+      mode: 'resume',
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: async (input: { start: number }) => {
+          if (input.start === 510) return { ok: true as const, status: 'failed' as const, errorCode: 'gemini_failed' };
+          return { ok: true as const, status: 'completed' as const, observations: [observation()] };
+        },
+      },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(result.type).toBe('review');
+    if (result.type !== 'review') return;
+    const review = readVideoReviewSession(result.reviewId);
+    expect(review?.draft.coverage.failed).toEqual([[510, 608]]);
+    expect(review?.failedClips).toEqual([
+      { start: 510, end: 608, reasonJa: 'Gemini 側で解析が失敗しました' },
+    ]);
+    expect(JSON.stringify(review).includes('clip-4-handle')).toBe(false);
     clearVideoReviewSession();
   });
 });

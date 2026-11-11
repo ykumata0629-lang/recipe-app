@@ -72,4 +72,19 @@ describe('VideoDraftReview draft identity', () => {
     await fireEvent.press(confirm);
     expect(onConfirm).not.toHaveBeenCalled();
   });
+
+  it('appends the Japanese reason to a failed coverage range', async () => {
+    const draft = draftWith('塩');
+    draft.coverage = { processed: [[0, 510]], failed: [[510, 608]], unprocessed: [], complete: false };
+    await render(
+      <VideoDraftReview
+        draft={draft}
+        nowMs={() => NOW}
+        onConfirm={jest.fn()}
+        onCancel={jest.fn()}
+        failedClips={[{ start: 510, end: 608, reasonJa: 'Gemini 側で解析が失敗しました' }]}
+      />,
+    );
+    expect(screen.getByText('失敗 8:30–10:08（Gemini 側で解析が失敗しました）')).toBeTruthy();
+  });
 });

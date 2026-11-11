@@ -345,6 +345,7 @@ describe('import video resume', () => {
       await screen.findByText(/今日の解析回数の上限に達したため、区間 3〜4 は解析を始められませんでした/),
     ).toBeTruthy();
     expect(screen.getByText(/完了 0・解析中 2・失敗 1・未開始 1/)).toBeTruthy();
+    expect(screen.getByText(/区間 3（0:40〜1:00）：失敗（今日の解析回数の上限に達しました）/)).toBeTruthy();
     expect(startMock).toHaveBeenCalledTimes(3);
     void running;
   });

@@ -814,7 +814,7 @@ describe('extractor HTTP handler', () => {
     enable();
     delete process.env.YOUTUBE_API_KEY;
     delete process.env.RECIPE_GEMINI_API_KEY;
-    const info = jest.spyOn(console, 'info').mockImplementation(() => undefined);
+    const info = jest.spyOn(console, 'log').mockImplementation(() => undefined);
     const handle = 'opaque-handle-do-not-log';
     const headers = authHeaders();
     const planned = await request({
@@ -856,7 +856,19 @@ describe('extractor HTTP handler', () => {
     });
     expect(polled.status).toBe(400);
 
-    const allowed = new Set(['event', 'videoId', 'start', 'end', 'status', 'error', 'durationMs']);
+    const allowed = new Set([
+      'event',
+      'videoId',
+      'start',
+      'end',
+      'status',
+      'error',
+      'durationMs',
+      'outcome',
+      'errorCode',
+      'detail',
+      'observations',
+    ]);
     const lines = info.mock.calls
       .map((args) => args.map((part) => (typeof part === 'string' ? part : '')).join(''))
       .filter((line) => line.startsWith('{') && line.includes('"event":"video_'));
@@ -892,5 +904,106 @@ describe('extractor HTTP handler', () => {
     expect(planLog != null && !('error' in planLog)).toBe(true);
     expect(startLog).toMatchObject({ status: 503, error: 'gemini_not_configured', start: 0, end: 30 });
     expect(statusLog).toMatchObject({ status: 400, error: 'invalid_handle', start: 0, end: 30 });
+  });
+
+  it('logs outcome, errorCode, and detail for a failed poll and never the message or ids', async () => {
+    enable();
+    process.env.RECIPE_GEMINI_API_KEY = 'test-gemini-key';
+    const lines: string[] = [];
+    jest.spyOn(console, 'log').mockImplementation((message?: unknown) => {
+      if (typeof message === 'string') lines.push(message);
+    });
+    const interactionId = 'v1_SECRET_INTERACTION';
+    const secretMessage = 'end_offset past duration https://leak.example/secret';
+    const fetchMock = jest.spyOn(global, 'fetch').mockImplementation(async () =>
+      geminiJson(200, {
+        id: interactionId,
+        status: 'failed',
+        error: { code: 400, status: 'INVALID_ARGUMENT', message: secretMessage },
+      }),
+    );
+    const handle = issueHandle({
+      token: TOKEN,
+      videoId: 'dQw4w9WgXcQ',
+      start: 510,
+      end: 608,
+      interactionId: 'interactionOk1',
+      apiKey: 'test-gemini-key',
+      issuedAtMs: Date.now(),
+    });
+    if (!handle) throw new Error('handle');
+    const failed = await request({
+      port,
+      method: 'GET',
+      path: `/video-analyze/status?handle=${encodeURIComponent(handle)}&start=510&end=608`,
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(failed.status).toBe(200);
+    expect(JSON.parse(failed.body)).toEqual({
+      ok: true,
+      status: 'failed',
+      errorCode: 'gemini_failed',
+      errorDetail: '400_INVALID_ARGUMENT',
+    });
+    expect(failed.body.includes(secretMessage)).toBe(false);
+    expect(failed.body.includes(interactionId)).toBe(false);
+    expect(failed.body.includes(handle)).toBe(false);
+    expect(failed.body.includes('interactionOk1')).toBe(false);
+
+    fetchMock.mockImplementation(async () =>
+      geminiJson(200, {
+        id: interactionId,
+        status: 'completed',
+        model_output: {
+          observations: [
+            {
+              kind: 'step',
+              name: null,
+              amountText: null,
+              group: null,
+              text: '切る',
+              timeSec: 1,
+              evidence: 'audio',
+              provenance: 'in_process',
+            },
+          ],
+        },
+      }),
+    );
+    const done = await request({
+      port,
+      method: 'GET',
+      path: `/video-analyze/status?handle=${encodeURIComponent(handle)}&start=510&end=608`,
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(done.status).toBe(200);
+
+    const parsed = lines
+      .filter((line) => line.startsWith('{') && line.includes('"event":"video_status"'))
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const failedLog = parsed.find((row) => row.outcome === 'failed');
+    const doneLog = parsed.find((row) => row.outcome === 'completed');
+    expect(failedLog).toMatchObject({
+      event: 'video_status',
+      status: 200,
+      outcome: 'failed',
+      errorCode: 'gemini_failed',
+      error: 'gemini_failed',
+      detail: '400_INVALID_ARGUMENT',
+      videoId: 'dQw4w9WgXcQ',
+      start: 510,
+      end: 608,
+    });
+    expect(failedLog).not.toHaveProperty('observations');
+    expect(doneLog).toMatchObject({ event: 'video_status', status: 200, outcome: 'completed', observations: 1 });
+    const joined = lines.join('\n');
+    expect(joined.includes(handle)).toBe(false);
+    expect(joined.includes(interactionId)).toBe(false);
+    expect(joined.includes('interactionOk1')).toBe(false);
+    expect(joined.includes('test-gemini-key')).toBe(false);
+    expect(joined.includes(secretMessage)).toBe(false);
+    expect(joined.includes('https://')).toBe(false);
+    expect(joined.includes(TOKEN)).toBe(false);
+    fetchMock.mockRestore();
   });
 });

@@ -16,6 +16,7 @@ import {
   isClipSpan,
   isElevenCharVideoId,
   parsePublicVideoId,
+  isGeminiErrorDetail,
   planClips,
   pollClip,
   startClip,
@@ -55,7 +56,32 @@ function failureCode(body: unknown): string | null {
   return null;
 }
 
-/** Allowlisted fields only. Never pass a handle, token, URL, body, or model text. */
+const VIDEO_OUTCOMES = new Set(['in_progress', 'completed', 'failed', 'cancelled']);
+
+function outcomeFields(httpStatus: number, body: unknown): {
+  outcome?: string;
+  errorCode?: string;
+  detail?: string;
+  observations?: number;
+} {
+  if (httpStatus !== 200 || !body || typeof body !== 'object') return {};
+  const record = body as Record<string, unknown>;
+  if (record.ok !== true) return {};
+  const extra: { outcome?: string; errorCode?: string; detail?: string; observations?: number } = {};
+  if (typeof record.status === 'string' && VIDEO_OUTCOMES.has(record.status)) extra.outcome = record.status;
+  if (typeof record.errorCode === 'string' && /^[a-z0-9_]+$/.test(record.errorCode)) extra.errorCode = record.errorCode;
+  if (typeof record.errorDetail === 'string' && isGeminiErrorDetail(record.errorDetail)) extra.detail = record.errorDetail;
+  if (extra.outcome === 'completed' && Array.isArray(record.observations)) {
+    extra.observations = record.observations.length;
+  }
+  return extra;
+}
+
+/**
+ * Allowlisted fields only. Never pass a handle, token, interaction id, API key, URL, or query.
+ * Vercel Hobby runtime logs keep about 1 hour, so a missing line may already have aged out.
+ * stdout (console.log) is what those logs retain; console.info was not showing up.
+ */
 function logVideoAnalyze(fields: {
   event: VideoLogEvent;
   videoId?: string | null;
@@ -64,6 +90,10 @@ function logVideoAnalyze(fields: {
   status: number;
   error?: string | null;
   durationMs: number;
+  outcome?: string | null;
+  errorCode?: string | null;
+  detail?: string | null;
+  observations?: number | null;
 }): void {
   const line: Record<string, string | number> = {
     event: fields.event,
@@ -75,10 +105,18 @@ function logVideoAnalyze(fields: {
   if (typeof fields.start === 'number' && Number.isFinite(fields.start)) line.start = fields.start;
   if (typeof fields.end === 'number' && Number.isFinite(fields.end)) line.end = fields.end;
   if (typeof fields.error === 'string' && /^[a-z0-9_]+$/.test(fields.error)) line.error = fields.error;
+  if (fields.outcome && VIDEO_OUTCOMES.has(fields.outcome)) line.outcome = fields.outcome;
+  if (typeof fields.errorCode === 'string' && /^[a-z0-9_]+$/.test(fields.errorCode)) {
+    line.errorCode = fields.errorCode;
+  }
+  if (typeof fields.detail === 'string' && isGeminiErrorDetail(fields.detail)) line.detail = fields.detail;
+  if (typeof fields.observations === 'number' && Number.isInteger(fields.observations) && fields.observations >= 0) {
+    line.observations = fields.observations;
+  }
   if (Number.isFinite(fields.durationMs) && fields.durationMs >= 0) {
     line.durationMs = Math.round(fields.durationMs);
   }
-  console.info(JSON.stringify(line));
+  console.log(JSON.stringify(line));
 }
 
 function replyVideo(
@@ -93,7 +131,7 @@ function replyVideo(
     end?: number | null;
   },
 ): void {
-  send(res, httpStatus, body);
+  const extra = outcomeFields(httpStatus, body);
   logVideoAnalyze({
     event: meta.event,
     videoId: meta.videoId,
@@ -102,7 +140,12 @@ function replyVideo(
     status: httpStatus,
     error: failureCode(body),
     durationMs: Date.now() - meta.startedAt,
+    outcome: extra.outcome,
+    errorCode: extra.errorCode,
+    detail: extra.detail,
+    observations: extra.observations,
   });
+  send(res, httpStatus, body);
 }
 
 function logCode(event: string): void {
@@ -438,7 +481,13 @@ async function handleVideoStatus(req: IncomingMessage, res: ServerResponse, hash
     return;
   }
   if (polled.status === 'failed') {
-    reply(200, { ok: true, status: polled.status, errorCode: polled.errorCode });
+    const errorDetail = polled.detail && isGeminiErrorDetail(polled.detail) ? polled.detail : undefined;
+    reply(200, {
+      ok: true,
+      status: polled.status,
+      errorCode: polled.errorCode,
+      ...(errorDetail ? { errorDetail } : {}),
+    });
     return;
   }
   reply(200, { ok: true, status: polled.status });

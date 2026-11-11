@@ -26,6 +26,11 @@ export type VideoAnalyzeClipSession = {
   end: number;
   handle: string | null;
   status: VideoClipSessionStatus;
+  /**
+   * Short allowlisted failure code. Present only for failed or cancelled clips.
+   * Not a message, handle, or model text.
+   */
+  reason?: string;
 };
 
 /**
@@ -80,12 +85,60 @@ function handleKey(index: number): string {
   return `${STORAGE_KEY}_h_${index}`;
 }
 
+/**
+ * Codes a failed clip may keep. Anything else is dropped so a response
+ * body cannot land in SecureStore. `unknown` is the fallback the runner stores.
+ */
+const CLIP_REASON_CODES = new Set<string>([
+  'gemini_failed',
+  'quota_exhausted',
+  'cancelled',
+  'timeout',
+  'invalid_handle',
+  'expired_handle',
+  'invalid_clip',
+  'invalid_interaction',
+  'rate_limited',
+  'gemini_error',
+  'extractor_unreachable',
+  'extractor_bad_response',
+  'extractor_not_configured',
+  'unauthorized',
+  'not_configured',
+  'gemini_not_configured',
+  'consent_required',
+  'invalid_duration',
+  'invalid_json',
+  'invalid_url',
+  'youtube_not_configured',
+  'youtube_not_found',
+  'youtube_api_error',
+  'youtube_unsupported',
+  'youtube_consent_required',
+  'internal_error',
+  'unknown',
+]);
+
+/** Allowlisted code, or `unknown` when the input is missing or not on the list. */
+export function clipReasonCode(code: string | undefined): string {
+  if (code && CLIP_REASON_CODES.has(code)) return code;
+  return 'unknown';
+}
+
+function storedReason(clip: VideoAnalyzeClipSession): string | undefined {
+  if (clip.status !== 'failed' && clip.status !== 'cancelled') return undefined;
+  if (clip.reason && CLIP_REASON_CODES.has(clip.reason)) return clip.reason;
+  return undefined;
+}
+
 function copyClip(clip: VideoAnalyzeClipSession): VideoAnalyzeClipSession {
+  const reason = storedReason(clip);
   return {
     start: clip.start,
     end: clip.end,
     handle: clip.handle,
     status: clip.status,
+    ...(reason ? { reason } : {}),
   };
 }
 
@@ -162,11 +215,32 @@ function compactRecord(session: VideoAnalyzeSession, handlesInline: boolean): Re
     ...(session.durationSec !== undefined ? { durationSec: session.durationSec } : {}),
     ...(session.warning ? { warning: session.warning } : {}),
     clips: session.clips.map((clip, index) => {
+      const reason = storedReason(clip);
       if (handlesInline) {
-        return { start: clip.start, end: clip.end, handle: clip.handle, status: clip.status };
+        return {
+          start: clip.start,
+          end: clip.end,
+          handle: clip.handle,
+          status: clip.status,
+          ...(reason ? { reason } : {}),
+        };
       }
-      if (clip.handle) return { start: clip.start, end: clip.end, status: clip.status, slot: index };
-      return { start: clip.start, end: clip.end, handle: null, status: clip.status };
+      if (clip.handle) {
+        return {
+          start: clip.start,
+          end: clip.end,
+          status: clip.status,
+          slot: index,
+          ...(reason ? { reason } : {}),
+        };
+      }
+      return {
+        start: clip.start,
+        end: clip.end,
+        handle: null,
+        status: clip.status,
+        ...(reason ? { reason } : {}),
+      };
     }),
   };
 }
@@ -353,11 +427,19 @@ function parseStoredSession(raw: string, handles: ReadonlyMap<number, string> = 
     } else {
       return null;
     }
+    const status = clip.status as VideoClipSessionStatus;
+    const reason =
+      (status === 'failed' || status === 'cancelled') &&
+      typeof clip.reason === 'string' &&
+      CLIP_REASON_CODES.has(clip.reason)
+        ? clip.reason
+        : undefined;
     clips.push({
       start: clip.start,
       end: clip.end,
       handle,
-      status: clip.status as VideoClipSessionStatus,
+      status,
+      ...(reason ? { reason } : {}),
     });
   }
   const session: VideoAnalyzeSession = {
