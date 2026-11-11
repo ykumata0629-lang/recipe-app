@@ -34,8 +34,12 @@ import {
   type ImportOutcome,
 } from '@/src/lib/importFlow';
 import { requestVideoPlan, requestVideoStart, requestVideoStatus } from '@/src/lib/videoAnalyzeClient';
-import { descriptionLinesFromDraft, shouldOfferVideoAnalysis } from '@/src/lib/videoAnalyzeFlow';
-import { VIDEO_ANALYZE_FOREGROUND_HINT, waitForClipPoll } from '@/src/lib/videoAnalyzePollWait';
+import {
+  descriptionLinesFromDraft,
+  formatVideoAnalyzeProgress,
+  shouldOfferVideoAnalysis,
+} from '@/src/lib/videoAnalyzeFlow';
+import { VIDEO_ANALYZE_RESUME_HINT, VIDEO_ANALYZE_SERVER_HINT, waitForClipPoll } from '@/src/lib/videoAnalyzePollWait';
 import {
   registerVideoAnalysisListener,
   startVideoAnalysis,
@@ -49,7 +53,6 @@ import {
   readVideoAnalyzeSession,
   subscribeVideoAnalyzePersistNotice,
   type VideoAnalyzeSession,
-  type VideoClipSessionStatus,
 } from '@/src/lib/videoAnalyzeSession';
 import type { ExtractedDraft } from '@/src/shared/extract/types';
 
@@ -57,27 +60,10 @@ function firstParam(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
-const STATUS_JA: Record<VideoClipSessionStatus, string> = {
-  unpolled: '未開始',
-  in_progress: '解析中',
-  completed: '完了',
-  failed: '失敗',
-  cancelled: '中止',
-};
-
 const ANALYSIS_ALREADY_RUNNING = '別の動画解析が進行中です。終わってから始めてください。';
 
 function formatProgress(session: VideoAnalyzeSession): string {
-  const n = Math.max(session.clips.length, 1);
-  const active = session.clips.findIndex((clip) => clip.status === 'in_progress' || clip.status === 'unpolled');
-  const index = active >= 0 ? active : Math.max(session.clips.length - 1, 0);
-  const clip = session.clips[index];
-  const state = clip ? STATUS_JA[clip.status] : '';
-  const lines = [`区間 ${index + 1}/${n}・${state}`];
-  if (session.warning === 'duration_unknown') {
-    lines.push('長さが不明なため先頭3分だけを解析します');
-  }
-  return lines.join('\n');
+  return formatVideoAnalyzeProgress(session);
 }
 
 function descriptionForSession(draft: ExtractedDraft | null): VideoAnalyzeSession['description'] {
@@ -455,7 +441,7 @@ export default function ImportScreen() {
         </Pressable>
 
         {offerAnalysis || canResume || analysisRunning || progress ? (
-          <Text style={styles.hint}>{VIDEO_ANALYZE_FOREGROUND_HINT}</Text>
+          <Text style={styles.hint}>{VIDEO_ANALYZE_SERVER_HINT}</Text>
         ) : null}
 
         {offerAnalysis ? (
@@ -474,13 +460,16 @@ export default function ImportScreen() {
         ) : null}
 
         {canResume && !analysisRunning ? (
-          <Pressable
-            style={[styles.secondary, busy && styles.disabled]}
-            disabled={busy}
-            onPress={() => void resumeAnalysis()}
-          >
-            <Text style={styles.secondaryText}>中断した解析を続ける</Text>
-          </Pressable>
+          <>
+            <Pressable
+              style={[styles.secondary, busy && styles.disabled]}
+              disabled={busy}
+              onPress={() => void resumeAnalysis()}
+            >
+              <Text style={styles.secondaryText}>中断した解析を続ける</Text>
+            </Pressable>
+            <Text style={styles.hint}>{VIDEO_ANALYZE_RESUME_HINT}</Text>
+          </>
         ) : null}
 
         {progress ? <Text style={styles.notice}>{progress}</Text> : null}

@@ -1,17 +1,29 @@
 import type { ExtractedDraft } from '@/src/shared/extract/types';
 import { reconcileDraft } from '@/src/shared/reconcile/reconcile';
 
+import { secureDelete, secureGet, secureSet } from '@/src/lib/secureStore';
+
+import type { VideoStartResult, VideoStatusResult } from './videoAnalyzeClient';
 import {
   buildReconcileInput,
   coverageFromClipResults,
   descriptionLinesFromDraft,
-  runClipsSequentially,
+  formatVideoAnalyzeProgress,
+  runClips,
+  STATUS_SPACING_MS,
   shouldOfferVideoAnalysis,
   VideoPollStoppedError,
 } from './videoAnalyzeFlow';
 import { waitUntilPollOrForeground, type PollActivity } from './videoAnalyzePollWait';
-import { putVideoAnalyzeSession, type VideoAnalyzeSession } from './videoAnalyzeSession';
-import type { VideoStartResult, VideoStatusResult } from './videoAnalyzeClient';
+import {
+  clearVideoAnalyzeSession,
+  flushVideoAnalyzeSessionStore,
+  forgetVideoAnalyzeSessionMemoryForTests,
+  hydrateVideoAnalyzeSession,
+  putVideoAnalyzeSession,
+  readVideoAnalyzeSession,
+  type VideoAnalyzeSession,
+} from './videoAnalyzeSession';
 
 jest.mock('@/src/lib/secureStore', () => ({
   secureGet: jest.fn(async () => null),
@@ -84,8 +96,8 @@ describe('videoAnalyzeFlow helpers', () => {
   });
 });
 
-describe('runClipsSequentially', () => {
-  it('starts clips one at a time, resumes from a known id, and records a failed clip', async () => {
+describe('runClips', () => {
+  it('starts every clip before polling, resumes from a known id, and records a failed start', async () => {
     const calls: string[] = [];
     let now = 1_000;
     const client = {
@@ -131,7 +143,7 @@ describe('runClipsSequentially', () => {
       ],
     };
     const saved: VideoAnalyzeSession[] = [];
-    const first = await runClipsSequentially({
+    const first = await runClips({
       session: initial,
       allowStart: true,
       token: 'device-token',
@@ -149,7 +161,7 @@ describe('runClipsSequentially', () => {
       giveUpMs: 60_000,
     });
 
-    expect(calls).toEqual(['start:0', 'status:id.0.ok', 'status:id.0.ok', 'start:20']);
+    expect(calls).toEqual(['start:0', 'start:20', 'status:id.0.ok', 'status:id.0.ok']);
     expect(saved[0]?.clips[0]?.handle).toBe('id.0.ok');
     expect(JSON.stringify(saved).includes('切る')).toBe(false);
     expect(first.clips[0]?.status).toBe('completed');
@@ -159,7 +171,7 @@ describe('runClipsSequentially', () => {
     expect(first.session.clips[1]?.handle).toBeNull();
 
     const resumeCalls: string[] = [];
-    const resumed = await runClipsSequentially({
+    const resumed = await runClips({
       session: {
         ...first.session,
         clips: [
@@ -238,7 +250,7 @@ describe('runClipsSequentially', () => {
       for (let i = 0; i < 30; i += 1) await Promise.resolve();
     };
     let polls = 0;
-    const run = runClipsSequentially({
+    const run = runClips({
       session: {
         videoId: 'dQw4w9WgXcQ',
         sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
@@ -275,6 +287,7 @@ describe('runClipsSequentially', () => {
       sleep,
       onSession: () => undefined,
       pollIntervalMs: 8000,
+      statusSpacingMs: 0,
       giveUpMs: 60_000,
     });
 
@@ -299,7 +312,7 @@ describe('runClipsSequentially', () => {
 
   it('does not start or poll clips that already failed or were cancelled', async () => {
     const calls: string[] = [];
-    const result = await runClipsSequentially({
+    const result = await runClips({
       session: {
         videoId: 'dQw4w9WgXcQ',
         sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
@@ -373,7 +386,7 @@ describe('runClipsSequentially', () => {
         end: 60,
       }));
       const requestVideoStatus = jest.fn(completedStatus);
-      const result = await runClipsSequentially({
+      const result = await runClips({
         session: {
           ...base,
           clips: [
@@ -405,7 +418,7 @@ describe('runClipsSequentially', () => {
           message: '取得に失敗しました',
         }));
         const sleep = jest.fn(async () => undefined);
-        const result = await runClipsSequentially({
+        const result = await runClips({
           session: { ...base, clips: [{ start: 0, end: 30, handle: 'stale-handle', status: 'in_progress' }] },
           token: 'device-token',
           youtubeConsent: true,
@@ -425,7 +438,7 @@ describe('runClipsSequentially', () => {
 
     it('stops on a rejected token and keeps the handle for a later resume', async () => {
       const seen: VideoAnalyzeSession[] = [];
-      const run = runClipsSequentially({
+      const run = runClips({
         session: { ...base, clips: [{ start: 0, end: 30, handle: 'kept-handle', status: 'in_progress' }] },
         token: 'wrong-token',
         youtubeConsent: true,
@@ -452,7 +465,7 @@ describe('runClipsSequentially', () => {
 
     it('waits for the session write with the new handle before the first poll', async () => {
       const order: string[] = [];
-      await runClipsSequentially({
+      await runClips({
         session: { ...base, clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] },
         allowStart: true,
         token: 'device-token',
@@ -483,7 +496,7 @@ describe('runClipsSequentially', () => {
 
     it('does not start a clip when allowStart is omitted', async () => {
       const requestVideoStart = jest.fn();
-      const result = await runClipsSequentially({
+      const result = await runClips({
         session: { ...base, clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] },
         token: 'device-token',
         youtubeConsent: true,
@@ -504,7 +517,7 @@ describe('runClipsSequentially', () => {
         message: '無料枠の上限に達しました',
       }));
       await expect(
-        runClipsSequentially({
+        runClips({
           session: { ...base, clips: [{ start: 0, end: 30, handle: 'quota-handle', status: 'in_progress' }] },
           token: 'device-token',
           youtubeConsent: true,
@@ -528,5 +541,576 @@ describe('runClipsSequentially', () => {
       );
       expect(coverage).toEqual({ processed: [[0, 30]], failed: [], durationSec: 60 });
     });
+  });
+
+  function fourClips(): VideoAnalyzeSession {
+    return {
+      videoId: 'dQw4w9WgXcQ',
+      sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      createdAtIso: '2026-06-01T00:00:00.000Z',
+      durationSec: 80,
+      clips: [0, 20, 40, 60].map((start) => ({
+        start,
+        end: start + 20,
+        handle: null,
+        status: 'unpolled' as const,
+      })),
+    };
+  }
+
+  function step(text: string, absSec: number) {
+    return {
+      kind: 'step' as const,
+      text,
+      amountText: null,
+      group: null,
+      absSec,
+      evidence: 'audio' as const,
+      clipId: 'clip',
+      provenance: 'in_process' as const,
+    };
+  }
+
+  it('stores each handle before the next start, and polls only after every start', async () => {
+    const events: string[] = [];
+    let releasePersist: (() => void) | null = null;
+    const run = runClips({
+      session: fourClips(),
+      allowStart: true,
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: {
+        requestVideoStart: async (input) => {
+          events.push(`start:${input.start}`);
+          return {
+            ok: true,
+            handle: `h.${input.start}`,
+            videoId: 'dQw4w9WgXcQ',
+            start: input.start,
+            end: input.end,
+          };
+        },
+        requestVideoStatus: async (input) => {
+          events.push(`status:${input.handle}`);
+          return { ok: true, status: 'completed', observations: [] };
+        },
+      },
+      nowMs: () => 0,
+      sleep: async () => undefined,
+      statusSpacingMs: 0,
+      onSession: async (session) => {
+        const handles = session.clips.filter((clip) => clip.handle);
+        const onlyFresh = handles.length > 0 && handles.every((clip) => clip.status === 'unpolled');
+        if (!onlyFresh) return;
+        const label = session.clips.map((clip) => clip.handle ?? '-').join(',');
+        events.push(`wait:${label}`);
+        await new Promise<void>((resolve) => {
+          releasePersist = () => {
+            events.push(`stored:${label}`);
+            resolve();
+          };
+        });
+      },
+    });
+
+    for (let nth = 1; nth <= 4; nth += 1) {
+      for (let i = 0; i < 40 && !releasePersist; i += 1) await Promise.resolve();
+      expect(events.filter((item) => item.startsWith('status:'))).toEqual([]);
+      expect(events.filter((item) => item.startsWith('start:'))).toHaveLength(nth);
+      const release = releasePersist;
+      expect(release).toEqual(expect.any(Function));
+      releasePersist = null;
+      release?.();
+      for (let i = 0; i < 40; i += 1) await Promise.resolve();
+    }
+
+    await run;
+    expect(events).toEqual([
+      'start:0',
+      'wait:h.0,-,-,-',
+      'stored:h.0,-,-,-',
+      'start:20',
+      'wait:h.0,h.20,-,-',
+      'stored:h.0,h.20,-,-',
+      'start:40',
+      'wait:h.0,h.20,h.40,-',
+      'stored:h.0,h.20,h.40,-',
+      'start:60',
+      'wait:h.0,h.20,h.40,h.60',
+      'stored:h.0,h.20,h.40,h.60',
+      'status:h.0',
+      'status:h.20',
+      'status:h.40',
+      'status:h.60',
+    ]);
+  });
+
+  it.each([
+    [
+      'rate_limited',
+      '今日の解析回数の上限に達したため、区間 3〜4 は解析を始められませんでした。始められた区間だけで下書きを作ります。',
+    ],
+    [
+      'quota_exhausted',
+      'Gemini の無料枠の上限に達したため、区間 3〜4 は解析を始められませんでした。始められた区間だけで下書きを作ります。',
+    ],
+    ['unauthorized', '区間 3〜4 は解析を始められませんでした。始められた区間だけで下書きを作ります。'],
+  ] as const)(
+    'stops later starts on %s, polls handles already opened, and leaves the tail unprocessed',
+    async (code, notice) => {
+      const starts: number[] = [];
+      const statuses: string[] = [];
+      let noticeBeforePoll = '';
+      const result = await runClips({
+        session: fourClips(),
+        allowStart: true,
+        token: 'device-token',
+        youtubeConsent: true,
+        geminiConsent: true,
+        client: {
+          requestVideoStart: async (input) => {
+            starts.push(input.start);
+            if (input.start === 40) return { ok: false, code, message: '開始できません' };
+            return {
+              ok: true,
+              handle: `h.${input.start}`,
+              videoId: 'dQw4w9WgXcQ',
+              start: input.start,
+              end: input.end,
+            };
+          },
+          requestVideoStatus: async (input) => {
+            statuses.push(input.handle);
+            return { ok: true, status: 'completed', observations: [step('切る', input.start + 1)] };
+          },
+        },
+        nowMs: () => 0,
+        sleep: async () => undefined,
+        statusSpacingMs: 0,
+        onSession: (session) => {
+          if (!noticeBeforePoll && session.notice) noticeBeforePoll = session.notice;
+        },
+      });
+      expect(starts).toEqual([0, 20, 40]);
+      expect(statuses).toEqual(['h.0', 'h.20']);
+      expect(result.clips.map((clip) => clip.status)).toEqual([
+        'completed',
+        'completed',
+        'start_failed',
+        'not_started',
+      ]);
+      expect(result.clips[2]).toMatchObject({ errorCode: code, handle: null, observations: [] });
+      expect(result.session.clips[2]).toEqual({ start: 40, end: 60, handle: null, status: 'failed' });
+      expect(result.session.clips[3]).toEqual({ start: 60, end: 80, handle: null, status: 'unpolled' });
+      expect(result.notice).toBe(notice);
+      expect(noticeBeforePoll).toBe(notice);
+      expect(JSON.stringify(result.session).includes('切る')).toBe(false);
+      const coverage = coverageFromClipResults(result.clips, 80);
+      expect(coverage).toEqual({
+        processed: [
+          [0, 20],
+          [20, 40],
+        ],
+        failed: [],
+        durationSec: 80,
+      });
+      const draft = reconcileDraft(
+        buildReconcileInput({
+          observations: result.clips.flatMap((clip) => clip.observations),
+          coverage,
+          videoMeta: { retrievedAt: '2026-06-01T00:00:00.000Z', expiresAt: null },
+        }),
+      );
+      expect(draft.coverage.unprocessed).toEqual([[40, 80]]);
+    },
+  );
+
+  it('names a single clip when only that start fails', async () => {
+    const starts: number[] = [];
+    const result = await runClips({
+      session: fourClips(),
+      allowStart: true,
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: {
+        requestVideoStart: async (input) => {
+          starts.push(input.start);
+          if (input.start === 60) return { ok: false, code: 'timeout', message: '取得がタイムアウトしました' };
+          return { ok: true, handle: `h.${input.start}`, videoId: 'dQw4w9WgXcQ', start: input.start, end: input.end };
+        },
+        requestVideoStatus: async () => ({ ok: true, status: 'completed', observations: [] }),
+      },
+      nowMs: () => 0,
+      sleep: async () => undefined,
+      statusSpacingMs: 0,
+      onSession: () => undefined,
+    });
+    expect(starts).toEqual([0, 20, 40, 60]);
+    expect(result.notice).toBe(
+      '区間 4 は解析を始められませんでした。始められた区間だけで下書きを作ります。',
+    );
+    expect(result.clips.map((clip) => clip.status)).toEqual(['completed', 'completed', 'completed', 'start_failed']);
+  });
+
+  it('resume polls stored handles and never starts the clip that has none', async () => {
+    const requestVideoStart = jest.fn();
+    const polls: number[] = [];
+    const result = await runClips({
+      session: {
+        ...fourClips(),
+        clips: [
+          { start: 0, end: 20, handle: 'h.0', status: 'in_progress' },
+          { start: 20, end: 40, handle: 'h.20', status: 'unpolled' },
+          { start: 40, end: 60, handle: 'h.40', status: 'completed' },
+          { start: 60, end: 80, handle: null, status: 'unpolled' },
+        ],
+      },
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: {
+        requestVideoStart,
+        requestVideoStatus: async (input) => {
+          polls.push(input.start);
+          return { ok: true, status: 'completed', observations: [step('再取得', input.start)] };
+        },
+      },
+      nowMs: () => 0,
+      sleep: async () => undefined,
+      onSession: () => undefined,
+    });
+    expect(requestVideoStart).not.toHaveBeenCalled();
+    expect(polls).toEqual([0, 20, 40]);
+    expect(result.clips.map((clip) => clip.status)).toEqual(['completed', 'completed', 'completed', 'not_started']);
+    expect(result.session.clips[3]).toEqual({ start: 60, end: 80, handle: null, status: 'unpolled' });
+  });
+
+  it('ends a backgrounded poll wait on foreground and then polls every pending handle', async () => {
+    let listener: ((next: PollActivity) => void) | null = null;
+    const sleep = (ms: number) =>
+      waitUntilPollOrForeground(ms, {
+        subscribeActivity(next) {
+          listener = next;
+          return () => {
+            if (listener === next) listener = null;
+          };
+        },
+        schedule(callback) {
+          return () => {
+            void callback;
+          };
+        },
+      });
+    const polls: number[] = [];
+    const requestVideoStart = jest.fn();
+    const run = runClips({
+      session: {
+        ...fourClips(),
+        clips: [
+          { start: 0, end: 20, handle: 'h.0', status: 'in_progress' },
+          { start: 20, end: 40, handle: 'h.20', status: 'in_progress' },
+          { start: 40, end: 60, handle: 'h.40', status: 'unpolled' },
+        ],
+      },
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: {
+        requestVideoStart,
+        requestVideoStatus: async (input) => {
+          polls.push(input.start);
+          if (polls.filter((start) => start === input.start).length === 1) {
+            return { ok: true, status: 'in_progress' };
+          }
+          return { ok: true, status: 'completed', observations: [] };
+        },
+      },
+      nowMs: () => 0,
+      sleep,
+      onSession: () => undefined,
+      pollIntervalMs: 60_000,
+      statusSpacingMs: 60_000,
+      giveUpMs: 1_000_000,
+    });
+
+    for (let i = 0; i < 50 && polls.length < 3; i += 1) await Promise.resolve();
+    expect(polls).toEqual([0, 20, 40]);
+    for (let i = 0; i < 30; i += 1) await Promise.resolve();
+    expect(polls).toHaveLength(3);
+    listener?.('background');
+    await Promise.resolve();
+    expect(polls).toHaveLength(3);
+    listener?.('active');
+    for (let i = 0; i < 50 && polls.length < 6; i += 1) await Promise.resolve();
+    expect(polls).toEqual([0, 20, 40, 0, 20, 40]);
+    expect(requestVideoStart).not.toHaveBeenCalled();
+    await run;
+  });
+
+  it('waits max(poll interval, pending count times spacing) between rounds', async () => {
+    const sleeps: number[] = [];
+    const sleep = async (ms: number) => {
+      sleeps.push(ms);
+    };
+    const pendingThenDone = (starts: number[]) => {
+      const seen = new Map<number, number>();
+      return async (input: { start: number }): Promise<VideoStatusResult> => {
+        const count = (seen.get(input.start) ?? 0) + 1;
+        seen.set(input.start, count);
+        if (count === 1 && starts.includes(input.start)) return { ok: true, status: 'in_progress' };
+        return { ok: true, status: 'completed', observations: [] };
+      };
+    };
+    const baseRun = {
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      nowMs: () => 0,
+      sleep,
+      onSession: () => undefined,
+      giveUpMs: 1_000_000,
+    };
+    const handled = (starts: number[]): VideoAnalyzeSession => ({
+      ...fourClips(),
+      clips: starts.map((start) => ({
+        start,
+        end: start + 20,
+        handle: `h.${start}`,
+        status: 'in_progress' as const,
+      })),
+    });
+
+    await runClips({
+      ...baseRun,
+      session: handled([0, 20, 40]),
+      client: { requestVideoStart: jest.fn(), requestVideoStatus: pendingThenDone([0, 20, 40]) },
+      pollIntervalMs: 8_000,
+      statusSpacingMs: 20_000,
+    });
+    expect(STATUS_SPACING_MS).toBe(20_000);
+    expect(sleeps).toEqual([60_000]);
+
+    sleeps.length = 0;
+    await runClips({
+      ...baseRun,
+      session: handled([0]),
+      client: { requestVideoStart: jest.fn(), requestVideoStatus: pendingThenDone([0]) },
+      pollIntervalMs: 8_000,
+      statusSpacingMs: 20_000,
+    });
+    expect(sleeps).toEqual([20_000]);
+
+    sleeps.length = 0;
+    await runClips({
+      ...baseRun,
+      session: handled([0]),
+      client: { requestVideoStart: jest.fn(), requestVideoStatus: pendingThenDone([0]) },
+      pollIntervalMs: 30_000,
+      statusSpacingMs: 20_000,
+    });
+    expect(sleeps).toEqual([30_000]);
+
+    sleeps.length = 0;
+    await runClips({
+      ...baseRun,
+      session: handled([0]),
+      client: { requestVideoStart: jest.fn(), requestVideoStatus: pendingThenDone([]) },
+      pollIntervalMs: 8_000,
+      statusSpacingMs: 20_000,
+    });
+    expect(sleeps).toEqual([]);
+  });
+
+  it('keeps clip order when a later clip finishes first, and times out the one still open', async () => {
+    let now = 0;
+    const result = await runClips({
+      session: {
+        ...fourClips(),
+        clips: [
+          { start: 0, end: 20, handle: 'slow', status: 'in_progress' },
+          { start: 20, end: 40, handle: 'fast', status: 'in_progress' },
+        ],
+      },
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: async (input) => {
+          if (input.handle === 'fast') {
+            return { ok: true, status: 'completed', observations: [step('先', 21)] };
+          }
+          return { ok: true, status: 'in_progress' };
+        },
+      },
+      nowMs: () => now,
+      sleep: async () => {
+        now = 1_000;
+      },
+      pollIntervalMs: 50,
+      statusSpacingMs: 0,
+      giveUpMs: 1_000,
+      onSession: () => undefined,
+    });
+    expect(result.clips.map((clip) => clip.status)).toEqual(['timeout', 'completed']);
+    expect(result.clips[0]).toMatchObject({ errorCode: 'timeout', observations: [] });
+    expect(result.clips[1]?.observations[0]?.text).toBe('先');
+    expect(result.session.clips[0]?.status).toBe('failed');
+    expect(result.session.clips[1]?.status).toBe('completed');
+  });
+
+  it('treats a rate_limited status as transient and polls again', async () => {
+    let polls = 0;
+    const result = await runClips({
+      session: {
+        ...fourClips(),
+        clips: [{ start: 0, end: 20, handle: 'open-handle', status: 'in_progress' }],
+      },
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: async () => {
+          polls += 1;
+          if (polls === 1) return { ok: false, code: 'rate_limited', message: 'リクエストが多すぎます' };
+          return { ok: true, status: 'completed', observations: [] };
+        },
+      },
+      nowMs: () => 0,
+      sleep: async () => undefined,
+      statusSpacingMs: 0,
+      pollIntervalMs: 10,
+      giveUpMs: 60_000,
+      onSession: () => undefined,
+    });
+    expect(polls).toBe(2);
+    expect(result.clips[0]?.status).toBe('completed');
+  });
+
+  it('round-trips polled handles through the session store and leaves the notice out of storage', async () => {
+    const store = new Map<string, string>();
+    const secureGetMock = jest.mocked(secureGet);
+    const secureSetMock = jest.mocked(secureSet);
+    const secureDeleteMock = jest.mocked(secureDelete);
+    const prevGet = secureGetMock.getMockImplementation();
+    const prevSet = secureSetMock.getMockImplementation();
+    const prevDelete = secureDeleteMock.getMockImplementation();
+    secureGetMock.mockImplementation(async (key: string) => store.get(key) ?? null);
+    secureSetMock.mockImplementation(async (key: string, value: string) => {
+      store.set(key, value);
+    });
+    secureDeleteMock.mockImplementation(async (key: string) => {
+      store.delete(key);
+    });
+    try {
+      clearVideoAnalyzeSession();
+      await flushVideoAnalyzeSessionStore();
+      const seen: VideoAnalyzeSession[] = [];
+      const seenCount = new Map<string, number>();
+      await runClips({
+        session: {
+          ...fourClips(),
+          createdAtIso: new Date().toISOString(),
+          clips: [
+            { start: 0, end: 20, handle: null, status: 'unpolled' },
+            { start: 20, end: 40, handle: null, status: 'unpolled' },
+          ],
+        },
+        allowStart: true,
+        token: 'device-token',
+        youtubeConsent: true,
+        geminiConsent: true,
+        client: {
+          requestVideoStart: async (input) => ({
+            ok: true,
+            handle: `h.${input.start}`,
+            videoId: 'dQw4w9WgXcQ',
+            start: input.start,
+            end: input.end,
+          }),
+          requestVideoStatus: async (input) => {
+            const count = (seenCount.get(input.handle) ?? 0) + 1;
+            seenCount.set(input.handle, count);
+            if (count === 1) return { ok: true, status: 'in_progress' };
+            return { ok: true, status: 'completed', observations: [step('切る', 1)] };
+          },
+        },
+        nowMs: () => 0,
+        sleep: async () => undefined,
+        statusSpacingMs: 0,
+        onSession: (session) => {
+          seen.push(session);
+          putVideoAnalyzeSession(session);
+        },
+      });
+      const during = seen.find((session) => session.clips.every((clip) => clip.status === 'in_progress' && clip.handle));
+      expect(during?.clips.map((clip) => clip.handle)).toEqual(['h.0', 'h.20']);
+      clearVideoAnalyzeSession();
+      await flushVideoAnalyzeSessionStore();
+      const withNotice: VideoAnalyzeSession = {
+        ...(during as VideoAnalyzeSession),
+        notice: '区間 3〜4 は解析を始められませんでした。始められた区間だけで下書きを作ります。',
+      };
+      putVideoAnalyzeSession(withNotice);
+      await flushVideoAnalyzeSessionStore();
+      expect(readVideoAnalyzeSession()?.notice).toBe(withNotice.notice);
+      expect([...store.values()].join('\n').includes('区間 3')).toBe(false);
+      expect([...store.values()].join('\n').includes('切る')).toBe(false);
+      forgetVideoAnalyzeSessionMemoryForTests();
+      const hydrated = await hydrateVideoAnalyzeSession();
+      expect(hydrated?.clips).toEqual(during?.clips);
+      expect(hydrated?.notice).toBeUndefined();
+    } finally {
+      if (prevGet) secureGetMock.mockImplementation(prevGet);
+      if (prevSet) secureSetMock.mockImplementation(prevSet);
+      if (prevDelete) secureDeleteMock.mockImplementation(prevDelete);
+      clearVideoAnalyzeSession();
+      await flushVideoAnalyzeSessionStore();
+    }
+  });
+});
+
+describe('formatVideoAnalyzeProgress', () => {
+  const session = (clips: VideoAnalyzeSession['clips'], extra: Partial<VideoAnalyzeSession> = {}): VideoAnalyzeSession => ({
+    videoId: 'dQw4w9WgXcQ',
+    sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    createdAtIso: '2026-06-01T00:00:00.000Z',
+    clips,
+    ...extra,
+  });
+
+  it('counts finished, running, failed, and unstarted clips', () => {
+    expect(
+      formatVideoAnalyzeProgress(
+        session([{ start: 0, end: 30, handle: 'h', status: 'in_progress' }]),
+      ),
+    ).toBe('サーバーで解析中：区間 1 個のうち 完了 0・解析中 1');
+    expect(
+      formatVideoAnalyzeProgress(
+        session([
+          { start: 0, end: 10, handle: 'a', status: 'completed' },
+          { start: 10, end: 20, handle: 'b', status: 'completed' },
+          { start: 20, end: 30, handle: 'c', status: 'unpolled' },
+          { start: 30, end: 40, handle: 'd', status: 'failed' },
+          { start: 40, end: 50, handle: null, status: 'cancelled' },
+          { start: 50, end: 60, handle: null, status: 'unpolled' },
+        ]),
+      ),
+    ).toBe('サーバーで解析中：区間 6 個のうち 完了 2・解析中 1・失敗 2・未開始 1');
+  });
+
+  it('keeps the unknown-duration line and appends a start notice', () => {
+    const notice = '区間 2 は解析を始められませんでした。始められた区間だけで下書きを作ります。';
+    expect(
+      formatVideoAnalyzeProgress(
+        session([{ start: 0, end: 180, handle: 'h', status: 'in_progress' }], {
+          warning: 'duration_unknown',
+          notice,
+        }),
+      ),
+    ).toBe(`サーバーで解析中：区間 1 個のうち 完了 0・解析中 1\n長さが不明なため先頭3分だけを解析します\n${notice}`);
   });
 });

@@ -9,6 +9,8 @@ export type VideoReviewSession = {
   modelId: typeof GEMINI_MODEL_ID;
   draft: ReconcileDraft;
   title?: string | null;
+  /** Partial start failure, shown on the review screen. */
+  notice?: string;
 };
 
 const sessions = new Map<string, VideoReviewSession>();

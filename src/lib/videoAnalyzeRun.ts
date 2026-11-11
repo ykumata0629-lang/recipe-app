@@ -4,7 +4,7 @@ import { reconcileDraft } from '@/src/shared/reconcile/reconcile';
 import {
   buildReconcileInput,
   coverageFromClipResults,
-  runClipsSequentially,
+  runClips,
   type VideoAnalyzeCaller,
 } from './videoAnalyzeFlow';
 import {
@@ -18,7 +18,7 @@ import {
 import { putVideoReviewSession } from './videoReviewStore';
 
 export type VideoAnalysisResult =
-  | { type: 'review'; reviewId: string }
+  | { type: 'review'; reviewId: string; notice?: string }
   | { type: 'failed'; message: string; canResume: boolean }
   | { type: 'error'; message: string; canResume: boolean };
 
@@ -129,8 +129,8 @@ function failureMessage(error: unknown): string {
 }
 
 /**
- * One clip loop at a time. A second call while that loop is running returns
- * the same promise and does not start a clip that already has a handle.
+ * One analysis run at a time. A second call while that run is going returns
+ * the same promise and does not start another.
  */
 export function startVideoAnalysis(input: StartVideoAnalysisInput): Promise<VideoAnalysisResult> {
   if (active) return active.promise;
@@ -149,7 +149,7 @@ async function runAnalysis(
   let result: VideoAnalysisResult;
   try {
     putVideoAnalyzeSession(input.session);
-    const outcome = await runClipsSequentially({
+    const outcome = await runClips({
       session: input.session,
       token: input.token,
       youtubeConsent: true,
@@ -161,7 +161,8 @@ async function runAnalysis(
       onSession: async (next) => {
         putVideoAnalyzeSession(next);
         emitSession(next);
-        // A new handle must reach storage before polling, so process death cannot lose it.
+        // A new handle must reach storage before the next start or any poll,
+        // so process death cannot lose it.
         // A store call that never settles must not pin the loop or the lock.
         await settleWithin(flushVideoAnalyzeSessionStore(), PERSIST_WAIT_MS);
       },
@@ -181,7 +182,7 @@ async function runAnalysis(
 }
 
 function finishOutcome(
-  outcome: Awaited<ReturnType<typeof runClipsSequentially>>,
+  outcome: Awaited<ReturnType<typeof runClips>>,
   input: StartVideoAnalysisInput,
 ): VideoAnalysisResult {
   const observations = outcome.clips.flatMap((clip) => clip.observations);
@@ -198,7 +199,11 @@ function finishOutcome(
   if (everyClipFailed && observations.length === 0) {
     const canResume = isSessionResumable(outcome.session, input.nowMs());
     if (!canResume) clearVideoAnalyzeSession();
-    return { type: 'failed', message: '動画解析に失敗しました', canResume };
+    return {
+      type: 'failed',
+      message: outcome.notice ?? '動画解析に失敗しました',
+      canResume,
+    };
   }
   const coverage = coverageFromClipResults(outcome.clips, outcome.session.durationSec ?? null);
   const reconcileInput = buildReconcileInput({
@@ -214,9 +219,10 @@ function finishOutcome(
     modelId: GEMINI_MODEL_ID,
     draft,
     title: input.title,
+    ...(outcome.notice ? { notice: outcome.notice } : {}),
   });
   clearVideoAnalyzeSession();
-  return { type: 'review', reviewId };
+  return outcome.notice ? { type: 'review', reviewId, notice: outcome.notice } : { type: 'review', reviewId };
 }
 
 /** Test-only. Does not cancel an in-flight loop; call it after the loop has settled. */

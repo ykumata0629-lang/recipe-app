@@ -1,11 +1,16 @@
 import { AppState, type AppStateStatus } from 'react-native';
 
 /**
- * Shown before and during clip analysis. Work only advances while this
- * process is running timers, so the screen has to stay open.
+ * Shown before and during clip analysis. Each clip is a server-side Gemini
+ * job. Closing the app does not stop jobs that have already started.
+ * Opening it later only collects the finished results.
  */
-export const VIDEO_ANALYZE_FOREGROUND_HINT =
-  '解析はアプリを開いている間だけ進みます。画面を点灯したまま、この画面を前面にしておいてください。';
+export const VIDEO_ANALYZE_SERVER_HINT =
+  '解析はサーバーで進みます。アプリを閉じても大丈夫です。あとで開くと結果を受け取れます。';
+
+/** Shown next to resume. Resume only collects handles that were already started. */
+export const VIDEO_ANALYZE_RESUME_HINT =
+  'サーバーで進んでいた解析の結果を受け取ります（回数は減りません）。';
 
 export type PollActivity = AppStateStatus;
 
@@ -21,6 +26,9 @@ export type PollWaitDeps = {
  * Resolves after `ms`, or sooner when activity transitions into `active`
  * from `inactive` or `background`. An `active` callback that is already
  * the current state does not end the wait. Background and inactive do not either.
+ * The wait is only the client's gap between status rounds. Ending it early
+ * lets the next round collect clips that finished on the server while the
+ * app was away. It does not start or advance the Gemini job.
  */
 export function waitUntilPollOrForeground(ms: number, deps: PollWaitDeps): Promise<void> {
   return new Promise((resolve) => {
@@ -55,7 +63,10 @@ function currentActivity(): PollActivity | undefined {
   return ACTIVITY.find((status) => status === value);
 }
 
-/** Poll gap that ends early when React Native returns to the foreground. */
+/**
+ * Gap between status rounds. Wakes early when the app returns to the
+ * foreground so finished server results are collected immediately.
+ */
 export function waitForClipPoll(ms: number): Promise<void> {
   return waitUntilPollOrForeground(ms, {
     initialActivity: currentActivity(),

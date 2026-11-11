@@ -42,6 +42,11 @@ export type VideoAnalyzeSession = {
   /** Description lines used at reconcile time. No raw Gemini payload. */
   description?: { lines: DescriptionLine[]; meta: SourceMeta };
   warning?: 'duration_unknown';
+  /**
+   * In-memory note for the open run (a partial start failure).
+   * Not written to SecureStore: the stored record stays handles and statuses only.
+   */
+  notice?: string;
 };
 
 let current: VideoAnalyzeSession | null = null;
@@ -107,6 +112,7 @@ function copySession(session: VideoAnalyzeSession): VideoAnalyzeSession {
         }
       : {}),
     ...(session.warning ? { warning: session.warning } : {}),
+    ...(session.notice ? { notice: session.notice } : {}),
   };
 }
 

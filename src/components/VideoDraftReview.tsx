@@ -29,6 +29,8 @@ export type VideoDraftReviewProps = {
   nowMs: () => number;
   onConfirm: (input: RecipeDraftInput, provenance: ProvenanceForSave, state: ReviewState) => void;
   onCancel: () => void;
+  /** Partial start failure. Shown above the coverage banner. */
+  notice?: string;
 };
 
 const STATUS_JA: Record<DraftMaterialStatus, string> = {
@@ -192,7 +194,7 @@ function StepRowView({ row, dispatch }: { row: StepReviewRow; dispatch: Dispatch
   );
 }
 
-export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel }: VideoDraftReviewProps) {
+export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel, notice }: VideoDraftReviewProps) {
   const fingerprint = useMemo(() => draftFingerprint(draft), [draft]);
   const [state, dispatch] = useReducer(reviewReducer, draft, initReviewState);
   useEffect(() => {
@@ -210,6 +212,11 @@ export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel }: VideoDra
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+      {notice ? (
+        <View style={styles.reasons}>
+          <Text style={styles.reasonLine}>{notice}</Text>
+        </View>
+      ) : null}
       <View style={styles.banner}>
         <Text style={styles.bannerTitle}>範囲</Text>
         <Text style={styles.bannerLine}>処理済み {formatRanges(state.coverage.processed)}</Text>

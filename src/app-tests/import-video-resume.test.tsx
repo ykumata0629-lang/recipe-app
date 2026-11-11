@@ -4,8 +4,8 @@ import { Alert } from 'react-native';
 import { getExtractorToken } from '@/src/db';
 import { secureSet } from '@/src/lib/secureStore';
 import { requestVideoStart, requestVideoStatus } from '@/src/lib/videoAnalyzeClient';
-import { VIDEO_ANALYZE_FOREGROUND_HINT } from '@/src/lib/videoAnalyzePollWait';
-import { resetVideoAnalysisRunForTests, videoAnalysisInFlight } from '@/src/lib/videoAnalyzeRun';
+import { VIDEO_ANALYZE_RESUME_HINT, VIDEO_ANALYZE_SERVER_HINT, waitForClipPoll } from '@/src/lib/videoAnalyzePollWait';
+import { resetVideoAnalysisRunForTests, startVideoAnalysis, videoAnalysisInFlight } from '@/src/lib/videoAnalyzeRun';
 import {
   clearVideoAnalyzeSession,
   flushVideoAnalyzeSessionStore,
@@ -106,7 +106,7 @@ async function resumeAndLeaveDuringPoll(): Promise<void> {
     expect(screen.getByPlaceholderText('端末にだけ保存').props.value).toBe('device-token');
   });
   await fireEvent.press(screen.getByText('中断した解析を続ける'));
-  expect(await screen.findByText('区間 1/1・解析中')).toBeTruthy();
+  expect(await screen.findByText('サーバーで解析中：区間 1 個のうち 完了 0・解析中 1')).toBeTruthy();
   await waitFor(() => expect(statusMock).toHaveBeenCalledTimes(1));
   expect(pendingPolls().length).toBeGreaterThan(0);
   await first.unmount();
@@ -161,13 +161,13 @@ describe('import video resume', () => {
     jest.restoreAllMocks();
   });
 
-  it('shows the foreground hint before analysis starts', async () => {
+  it('shows the server hint before analysis starts', async () => {
     await render(<ImportScreen />);
     await fireEvent.changeText(
       screen.getByPlaceholderText('https://...'),
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
     );
-    expect(screen.getByText(VIDEO_ANALYZE_FOREGROUND_HINT)).toBeTruthy();
+    expect(screen.getByText(VIDEO_ANALYZE_SERVER_HINT)).toBeTruthy();
     expect(screen.getByText('動画を解析する')).toBeTruthy();
   });
 
@@ -183,19 +183,20 @@ describe('import video resume', () => {
 
     const first = await render(<ImportScreen />);
     expect(await screen.findByText('中断した解析を続ける')).toBeTruthy();
-    expect(screen.getByText(VIDEO_ANALYZE_FOREGROUND_HINT)).toBeTruthy();
+    expect(screen.getByText(VIDEO_ANALYZE_RESUME_HINT)).toBeTruthy();
+    expect(screen.getByText(VIDEO_ANALYZE_SERVER_HINT)).toBeTruthy();
     await waitFor(() => {
       expect(screen.getByPlaceholderText('端末にだけ保存').props.value).toBe('device-token');
     });
     await fireEvent.press(screen.getByText('中断した解析を続ける'));
-    expect(await screen.findByText('区間 1/1・解析中')).toBeTruthy();
+    expect(await screen.findByText('サーバーで解析中：区間 1 個のうち 完了 0・解析中 1')).toBeTruthy();
     await waitFor(() => expect(statusMock).toHaveBeenCalledTimes(1));
     expect(startMock).not.toHaveBeenCalled();
     expect(screen.queryByText('中断した解析を続ける')).toBeNull();
 
     await first.unmount();
     await render(<ImportScreen />);
-    expect(await screen.findByText('区間 1/1・解析中')).toBeTruthy();
+    expect(await screen.findByText('サーバーで解析中：区間 1 個のうち 完了 0・解析中 1')).toBeTruthy();
     expect(screen.queryByText('中断した解析を続ける')).toBeNull();
     expect(startMock).not.toHaveBeenCalled();
     expect(statusMock).toHaveBeenCalledTimes(1);
@@ -305,13 +306,47 @@ describe('import video resume', () => {
     expect(screen.getByPlaceholderText('端末にだけ保存').props.value).toBe('');
     await fireEvent.press(screen.getByText('中断した解析を続ける'));
     expect(Alert.alert).not.toHaveBeenCalled();
-    expect(screen.queryByText('区間 1/1・解析中')).toBeNull();
+    expect(screen.queryByText('サーバーで解析中：区間 1 個のうち 完了 0・解析中 1')).toBeNull();
     await act(async () => {
       resolveToken('device-token');
     });
-    expect(await screen.findByText('区間 1/1・解析中')).toBeTruthy();
+    expect(await screen.findByText('サーバーで解析中：区間 1 個のうち 完了 0・解析中 1')).toBeTruthy();
     await waitFor(() => expect(statusMock).toHaveBeenCalledTimes(1));
     expect(startMock).not.toHaveBeenCalled();
+  });
+
+  it('shows a partial start notice while the started clips are still polling', async () => {
+    startMock.mockImplementation(async (input: { start: number; end: number }) => {
+      if (input.start === 40) return { ok: false, code: 'rate_limited', message: 'リクエストが多すぎます' };
+      return { ok: true, handle: `h.${input.start}`, videoId: 'dQw4w9WgXcQ', start: input.start, end: input.end };
+    });
+    await render(<ImportScreen />);
+    const running = startVideoAnalysis({
+      session: {
+        videoId: 'dQw4w9WgXcQ',
+        sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        createdAtIso: new Date().toISOString(),
+        durationSec: 80,
+        clips: [0, 20, 40, 60].map((start) => ({
+          start,
+          end: start + 20,
+          handle: null,
+          status: 'unpolled' as const,
+        })),
+      },
+      token: 'device-token',
+      title: null,
+      mode: 'fresh',
+      client: { requestVideoStart: startMock, requestVideoStatus: statusMock },
+      nowMs: () => Date.now(),
+      sleep: (ms) => waitForClipPoll(ms),
+    });
+    expect(
+      await screen.findByText(/今日の解析回数の上限に達したため、区間 3〜4 は解析を始められませんでした/),
+    ).toBeTruthy();
+    expect(screen.getByText(/完了 0・解析中 2・失敗 1・未開始 1/)).toBeTruthy();
+    expect(startMock).toHaveBeenCalledTimes(3);
+    void running;
   });
 
   it('shows that this run will not survive leaving when storage rejects it', async () => {

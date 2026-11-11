@@ -113,6 +113,33 @@ export function coverageFromClipResults(
   return { processed, failed, durationSec: duration };
 }
 
+/**
+ * Overall progress for the import screen.
+ * 失敗 and 未開始 are omitted when their counts are zero.
+ * A partial-start notice, when the session has one, is the last line.
+ */
+export function formatVideoAnalyzeProgress(session: VideoAnalyzeSession): string {
+  let done = 0;
+  let running = 0;
+  let failed = 0;
+  let notStarted = 0;
+  for (const clip of session.clips) {
+    if (clip.status === 'completed') done += 1;
+    else if (clip.status === 'failed' || clip.status === 'cancelled') failed += 1;
+    else if (clip.handle) running += 1;
+    else notStarted += 1;
+  }
+  const parts = [`完了 ${done}`, `解析中 ${running}`];
+  if (failed > 0) parts.push(`失敗 ${failed}`);
+  if (notStarted > 0) parts.push(`未開始 ${notStarted}`);
+  const lines = [`サーバーで解析中：区間 ${session.clips.length} 個のうち ${parts.join('・')}`];
+  if (session.warning === 'duration_unknown') {
+    lines.push('長さが不明なため先頭3分だけを解析します');
+  }
+  if (session.notice) lines.push(session.notice);
+  return lines.join('\n');
+}
+
 function sessionStatusFor(status: ClipTerminalStatus): VideoClipSessionStatus {
   if (status === 'completed') return 'completed';
   if (status === 'cancelled') return 'cancelled';
@@ -134,6 +161,26 @@ const STOP_POLLING_CODES = new Set<string>([
   'gemini_not_configured',
   'extractor_not_configured',
 ]);
+
+/**
+ * Minimum gap between status requests when several clips are polled together.
+ * The extractor allows 30 requests per 10 minutes (600s) per IP, shared by
+ * plan, start, and status. 600s / 30 = 20s, so a round that polls N clips
+ * waits at least N * 20s and stays within that budget.
+ */
+export const STATUS_SPACING_MS = 20_000;
+
+/** 1-based clip numbers. A single clip is 「区間 X」, a span is 「区間 X〜Y」. */
+export function startFailureNotice(code: string | undefined, from: number, to: number): string {
+  const range = from === to ? `区間 ${from}` : `区間 ${from}〜${to}`;
+  if (code === 'rate_limited') {
+    return `今日の解析回数の上限に達したため、${range} は解析を始められませんでした。始められた区間だけで下書きを作ります。`;
+  }
+  if (code === 'quota_exhausted') {
+    return `Gemini の無料枠の上限に達したため、${range} は解析を始められませんでした。始められた区間だけで下書きを作ります。`;
+  }
+  return `${range} は解析を始められませんでした。始められた区間だけで下書きを作ります。`;
+}
 
 /** Thrown to stop the loop. The message is an allowlisted user-facing string. */
 export class VideoPollStoppedError extends Error {
@@ -159,12 +206,43 @@ function findClip(session: VideoAnalyzeSession, start: number, end: number): Vid
   return session.clips.find((clip) => clip.start === start && clip.end === end);
 }
 
+type OpenClip = {
+  index: number;
+  start: number;
+  end: number;
+  handle: string;
+  clip: VideoAnalyzeClipSession;
+};
+
 /**
- * Start and poll each planned clip one at a time.
- * The handle is written into the session before polling so a later resume can skip start.
- * Observations come only from status and are not stored on the session.
+ * 1-based span from the clip whose start just failed through the last clip
+ * that will stay unstarted. Clips that already have a handle, or that are
+ * already failed or cancelled, are not the end of the span.
  */
-export async function runClipsSequentially(input: {
+function unstartedSpan(session: VideoAnalyzeSession, failedIndex: number): { from: number; to: number } {
+  let last = failedIndex;
+  for (let index = failedIndex + 1; index < session.clips.length; index += 1) {
+    const clip = session.clips[index];
+    if (!clip || clip.handle) continue;
+    if (clip.status === 'failed' || clip.status === 'cancelled') continue;
+    last = index;
+  }
+  return { from: failedIndex + 1, to: last + 1 };
+}
+
+function roundIntervalMs(pendingCount: number, pollIntervalMs: number, statusSpacingMs: number): number {
+  return Math.max(pollIntervalMs, pendingCount * statusSpacingMs);
+}
+
+/**
+ * Start every clip that still needs a handle, then poll the open handles together.
+ * After each successful start, the handle is written and onSession is awaited
+ * before the next start, so the handle reaches storage before anything else runs.
+ * A failed start does not throw: later clips stay unstarted, and handles that
+ * already started are still polled. Observations come only from status and are
+ * not stored on the session.
+ */
+export async function runClips(input: {
   session: VideoAnalyzeSession;
   token: string;
   youtubeConsent: boolean;
@@ -172,7 +250,7 @@ export async function runClipsSequentially(input: {
   client: VideoAnalyzeCaller;
   nowMs: () => number;
   sleep: (ms: number) => Promise<void>;
-  /** Awaited so a new handle is stored before the first poll. */
+  /** Awaited so a new handle is stored before the next start and before any poll. */
   onSession: (session: VideoAnalyzeSession) => void | Promise<void>;
   /**
    * Only a fresh run passes true. Otherwise (resume, or omitted) clips without a
@@ -181,14 +259,22 @@ export async function runClipsSequentially(input: {
   allowStart?: boolean;
   pollIntervalMs?: number;
   giveUpMs?: number;
-}): Promise<{ session: VideoAnalyzeSession; clips: ClipRunResult[] }> {
+  /** Defaults to STATUS_SPACING_MS. Tests pass a smaller gap. */
+  statusSpacingMs?: number;
+}): Promise<{ session: VideoAnalyzeSession; clips: ClipRunResult[]; notice?: string }> {
   let session = input.session;
-  const results: ClipRunResult[] = [];
   const interval = input.pollIntervalMs ?? POLL_INTERVAL_MS;
   const giveUpMs = input.giveUpMs ?? GIVE_UP_MS;
+  const spacing = input.statusSpacingMs ?? STATUS_SPACING_MS;
   const planned = session.clips.map((clip) => ({ start: clip.start, end: clip.end }));
+  const results: Array<ClipRunResult | undefined> = new Array(planned.length);
+  const pending: OpenClip[] = [];
+  let notice: string | undefined;
+  let stopStarts = false;
 
-  for (const window of planned) {
+  for (let index = 0; index < planned.length; index += 1) {
+    const window = planned[index];
+    if (!window) continue;
     let clip = findClip(session, window.start, window.end) ?? {
       start: window.start,
       end: window.end,
@@ -197,25 +283,26 @@ export async function runClipsSequentially(input: {
     };
 
     // failed and cancelled are terminal. Resume keeps them and does not start or poll again.
+    // completed still has no stored observations, so a handle is polled again.
     if (clip.status === 'failed' || clip.status === 'cancelled') {
-      results.push({
+      results[index] = {
         start: window.start,
         end: window.end,
         handle: clip.handle,
         status: clip.status,
         observations: [],
-      });
+      };
       continue;
     }
 
-    if (!clip.handle && input.allowStart !== true) {
-      results.push({
+    if (!clip.handle && (input.allowStart !== true || stopStarts)) {
+      results[index] = {
         start: window.start,
         end: window.end,
         handle: null,
         status: 'not_started',
         observations: [],
-      });
+      };
       continue;
     }
 
@@ -229,63 +316,74 @@ export async function runClipsSequentially(input: {
         token: input.token,
       });
       if (!started.ok) {
+        const span = unstartedSpan(session, index);
+        notice = startFailureNotice(started.code, span.from, span.to);
         clip = { ...clip, handle: null, status: 'failed' };
-        session = withClip(session, clip);
+        session = { ...withClip(session, clip), notice };
         await input.onSession(session);
-        results.push({
+        results[index] = {
           start: window.start,
           end: window.end,
           handle: null,
           status: 'start_failed',
           observations: [],
           errorCode: started.code,
-        });
+        };
+        stopStarts = true;
         continue;
       }
       clip = { start: window.start, end: window.end, handle: started.handle, status: 'unpolled' };
       session = withClip(session, clip);
+      // The handle is stored before the next start or any status poll.
       await input.onSession(session);
     }
 
     const handle = clip.handle;
     if (!handle) continue;
+    pending.push({ index, start: window.start, end: window.end, handle, clip });
+  }
 
-    const deadline = input.nowMs() + giveUpMs;
-    let terminal: ClipRunResult | null = null;
-    while (!terminal) {
+  // One deadline for this run, taken when polling starts, shared by every open clip.
+  const deadline = input.nowMs() + giveUpMs;
+  let open = pending;
+  while (open.length > 0) {
+    const still: OpenClip[] = [];
+    for (const item of open) {
       const polled = await input.client.requestVideoStatus({
-        handle,
-        start: window.start,
-        end: window.end,
+        handle: item.handle,
+        start: item.start,
+        end: item.end,
         token: input.token,
       });
+      const handle = item.handle;
+      let clip = item.clip;
       if (polled.ok && polled.status === 'completed') {
         clip = { ...clip, handle, status: 'completed' };
         session = withClip(session, clip);
         await input.onSession(session);
-        terminal = {
-          start: window.start,
-          end: window.end,
+        results[item.index] = {
+          start: item.start,
+          end: item.end,
           handle,
           status: 'completed',
           observations: polled.observations,
         };
-        break;
+        continue;
       }
       if (polled.ok && (polled.status === 'failed' || polled.status === 'cancelled')) {
         const status = polled.status;
         clip = { ...clip, handle, status: sessionStatusFor(status) };
         session = withClip(session, clip);
         await input.onSession(session);
-        terminal = {
-          start: window.start,
-          end: window.end,
+        results[item.index] = {
+          start: item.start,
+          end: item.end,
           handle,
           status,
           observations: [],
           ...(polled.status === 'failed' ? { errorCode: polled.errorCode } : {}),
         };
-        break;
+        continue;
       }
       if (!polled.ok && STOP_POLLING_CODES.has(polled.code)) {
         throw new VideoPollStoppedError(polled.code, polled.message);
@@ -294,18 +392,19 @@ export async function runClipsSequentially(input: {
         clip = { ...clip, handle, status: 'failed' };
         session = withClip(session, clip);
         await input.onSession(session);
-        terminal = {
-          start: window.start,
-          end: window.end,
+        results[item.index] = {
+          start: item.start,
+          end: item.end,
           handle,
           status: 'failed',
           observations: [],
           errorCode: polled.code,
         };
-        break;
+        continue;
       }
       if (polled.ok && polled.status === 'in_progress') {
         clip = { ...clip, handle, status: 'in_progress' };
+        item.clip = clip;
         session = withClip(session, clip);
         await input.onSession(session);
       }
@@ -313,20 +412,28 @@ export async function runClipsSequentially(input: {
         clip = { ...clip, handle, status: 'failed' };
         session = withClip(session, clip);
         await input.onSession(session);
-        terminal = {
-          start: window.start,
-          end: window.end,
+        results[item.index] = {
+          start: item.start,
+          end: item.end,
           handle,
           status: 'timeout',
           observations: [],
           errorCode: polled.ok ? 'timeout' : polled.code,
         };
-        break;
+        continue;
       }
-      await input.sleep(interval);
+      still.push(item);
     }
-    results.push(terminal);
+    open = still;
+    if (open.length > 0) {
+      await input.sleep(roundIntervalMs(open.length, interval, spacing));
+    }
   }
 
-  return { session, clips: results };
+  const clips = results.map((result, index) => {
+    if (result) return result;
+    const window = planned[index];
+    throw new Error(`missing clip result ${window?.start ?? index}`);
+  });
+  return notice ? { session, clips, notice } : { session, clips };
 }

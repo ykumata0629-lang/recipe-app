@@ -9,6 +9,7 @@ import {
   readVideoAnalyzeSession,
   type VideoAnalyzeSession,
 } from './videoAnalyzeSession';
+import { formatVideoAnalyzeProgress } from './videoAnalyzeFlow';
 import {
   registerVideoAnalysisListener,
   resetVideoAnalysisRunForTests,
@@ -16,6 +17,7 @@ import {
   videoAnalysisInFlight,
   type VideoAnalysisResult,
 } from './videoAnalyzeRun';
+import { clearVideoReviewSession, readVideoReviewSession } from './videoReviewStore';
 
 jest.mock('@/src/lib/secureStore', () => ({
   secureGet: jest.fn(async () => null),
@@ -583,6 +585,108 @@ describe('startVideoAnalysis', () => {
       }
       jest.useRealTimers();
     }
+  });
+
+  function freshClips(): VideoAnalyzeSession {
+    return session({
+      durationSec: 80,
+      clips: [0, 20, 40, 60].map((start) => ({
+        start,
+        end: start + 20,
+        handle: null,
+        status: 'unpolled' as const,
+      })),
+    });
+  }
+
+  it('returns the rate-limit reason when the first start fails and does not poll', async () => {
+    const requestVideoStart = jest.fn(async () => ({
+      ok: false as const,
+      code: 'rate_limited',
+      message: 'リクエストが多すぎます',
+    }));
+    const requestVideoStatus = jest.fn();
+    const result = await startVideoAnalysis({
+      session: freshClips(),
+      token: 'device-token',
+      title: null,
+      mode: 'fresh',
+      client: { requestVideoStart, requestVideoStatus },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(requestVideoStart).toHaveBeenCalledTimes(1);
+    expect(requestVideoStatus).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      type: 'failed',
+      message:
+        '今日の解析回数の上限に達したため、区間 1〜4 は解析を始められませんでした。始められた区間だけで下書きを作ります。',
+      canResume: false,
+    });
+    expect(videoAnalysisInFlight()).toBe(false);
+    await flushVideoAnalyzeSessionStore();
+    expect(store.size).toBe(0);
+  });
+
+  it('reviews the clips that started and carries the quota notice while polling is still going', async () => {
+    const seen: VideoAnalyzeSession[] = [];
+    let release = () => {};
+    let polls = 0;
+    const stop = registerVideoAnalysisListener({
+      onSession: (next) => {
+        seen.push(next);
+      },
+      onComplete: () => undefined,
+    });
+    const running = startVideoAnalysis({
+      session: freshClips(),
+      token: 'device-token',
+      title: '架空',
+      mode: 'fresh',
+      client: {
+        requestVideoStart: jest.fn(async (input: { start: number; end: number }) => {
+          if (input.start === 40) {
+            return { ok: false as const, code: 'quota_exhausted', message: '無料枠の上限に達しました' };
+          }
+          return {
+            ok: true as const,
+            handle: `h.${input.start}`,
+            videoId: 'dQw4w9WgXcQ',
+            start: input.start,
+            end: input.end,
+          };
+        }),
+        requestVideoStatus: jest.fn(async () => {
+          polls += 1;
+          if (polls <= 2) return { ok: true as const, status: 'in_progress' as const };
+          return { ok: true as const, status: 'completed' as const, observations: [observation()] };
+        }),
+      },
+      nowMs: () => Date.now(),
+      sleep: () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    });
+    await tick(400);
+    const notice =
+      'Gemini の無料枠の上限に達したため、区間 3〜4 は解析を始められませんでした。始められた区間だけで下書きを作ります。';
+    const withNotice = seen.find((next) => next.notice === notice);
+    expect(withNotice).toBeTruthy();
+    expect(formatVideoAnalyzeProgress(withNotice as VideoAnalyzeSession)).toContain(notice);
+    expect(formatVideoAnalyzeProgress(withNotice as VideoAnalyzeSession)).toContain('完了 0・解析中 2・失敗 1・未開始 1');
+    expect(polls).toBe(2);
+    expect(videoAnalysisInFlight()).toBe(true);
+    release();
+    const result = await running;
+    expect(result).toMatchObject({ type: 'review', notice });
+    if (result.type === 'review') {
+      expect(readVideoReviewSession(result.reviewId)?.notice).toBe(notice);
+      expect(readVideoReviewSession(result.reviewId)?.draft.coverage.unprocessed).toEqual([[40, 80]]);
+    }
+    expect(videoAnalysisInFlight()).toBe(false);
+    stop();
+    clearVideoReviewSession();
   });
 });
 

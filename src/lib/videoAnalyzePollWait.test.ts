@@ -1,7 +1,7 @@
 import { AppState } from 'react-native';
 
 import {
-  VIDEO_ANALYZE_FOREGROUND_HINT,
+  VIDEO_ANALYZE_SERVER_HINT,
   waitForClipPoll,
   waitUntilPollOrForeground,
   type PollActivity,
@@ -16,12 +16,13 @@ jest.mock('react-native', () => ({
 
 const addEventListener = jest.mocked(AppState.addEventListener);
 
-describe('VIDEO_ANALYZE_FOREGROUND_HINT', () => {
-  it('says analysis moves only while the app is open and the screen stays on', () => {
-    expect(VIDEO_ANALYZE_FOREGROUND_HINT).toBe(
-      '解析はアプリを開いている間だけ進みます。画面を点灯したまま、この画面を前面にしておいてください。',
+describe('VIDEO_ANALYZE_SERVER_HINT', () => {
+  it('says analysis continues on the server after the app is closed', () => {
+    expect(VIDEO_ANALYZE_SERVER_HINT).toBe(
+      '解析はサーバーで進みます。アプリを閉じても大丈夫です。あとで開くと結果を受け取れます。',
     );
-    expect(VIDEO_ANALYZE_FOREGROUND_HINT.includes('通知')).toBe(false);
+    expect(VIDEO_ANALYZE_SERVER_HINT.includes('通知')).toBe(false);
+    expect(VIDEO_ANALYZE_SERVER_HINT.includes('開いている間だけ')).toBe(false);
   });
 });
 
