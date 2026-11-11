@@ -1,7 +1,14 @@
 import type { VideoObservation } from '@/src/shared/reconcile/types';
 
 import { secureDelete, secureGet, secureSet } from '@/src/lib/secureStore';
-import { CLIP_GIVE_UP_RESUME_JA, formatVideoAnalyzeProgress } from './videoAnalyzeFlow';
+import {
+  CLIP_GIVE_UP_RESUME_JA,
+  CLIP_TIMEOUT_JA,
+  formatVideoAnalyzeProgress,
+  NOT_STARTED_CLOSED_JA,
+  resetRequestBudgetForTests,
+  STATUS_RATE_LIMITED_RESUME_JA,
+} from './videoAnalyzeFlow';
 import {
   registerVideoAnalysisListener,
   resetVideoAnalysisRunForTests,
@@ -74,7 +81,9 @@ describe('startVideoAnalysis', () => {
       store.delete(key);
     });
     resetVideoAnalysisRunForTests();
+    resetRequestBudgetForTests();
     clearVideoAnalyzeSession();
+    clearVideoReviewSession();
   });
 
   afterEach(async () => {
@@ -114,6 +123,7 @@ describe('startVideoAnalysis', () => {
         new Promise<void>((resolve) => {
           release = resolve;
         }),
+      minRoundGapMs: 0,
     });
     await tick(200);
     expect(polls).toBe(1);
@@ -368,6 +378,7 @@ describe('startVideoAnalysis', () => {
         new Promise<void>((resolve) => {
           release = resolve;
         }),
+      minRoundGapMs: 0,
     });
     await tick(200);
     const events: string[] = [];
@@ -623,7 +634,7 @@ describe('startVideoAnalysis', () => {
     expect(requestVideoStatus).not.toHaveBeenCalled();
     expect(result).toEqual({
       type: 'failed',
-      message: '今日の解析回数の上限に達したため、区間 1〜4 は解析を始められませんでした。',
+      message: '解析回数の上限（1日の上限、または短時間のリクエスト数の上限）に達したため、区間 1〜4 は解析を始められませんでした。',
       canResume: false,
     });
     expect(videoAnalysisInFlight()).toBe(false);
@@ -670,6 +681,7 @@ describe('startVideoAnalysis', () => {
         new Promise<void>((resolve) => {
           release = resolve;
         }),
+      minRoundGapMs: 0,
     });
     await tick(400);
     const notice =
@@ -690,6 +702,7 @@ describe('startVideoAnalysis', () => {
     if (result.type === 'review') {
       expect(readVideoReviewSession(result.reviewId)?.notice).toBe(notice);
       expect(readVideoReviewSession(result.reviewId)?.draft.coverage.unprocessed).toEqual([[40, 80]]);
+      expect(readVideoReviewSession(result.reviewId)?.failedClips).toBeUndefined();
     }
     expect(videoAnalysisInFlight()).toBe(false);
     stop();
@@ -751,7 +764,7 @@ describe('startVideoAnalysis', () => {
     expect(result.type).toBe('review');
     if (result.type !== 'review') return;
     expect(readVideoReviewSession(result.reviewId)?.failedClips).toEqual([
-      { start: 30, end: 60, reasonJa: CLIP_GIVE_UP_RESUME_JA },
+      { start: 30, end: 60, reasonJa: CLIP_TIMEOUT_JA },
     ]);
     clearVideoReviewSession();
   });
@@ -778,8 +791,9 @@ describe('startVideoAnalysis', () => {
       giveUpMs: 1_000,
       pollIntervalMs: 10,
       statusSpacingMs: 0,
+      minRoundGapMs: 0,
     });
-    expect(result).toEqual({ type: 'failed', message: CLIP_GIVE_UP_RESUME_JA, canResume: true });
+    expect(result).toEqual({ type: 'failed', message: STATUS_RATE_LIMITED_RESUME_JA, canResume: true });
     const kept = readVideoAnalyzeSession();
     expect(kept?.clips[0]).toMatchObject({ handle: HANDLE, status: 'in_progress' });
     expect(kept?.clips[0]?.reason).toBeUndefined();
@@ -787,6 +801,22 @@ describe('startVideoAnalysis', () => {
     expect(kept && isSessionResumable(kept, now)).toBe(true);
     expect(kept && isSessionResumable(kept, createdAt + 24 * 60 * 60 * 1000 + 1)).toBe(false);
     expect(readCurrentVideoReviewSession()).toBeNull();
+
+    const resumed = await startVideoAnalysis({
+      session: kept as VideoAnalyzeSession,
+      token: 'device-token',
+      title: null,
+      mode: 'resume',
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: async () => ({ ok: true as const, status: 'completed' as const, observations: [observation()] }),
+      },
+      nowMs: () => now,
+      sleep: async () => undefined,
+      minRoundGapMs: 0,
+    });
+    expect(resumed.type).toBe('review');
+    expect(readVideoAnalyzeSession()).toBeNull();
   });
 
   it('keeps an in-progress clip resumable at the deadline and offers resume instead of a draft', async () => {
@@ -820,6 +850,7 @@ describe('startVideoAnalysis', () => {
       giveUpMs: 1_000,
       pollIntervalMs: 10,
       statusSpacingMs: 0,
+      minRoundGapMs: 0,
     });
     expect(result).toEqual({ type: 'failed', message: CLIP_GIVE_UP_RESUME_JA, canResume: true });
     const kept = readVideoAnalyzeSession();
@@ -828,6 +859,115 @@ describe('startVideoAnalysis', () => {
     expect(kept && clipCanRefetch(kept.clips[0]!)).toBe(true);
     expect(kept && isSessionResumable(kept, now)).toBe(true);
     expect(readCurrentVideoReviewSession()).toBeNull();
+  });
+
+  it('lists clips the app closed before sending when resume builds a draft', async () => {
+    const requestVideoStart = jest.fn();
+    const result = await startVideoAnalysis({
+      session: session({
+        durationSec: 80,
+        clips: [
+          { start: 0, end: 20, handle: 'h.0', status: 'in_progress' },
+          { start: 20, end: 40, handle: 'h.20', status: 'unpolled' },
+          { start: 40, end: 60, handle: null, status: 'unpolled' },
+          { start: 60, end: 80, handle: null, status: 'unpolled' },
+        ],
+      }),
+      token: 'device-token',
+      title: null,
+      mode: 'resume',
+      client: {
+        requestVideoStart,
+        requestVideoStatus: async () => ({ ok: true as const, status: 'completed' as const, observations: [observation()] }),
+      },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+      minRoundGapMs: 0,
+    });
+    expect(requestVideoStart).not.toHaveBeenCalled();
+    expect(result.type).toBe('review');
+    if (result.type !== 'review') return;
+    const review = readVideoReviewSession(result.reviewId);
+    expect(review?.failedClips).toEqual([
+      { start: 40, end: 60, reasonJa: NOT_STARTED_CLOSED_JA },
+      { start: 60, end: 80, reasonJa: NOT_STARTED_CLOSED_JA },
+    ]);
+    expect(review?.draft.coverage.complete).toBe(false);
+    expect(review?.draft.coverage.unprocessed).toEqual([[40, 80]]);
+    expect(review?.draft.coverage.processed).toEqual([[0, 40]]);
+    clearVideoReviewSession();
+  });
+
+  it('still lists unsent clips when the video length is unknown', async () => {
+    const result = await startVideoAnalysis({
+      session: session({
+        durationSec: null,
+        clips: [
+          { start: 0, end: 20, handle: 'h.0', status: 'in_progress' },
+          { start: 20, end: 40, handle: null, status: 'unpolled' },
+        ],
+      }),
+      token: 'device-token',
+      title: null,
+      mode: 'resume',
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: async () => ({ ok: true as const, status: 'completed' as const, observations: [observation()] }),
+      },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+      minRoundGapMs: 0,
+    });
+    expect(result.type).toBe('review');
+    if (result.type !== 'review') return;
+    const review = readVideoReviewSession(result.reviewId);
+    expect(review?.failedClips).toEqual([{ start: 20, end: 40, reasonJa: NOT_STARTED_CLOSED_JA }]);
+    expect(review?.draft.coverage.complete).toBe(false);
+    clearVideoReviewSession();
+  });
+
+  it('builds a draft when give-up can no longer resume and keeps the finished observation', async () => {
+    const createdAt = Date.parse('2026-06-01T00:00:00.000Z');
+    let now = createdAt + 25 * 60 * 60 * 1000;
+    const result = await startVideoAnalysis({
+      session: session({
+        createdAtIso: new Date(createdAt).toISOString(),
+        durationSec: 60,
+        clips: [
+          { start: 0, end: 30, handle: HANDLE, status: 'in_progress' },
+          { start: 30, end: 60, handle: 'done-handle', status: 'in_progress' },
+        ],
+      }),
+      token: 'device-token',
+      title: null,
+      mode: 'resume',
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: async (input: { start: number }) => {
+          if (input.start === 30) {
+            return { ok: true as const, status: 'completed' as const, observations: [observation()] };
+          }
+          return { ok: true as const, status: 'in_progress' as const };
+        },
+      },
+      nowMs: () => now,
+      sleep: async () => {
+        now += 1_000;
+      },
+      giveUpMs: 1_000,
+      pollIntervalMs: 10,
+      statusSpacingMs: 0,
+      minRoundGapMs: 0,
+    });
+    expect(result.type).toBe('review');
+    if (result.type !== 'review') return;
+    const review = readVideoReviewSession(result.reviewId);
+    expect(review?.draft.coverage.failed).toEqual([[0, 30]]);
+    expect(review?.draft.coverage.processed).toEqual([[30, 60]]);
+    expect(review?.failedClips).toEqual([{ start: 0, end: 30, reasonJa: CLIP_TIMEOUT_JA }]);
+    expect(JSON.stringify(review?.draft).includes('切る')).toBe(true);
+    expect(readVideoAnalyzeSession()).toBeNull();
+    clearVideoReviewSession();
   });
 
   it('stops further starts when the handle flush does not finish and still polls the started clip', async () => {

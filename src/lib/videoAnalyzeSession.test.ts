@@ -1,6 +1,7 @@
 import { SESSION_TTL_MS } from '@/src/shared/gemini/constants';
 
 import { secureDelete, secureGet, secureSet } from '@/src/lib/secureStore';
+import { startFailureNotice } from './videoAnalyzeNotice';
 import {
   clearVideoAnalyzeSession,
   flushVideoAnalyzeSessionStore,
@@ -387,5 +388,91 @@ describe('videoAnalyzeSession persistence', () => {
       }
     }
     expect(leaked).toBe(false);
+  });
+
+  it('round-trips a start notice as a short code and drops free text', async () => {
+    const createdAtIso = new Date().toISOString();
+    const notice = startFailureNotice('rate_limited', 1, 4, true);
+    const handle = 'h'.repeat(400);
+    putVideoAnalyzeSession(
+      fresh({
+        createdAtIso,
+        durationSec: 80,
+        notice,
+        clips: [0, 1, 2, 3].map((index) => ({
+          start: index * 20,
+          end: index * 20 + 20,
+          handle,
+          status: 'in_progress' as const,
+        })),
+      }),
+    );
+    await flushVideoAnalyzeSessionStore();
+    const values = [...store.values()];
+    expect(values.length).toBeGreaterThan(0);
+    for (const value of values) {
+      expect(value.length).toBeLessThanOrEqual(2048);
+      expect(value.includes('解析回数の上限')).toBe(false);
+    }
+    const blob = values.join('\n');
+    expect(blob.includes('"k":"rl"')).toBe(true);
+    expect(blob.includes(handle)).toBe(true);
+    expect(blob.includes('解析回数の上限')).toBe(false);
+    forgetVideoAnalyzeSessionMemoryForTests();
+    const hydrated = await hydrateVideoAnalyzeSession();
+    expect(hydrated?.notice).toBe(notice);
+    expect(hydrated?.clips.every((clip) => clip.handle === handle)).toBe(true);
+
+    clearVideoAnalyzeSession();
+    await flushVideoAnalyzeSessionStore();
+    store.clear();
+    putVideoAnalyzeSession(
+      fresh({
+        createdAtIso: new Date().toISOString(),
+        notice: 'free text https://leak.example/secret',
+      }),
+    );
+    await flushVideoAnalyzeSessionStore();
+    expect([...store.values()].join('\n').includes('leak.example')).toBe(false);
+    forgetVideoAnalyzeSessionMemoryForTests();
+    const dropped = await hydrateVideoAnalyzeSession();
+    expect(dropped?.notice).toBeUndefined();
+    expect(dropped?.clips[0]?.handle).toBe(secretHandle);
+  });
+
+  it('drops the notice before a four-clip record exceeds 2048 bytes', async () => {
+    const handle = 'h'.repeat(500);
+    const notice = startFailureNotice('quota_exhausted', 3, 4, true);
+    let droppedAt: number | null = null;
+    for (let extra = 1400; extra <= 2200; extra += 10) {
+      clearVideoAnalyzeSession();
+      await flushVideoAnalyzeSessionStore();
+      store.clear();
+      putVideoAnalyzeSession({
+        videoId: 'dQw4w9WgXcQ',
+        sourceUrl: `https://www.youtube.com/watch?v=dQw4w9WgXcQ&x=${'a'.repeat(extra)}`,
+        createdAtIso: new Date().toISOString(),
+        notice,
+        durationSec: 80,
+        clips: [0, 1, 2, 3].map((index) => ({
+          start: index * 20,
+          end: index * 20 + 20,
+          handle,
+          status: 'in_progress' as const,
+        })),
+      });
+      await flushVideoAnalyzeSessionStore();
+      const values = [...store.values()];
+      for (const value of values) expect(value.length).toBeLessThanOrEqual(2048);
+      forgetVideoAnalyzeSessionMemoryForTests();
+      const hydrated = await hydrateVideoAnalyzeSession();
+      const keptHandles = hydrated?.clips.every((clip) => clip.handle === handle) === true;
+      if (keptHandles && hydrated?.notice == null && values.length > 0) {
+        droppedAt = extra;
+        expect(values.join('\n').includes('Gemini')).toBe(false);
+        break;
+      }
+    }
+    expect(droppedAt).not.toBeNull();
   });
 });

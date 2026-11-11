@@ -4,7 +4,8 @@ import { Alert } from 'react-native';
 import { getExtractorToken } from '@/src/db';
 import { secureSet } from '@/src/lib/secureStore';
 import { requestVideoStart, requestVideoStatus } from '@/src/lib/videoAnalyzeClient';
-import { VIDEO_ANALYZE_RESUME_HINT, VIDEO_ANALYZE_SERVER_HINT, waitForClipPoll } from '@/src/lib/videoAnalyzePollWait';
+import { resetRequestBudgetForTests } from '@/src/lib/videoAnalyzeFlow';
+import { VIDEO_ANALYZE_RESUME_HINT, waitForClipPoll } from '@/src/lib/videoAnalyzePollWait';
 import { resetVideoAnalysisRunForTests, startVideoAnalysis, videoAnalysisInFlight } from '@/src/lib/videoAnalyzeRun';
 import {
   clearVideoAnalyzeSession,
@@ -60,12 +61,30 @@ jest.mock('@/src/lib/videoAnalyzePollWait', () => {
     '@/src/lib/videoAnalyzePollWait',
   );
   const bucket: Array<() => void> = [];
+  const RealDate = Date;
+  const clock = { now: RealDate.now() };
+  class MockDate extends RealDate {
+    constructor(...args: unknown[]) {
+      if (args.length === 0) super(clock.now);
+      else super(...(args as ConstructorParameters<typeof RealDate>));
+    }
+    static now(): number {
+      return clock.now;
+    }
+  }
+  global.Date = MockDate as DateConstructor;
   (globalThis as { __pendingClipPolls?: Array<() => void> }).__pendingClipPolls = bucket;
+  (globalThis as { __restoreClipPollClock?: () => void }).__restoreClipPollClock = () => {
+    global.Date = RealDate;
+  };
   return {
     ...actual,
-    waitForClipPoll: () =>
+    waitForClipPoll: (ms: number) =>
       new Promise<void>((resolve) => {
-        bucket.push(resolve);
+        bucket.push(() => {
+          clock.now += ms;
+          resolve();
+        });
       }),
   };
 });
@@ -133,11 +152,19 @@ function pendingPolls(): Array<() => void> {
   return (globalThis as { __pendingClipPolls?: Array<() => void> }).__pendingClipPolls ?? [];
 }
 
+const NEUTRAL_HINT = '解析はサーバーで行います。区間をすべて送り終えるまではアプリを開いたままにしてください。';
+const ALL_SENT_HINT = '全区間をサーバーに送りました。アプリを閉じても解析は進みます。あとで開くと結果を受け取れます。';
+
 describe('import video resume', () => {
+  afterAll(() => {
+    (globalThis as { __restoreClipPollClock?: () => void }).__restoreClipPollClock?.();
+  });
+
   beforeEach(() => {
     jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
     pendingPolls().splice(0, pendingPolls().length);
     resetVideoAnalysisRunForTests();
+    resetRequestBudgetForTests();
     clearVideoAnalyzeSession();
     mockPush.mockClear();
     startMock.mockReset();
@@ -167,7 +194,8 @@ describe('import video resume', () => {
       screen.getByPlaceholderText('https://...'),
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
     );
-    expect(screen.getByText(VIDEO_ANALYZE_SERVER_HINT)).toBeTruthy();
+    expect(screen.getByText(NEUTRAL_HINT)).toBeTruthy();
+    expect(screen.queryByText(/閉じても/)).toBeNull();
     expect(screen.getByText('動画を解析する')).toBeTruthy();
   });
 
@@ -184,7 +212,8 @@ describe('import video resume', () => {
     const first = await render(<ImportScreen />);
     expect(await screen.findByText('中断した解析を続ける')).toBeTruthy();
     expect(screen.getByText(VIDEO_ANALYZE_RESUME_HINT)).toBeTruthy();
-    expect(screen.getByText(VIDEO_ANALYZE_SERVER_HINT)).toBeTruthy();
+    expect(screen.getByText(ALL_SENT_HINT)).toBeTruthy();
+    expect(screen.getByText('サーバーで解析中：区間 1 個のうち 完了 0・解析中 1')).toBeTruthy();
     await waitFor(() => {
       expect(screen.getByPlaceholderText('端末にだけ保存').props.value).toBe('device-token');
     });
@@ -231,6 +260,32 @@ describe('import video resume', () => {
     await waitFor(() => expect(mockPush).toHaveBeenCalled());
     expect(startMock).not.toHaveBeenCalled();
     expect(statusMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows stored progress and the unsent stage hint after a cold start', async () => {
+    putVideoAnalyzeSession({
+      videoId: 'dQw4w9WgXcQ',
+      sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      createdAtIso: new Date().toISOString(),
+      durationSec: 80,
+      clips: [
+        { start: 0, end: 20, handle: 'h.0', status: 'in_progress' },
+        { start: 20, end: 40, handle: 'h.20', status: 'in_progress' },
+        { start: 40, end: 60, handle: null, status: 'unpolled' },
+        { start: 60, end: 80, handle: null, status: 'unpolled' },
+      ],
+    });
+    await flushVideoAnalyzeSessionStore();
+    forgetVideoAnalyzeSessionMemoryForTests();
+    await render(<ImportScreen />);
+    expect(await screen.findByText('中断した解析を続ける')).toBeTruthy();
+    expect(screen.getByText(/完了 0・解析中 2・未開始 2/)).toBeTruthy();
+    expect(
+      screen.getByText(
+        '区間 3〜4 はサーバーに送る前にアプリが閉じられたため未開始です。「中断した解析を続ける」は送った区間の結果だけを受け取ります。全区間をやり直すには「動画を解析する」を押してください。',
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(ALL_SENT_HINT)).toBeNull();
   });
 
   it('does not offer resume for a stored session with no handle yet', async () => {
@@ -303,10 +358,11 @@ describe('import video resume', () => {
     forgetVideoAnalyzeSessionMemoryForTests();
     await render(<ImportScreen />);
     expect(await screen.findByText('中断した解析を続ける')).toBeTruthy();
+    expect(screen.getByText('サーバーで解析中：区間 1 個のうち 完了 0・解析中 1')).toBeTruthy();
     expect(screen.getByPlaceholderText('端末にだけ保存').props.value).toBe('');
     await fireEvent.press(screen.getByText('中断した解析を続ける'));
     expect(Alert.alert).not.toHaveBeenCalled();
-    expect(screen.queryByText('サーバーで解析中：区間 1 個のうち 完了 0・解析中 1')).toBeNull();
+    expect(statusMock).not.toHaveBeenCalled();
     await act(async () => {
       resolveToken('device-token');
     });
@@ -342,10 +398,14 @@ describe('import video resume', () => {
       sleep: (ms) => waitForClipPoll(ms),
     });
     expect(
-      await screen.findByText(/今日の解析回数の上限に達したため、区間 3〜4 は解析を始められませんでした/),
+      await screen.findByText(
+        /解析回数の上限（1日の上限、または短時間のリクエスト数の上限）に達したため、区間 3〜4 は解析を始められませんでした/,
+      ),
     ).toBeTruthy();
     expect(screen.getByText(/完了 0・解析中 2・失敗 1・未開始 1/)).toBeTruthy();
-    expect(screen.getByText(/区間 3（0:40〜1:00）：失敗（今日の解析回数の上限に達しました）/)).toBeTruthy();
+    expect(
+      screen.getByText(/区間 3（0:40〜1:00）：失敗（サーバーが混み合っています。少し待ってから「中断した解析を続ける」を押してください）/),
+    ).toBeTruthy();
     expect(startMock.mock.calls.map((call) => call[0].start)).toEqual([0, 20, 40]);
     await waitFor(() => expect(statusMock).toHaveBeenCalledTimes(2));
     expect(statusMock.mock.calls.map((call) => call[0].start)).toEqual([0, 20]);

@@ -1,13 +1,5 @@
 import { AppState, type AppStateStatus } from 'react-native';
 
-/**
- * Shown before and during clip analysis. Each clip is a server-side Gemini
- * job. Closing the app does not stop jobs that have already started.
- * Opening it later only collects the finished results.
- */
-export const VIDEO_ANALYZE_SERVER_HINT =
-  '解析はサーバーで進みます。アプリを閉じても大丈夫です。あとで開くと結果を受け取れます。';
-
 /** Shown next to resume. Resume only collects handles that were already started. */
 export const VIDEO_ANALYZE_RESUME_HINT =
   'サーバーで進んでいた解析の結果を受け取ります（回数は減りません）。';

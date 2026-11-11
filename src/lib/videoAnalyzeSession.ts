@@ -2,6 +2,8 @@ import { secureDelete, secureGet, secureSet } from '@/src/lib/secureStore';
 import { SESSION_TTL_MS } from '@/src/shared/gemini/constants';
 import type { DescriptionLine, SourceMeta } from '@/src/shared/reconcile/types';
 
+import { decodeStartFailureNotice, encodeStartFailureNotice, type StoredStartNotice } from './videoAnalyzeNotice';
+
 /** SecureStore key. Alphanumeric, ".", "-", and "_" only. Not a secret. */
 const STORAGE_KEY = 'video_analyze_session';
 
@@ -49,7 +51,9 @@ export type VideoAnalyzeSession = {
   warning?: 'duration_unknown';
   /**
    * In-memory note for the open run (a partial start failure).
-   * Not written to SecureStore: the stored record stays handles and statuses only.
+   * A known start-failure sentence is stored as a short code and rebuilt on read.
+   * Free text is kept in memory only. The code is dropped if the record would
+   * pass the SecureStore cap.
    */
   notice?: string;
 };
@@ -215,13 +219,18 @@ async function deleteStored(): Promise<boolean> {
   return false;
 }
 
-function compactRecord(session: VideoAnalyzeSession, handlesInline: boolean): Record<string, unknown> {
+function compactRecord(
+  session: VideoAnalyzeSession,
+  handlesInline: boolean,
+  notice: StoredStartNotice | null,
+): Record<string, unknown> {
   return {
     videoId: session.videoId,
     sourceUrl: session.sourceUrl,
     createdAtIso: session.createdAtIso,
     ...(session.durationSec !== undefined ? { durationSec: session.durationSec } : {}),
     ...(session.warning ? { warning: session.warning } : {}),
+    ...(notice ? { n: notice } : {}),
     clips: session.clips.map((clip, index) => {
       const reason = storedReason(clip);
       if (handlesInline) {
@@ -253,31 +262,33 @@ function compactRecord(session: VideoAnalyzeSession, handlesInline: boolean): Re
   };
 }
 
-async function writeCompact(rev: number, snapshot: VideoAnalyzeSession): Promise<void> {
-  const inline = JSON.stringify(compactRecord(snapshot, true));
+/** Write one shape. False when it cannot fit, with nothing written for that attempt. */
+async function writeFitting(
+  rev: number,
+  snapshot: VideoAnalyzeSession,
+  notice: StoredStartNotice | null,
+): Promise<boolean> {
+  const inline = JSON.stringify(compactRecord(snapshot, true, notice));
   if (inline.length <= SECURE_VALUE_LIMIT) {
     await secureSet(STORAGE_KEY, inline);
-    if (revision !== rev) return;
+    if (revision !== rev) return true;
     await deleteSplitHandles();
     if (revision === rev) setPersistNotice(null);
-    return;
+    return true;
   }
-  const shell = JSON.stringify(compactRecord(snapshot, false));
+  const shell = JSON.stringify(compactRecord(snapshot, false, notice));
   const handlesFit =
     snapshot.clips.length <= MAX_SPLIT_SLOTS &&
     shell.length <= SECURE_VALUE_LIMIT &&
     snapshot.clips.every((clip) => (clip.handle?.length ?? 0) <= SECURE_VALUE_LIMIT);
-  if (!handlesFit) {
-    if (revision === rev) setPersistNotice(VIDEO_ANALYZE_PERSIST_NOTICE);
-    return;
-  }
+  if (!handlesFit) return false;
   await secureSet(STORAGE_KEY, shell);
-  if (revision !== rev) return;
+  if (revision !== rev) return true;
   for (let index = 0; index < snapshot.clips.length; index += 1) {
     const handle = snapshot.clips[index]?.handle;
     if (!handle) continue;
     await secureSet(handleKey(index), handle);
-    if (revision !== rev) return;
+    if (revision !== rev) return true;
   }
   for (let index = 0; index < MAX_SPLIT_SLOTS; index += 1) {
     if (snapshot.clips[index]?.handle) continue;
@@ -285,11 +296,20 @@ async function writeCompact(rev: number, snapshot: VideoAnalyzeSession): Promise
       await secureDelete(handleKey(index));
     } catch {
       if (revision === rev) setPersistNotice(VIDEO_ANALYZE_PERSIST_NOTICE);
-      return;
+      return true;
     }
-    if (revision !== rev) return;
+    if (revision !== rev) return true;
   }
   if (revision === rev) setPersistNotice(null);
+  return true;
+}
+
+async function writeCompact(rev: number, snapshot: VideoAnalyzeSession): Promise<void> {
+  const notice = snapshot.notice ? encodeStartFailureNotice(snapshot.notice) : null;
+  if (await writeFitting(rev, snapshot, notice)) return;
+  // The notice is the first thing dropped when the record would pass the cap.
+  if (notice && (await writeFitting(rev, snapshot, null))) return;
+  if (revision === rev) setPersistNotice(VIDEO_ANALYZE_PERSIST_NOTICE);
 }
 
 function persistSnapshot(rev: number, snapshot: VideoAnalyzeSession): void {
@@ -463,7 +483,19 @@ function parseStoredSession(raw: string, handles: ReadonlyMap<number, string> = 
   if (record.warning === 'duration_unknown') session.warning = 'duration_unknown';
   const description = parseDescription(record.description);
   if (description) session.description = description;
+  const notice = noticeFromStored(record.n);
+  if (notice) session.notice = notice;
   return session;
+}
+
+/** Rebuild a start-failure sentence. Anything else, including free text, is ignored. */
+function noticeFromStored(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  if (row.k !== 'rl' && row.k !== 'qe' && row.k !== 'gen') return undefined;
+  if (typeof row.f !== 'number' || typeof row.t !== 'number') return undefined;
+  if (row.s !== 0 && row.s !== 1) return undefined;
+  return decodeStartFailureNotice({ k: row.k, f: row.f, t: row.t, s: row.s }) ?? undefined;
 }
 
 /**

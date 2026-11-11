@@ -6,15 +6,21 @@ import { secureDelete, secureGet, secureSet } from '@/src/lib/secureStore';
 import type { VideoStartResult, VideoStatusResult } from './videoAnalyzeClient';
 import {
   buildReconcileInput,
+  clipFailureReasonJa,
   coverageFromClipResults,
   createRequestBudget,
   descriptionLinesFromDraft,
   formatVideoAnalyzeProgress,
+  MIN_ROUND_GAP_MS,
   REQUEST_BUDGET_LIMIT,
   REQUEST_BUDGET_WINDOW_MS,
+  resetRequestBudgetForTests,
   runClips,
+  startFailureNotice,
+  STATUS_RATE_LIMITED_JA,
   STATUS_SPACING_MS,
   shouldOfferVideoAnalysis,
+  videoAnalyzeStageHint,
   VideoPollStoppedError,
 } from './videoAnalyzeFlow';
 import { waitUntilPollOrForeground, type PollActivity } from './videoAnalyzePollWait';
@@ -84,6 +90,7 @@ describe('videoAnalyzeFlow helpers', () => {
       failed: [
         [20, 40],
         [30, 50],
+        [40, 60],
       ],
       durationSec: 90,
     });
@@ -102,6 +109,10 @@ describe('videoAnalyzeFlow helpers', () => {
 });
 
 describe('runClips', () => {
+  beforeEach(() => {
+    resetRequestBudgetForTests();
+  });
+
   it('starts every clip before polling, resumes from a known id, and records a failed start', async () => {
     const calls: string[] = [];
     let now = 1_000;
@@ -293,6 +304,7 @@ describe('runClips', () => {
       onSession: () => undefined,
       pollIntervalMs: 8000,
       statusSpacingMs: 0,
+      minRoundGapMs: 0,
       giveUpMs: 60_000,
     });
 
@@ -462,6 +474,7 @@ describe('runClips', () => {
           giveUpMs: 60_000,
           pollIntervalMs: 1,
           statusSpacingMs: 0,
+          minRoundGapMs: 0,
         });
         expect(requestVideoStatus).toHaveBeenCalledTimes(2);
         expect(result.clips[0]).toMatchObject({ status: 'failed', errorCode: code });
@@ -491,6 +504,7 @@ describe('runClips', () => {
         giveUpMs: 60_000,
         pollIntervalMs: 1,
         statusSpacingMs: 0,
+        minRoundGapMs: 0,
       });
       expect(polls).toBe(2);
       expect(result.clips[0]?.status).toBe('completed');
@@ -520,6 +534,7 @@ describe('runClips', () => {
         giveUpMs: 60_000,
         pollIntervalMs: 1,
         statusSpacingMs: 0,
+        minRoundGapMs: 0,
       });
       expect(polls).toBe(3);
       expect(result.clips[0]).toMatchObject({ status: 'failed', errorCode: 'invalid_interaction' });
@@ -738,7 +753,7 @@ describe('runClips', () => {
   it.each([
     [
       'rate_limited',
-      '今日の解析回数の上限に達したため、区間 3〜4 は解析を始められませんでした。始められた区間だけで下書きを作ります。',
+      '解析回数の上限（1日の上限、または短時間のリクエスト数の上限）に達したため、区間 3〜4 は解析を始められませんでした。始められた区間だけで下書きを作ります。',
     ],
     [
       'quota_exhausted',
@@ -921,6 +936,7 @@ describe('runClips', () => {
       onSession: () => undefined,
       pollIntervalMs: 60_000,
       statusSpacingMs: 60_000,
+      minRoundGapMs: 0,
       giveUpMs: 1_000_000,
     });
 
@@ -960,6 +976,7 @@ describe('runClips', () => {
       sleep,
       onSession: () => undefined,
       giveUpMs: 1_000_000,
+      minRoundGapMs: 0,
     };
     const handled = (starts: number[]): VideoAnalyzeSession => ({
       ...fourClips(),
@@ -1067,6 +1084,7 @@ describe('runClips', () => {
       },
       pollIntervalMs: 50,
       statusSpacingMs: 0,
+      minRoundGapMs: 0,
       giveUpMs: 1_000,
       onSession: () => undefined,
     });
@@ -1100,6 +1118,7 @@ describe('runClips', () => {
       nowMs: () => 0,
       sleep: async () => undefined,
       statusSpacingMs: 0,
+      minRoundGapMs: 0,
       pollIntervalMs: 10,
       giveUpMs: 60_000,
       onSession: () => undefined,
@@ -1133,12 +1152,13 @@ describe('runClips', () => {
         now = createdAt + 1_000;
       },
       statusSpacingMs: 0,
+      minRoundGapMs: 0,
       pollIntervalMs: 10,
       giveUpMs: 1_000,
       onSession: () => undefined,
     });
     expect(polls).toBe(2);
-    expect(result.clips[0]).toMatchObject({ status: 'timeout', errorCode: 'timeout', handle: 'open-handle' });
+    expect(result.clips[0]).toMatchObject({ status: 'timeout', errorCode: 'rate_limited', handle: 'open-handle' });
     expect(result.session.clips[0]).toMatchObject({ status: 'in_progress', handle: 'open-handle' });
     expect(result.session.clips[0]?.reason).toBeUndefined();
     const kept = result.session.clips[0];
@@ -1164,7 +1184,7 @@ describe('runClips', () => {
       onSession: () => undefined,
     });
     expect(result.notice).toBe(
-      '今日の解析回数の上限に達したため、区間 1〜4 は解析を始められませんでした。',
+      '解析回数の上限（1日の上限、または短時間のリクエスト数の上限）に達したため、区間 1〜4 は解析を始められませんでした。',
     );
   });
 
@@ -1219,6 +1239,7 @@ describe('runClips', () => {
         nowMs: () => 0,
         sleep: async () => undefined,
         statusSpacingMs: 0,
+        minRoundGapMs: 0,
         onSession: (session) => {
           seen.push(session);
           putVideoAnalyzeSession(session);
@@ -1237,10 +1258,11 @@ describe('runClips', () => {
       expect(readVideoAnalyzeSession()?.notice).toBe(withNotice.notice);
       expect([...store.values()].join('\n').includes('区間 3')).toBe(false);
       expect([...store.values()].join('\n').includes('切る')).toBe(false);
+      expect([...store.values()].join('\n').includes('"k":"gen"')).toBe(true);
       forgetVideoAnalyzeSessionMemoryForTests();
       const hydrated = await hydrateVideoAnalyzeSession();
       expect(hydrated?.clips).toEqual(during?.clips);
-      expect(hydrated?.notice).toBeUndefined();
+      expect(hydrated?.notice).toBe(withNotice.notice);
     } finally {
       if (prevGet) secureGetMock.mockImplementation(prevGet);
       if (prevSet) secureSetMock.mockImplementation(prevSet);
@@ -1324,6 +1346,149 @@ describe('runClips', () => {
       maxInWindow = Math.max(maxInWindow, right - left + 1);
     }
     expect(maxInWindow).toBeLessThanOrEqual(REQUEST_BUDGET_LIMIT);
+  });
+
+  it('keeps one plan, four starts, and 30 minutes of polling inside 27 calls per 600s when sleeps wake early', async () => {
+    expect(REQUEST_BUDGET_LIMIT).toBe(27);
+    expect(REQUEST_BUDGET_WINDOW_MS).toBe(600_000);
+    const windowMs = REQUEST_BUDGET_WINDOW_MS;
+    const halfHourMs = 30 * 60 * 1000;
+    let now = 0;
+    let wakeTick = 0;
+    let earlyWakes = 0;
+    const stamps: number[] = [0];
+    const inWindow = (at: number) => stamps.filter((t) => t > at - windowMs && t <= at).length;
+
+    const result = await runClips({
+      session: {
+        videoId: 'dQw4w9WgXcQ',
+        sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        createdAtIso: '2026-06-01T00:00:00.000Z',
+        durationSec: 80,
+        clips: [0, 1, 2, 3].map((index) => ({
+          start: index * 20,
+          end: index * 20 + 20,
+          handle: null,
+          status: 'unpolled' as const,
+        })),
+      },
+      allowStart: true,
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: {
+        requestVideoStart: async (input) => {
+          stamps.push(now);
+          return {
+            ok: true,
+            handle: `h.${input.start}`,
+            videoId: 'dQw4w9WgXcQ',
+            start: input.start,
+            end: input.end,
+          };
+        },
+        requestVideoStatus: async () => {
+          stamps.push(now);
+          if (now >= halfHourMs) return { ok: true, status: 'completed', observations: [] };
+          return { ok: true, status: 'in_progress' };
+        },
+      },
+      nowMs: () => now,
+      sleep: async (ms) => {
+        wakeTick += 1;
+        if (ms > 2_000 && wakeTick % 3 !== 0) {
+          earlyWakes += 1;
+          now += Math.min(1_000, ms);
+          return;
+        }
+        now += ms;
+      },
+      onSession: () => undefined,
+      giveUpMs: 40 * 60 * 1000,
+      pollIntervalMs: 8_000,
+      statusSpacingMs: STATUS_SPACING_MS,
+      minRoundGapMs: MIN_ROUND_GAP_MS,
+    });
+
+    expect(earlyWakes).toBeGreaterThan(10);
+    expect(now).toBeGreaterThanOrEqual(halfHourMs);
+    expect(result.clips.every((clip) => clip.status === 'completed')).toBe(true);
+    expect(stamps.length).toBeGreaterThan(REQUEST_BUDGET_LIMIT);
+    for (const at of stamps) expect(inWindow(at)).toBeLessThanOrEqual(REQUEST_BUDGET_LIMIT);
+    const sorted = [...stamps].sort((a, b) => a - b);
+    let maxInWindow = 0;
+    let left = 0;
+    for (let right = 0; right < sorted.length; right += 1) {
+      while ((sorted[right] ?? 0) - (sorted[left] ?? 0) >= windowMs) left += 1;
+      maxInWindow = Math.max(maxInWindow, right - left + 1);
+    }
+    expect(maxInWindow).toBeLessThanOrEqual(REQUEST_BUDGET_LIMIT);
+  });
+
+  it('shares the request window between a fresh run and an immediate resume', async () => {
+    let now = 0;
+    const sleep = async (ms: number) => {
+      now += ms;
+    };
+    const base = {
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      nowMs: () => now,
+      sleep,
+      onSession: () => undefined,
+      budgetLimit: 9,
+      budgetWindowMs: 600_000,
+      minRoundGapMs: 0,
+      statusSpacingMs: 0,
+      pollIntervalMs: 1,
+      giveUpMs: 60_000,
+    };
+    const fresh = await runClips({
+      ...base,
+      allowStart: true,
+      session: {
+        videoId: 'dQw4w9WgXcQ',
+        sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        createdAtIso: '2026-06-01T00:00:00.000Z',
+        durationSec: 80,
+        clips: [0, 20, 40, 60].map((start) => ({
+          start,
+          end: start + 20,
+          handle: null,
+          status: 'unpolled' as const,
+        })),
+      },
+      client: {
+        requestVideoStart: async (input) => ({
+          ok: true,
+          handle: `h.${input.start}`,
+          videoId: 'dQw4w9WgXcQ',
+          start: input.start,
+          end: input.end,
+        }),
+        requestVideoStatus: async () => ({ ok: true, status: 'completed', observations: [] }),
+      },
+    });
+    expect(now).toBe(0);
+    expect(fresh.clips.every((clip) => clip.status === 'completed')).toBe(true);
+    const resumeAt: number[] = [];
+    await runClips({
+      ...base,
+      allowStart: false,
+      session: fresh.session,
+      client: {
+        requestVideoStart: async () => {
+          throw new Error('resume must not start');
+        },
+        requestVideoStatus: async () => {
+          resumeAt.push(now);
+          return { ok: true, status: 'completed', observations: [] };
+        },
+      },
+    });
+    expect(resumeAt).toHaveLength(4);
+    expect(resumeAt[0]).toBeGreaterThanOrEqual(600_000);
   });
 });
 
@@ -1416,5 +1581,94 @@ describe('formatVideoAnalyzeProgress', () => {
         }),
       ),
     ).toBe(`サーバーで解析中：区間 1 個のうち 完了 0・解析中 1\n長さが不明なため先頭3分だけを解析します\n${notice}`);
+  });
+});
+
+function stageSession(clips: VideoAnalyzeSession['clips']): VideoAnalyzeSession {
+  return {
+    videoId: 'dQw4w9WgXcQ',
+    sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    createdAtIso: '2026-06-01T00:00:00.000Z',
+    clips,
+  };
+}
+
+describe('videoAnalyzeStageHint', () => {
+  const neutral = '解析はサーバーで行います。区間をすべて送り終えるまではアプリを開いたままにしてください。';
+  const allSent = '全区間をサーバーに送りました。アプリを閉じても解析は進みます。あとで開くと結果を受け取れます。';
+
+  it('does not claim that closing is safe before a session exists', () => {
+    expect(videoAnalyzeStageHint(null)).toBe(neutral);
+    expect(videoAnalyzeStageHint(null, { running: false })).not.toContain('閉じても');
+  });
+
+  it('counts handles and terminal clips as sent while a run is sending the rest', () => {
+    const sending = stageSession([
+      { start: 0, end: 20, handle: 'h0', status: 'unpolled' },
+      { start: 20, end: 40, handle: 'h20', status: 'unpolled' },
+      { start: 40, end: 60, handle: null, status: 'unpolled' },
+      { start: 60, end: 80, handle: null, status: 'unpolled' },
+    ]);
+    expect(videoAnalyzeStageHint(sending, { running: true })).toBe(
+      '区間をサーバーに送っています（2/4）。送り終わるまでアプリを開いたままにしてください。',
+    );
+    const failedCounts = stageSession([
+      { start: 0, end: 20, handle: 'h0', status: 'unpolled' },
+      { start: 20, end: 40, handle: null, status: 'failed' },
+      { start: 40, end: 60, handle: null, status: 'unpolled' },
+      { start: 60, end: 80, handle: null, status: 'unpolled' },
+    ]);
+    expect(videoAnalyzeStageHint(failedCounts, { running: true })).toBe(
+      '区間をサーバーに送っています（2/4）。送り終わるまでアプリを開いたままにしてください。',
+    );
+  });
+
+  it('says every clip was sent once each one has a handle or is terminal', () => {
+    expect(
+      videoAnalyzeStageHint(
+        stageSession([
+          { start: 0, end: 20, handle: 'h0', status: 'in_progress' },
+          { start: 20, end: 40, handle: null, status: 'failed' },
+          { start: 40, end: 60, handle: null, status: 'cancelled' },
+          { start: 60, end: 80, handle: 'h60', status: 'unpolled' },
+        ]),
+        { running: true },
+      ),
+    ).toBe(allSent);
+  });
+
+  it('names the unsent span after a cold start, including a single clip', () => {
+    const cold = stageSession([
+      { start: 0, end: 20, handle: 'h0', status: 'in_progress' },
+      { start: 20, end: 40, handle: 'h20', status: 'in_progress' },
+      { start: 40, end: 60, handle: null, status: 'unpolled' },
+      { start: 60, end: 80, handle: null, status: 'unpolled' },
+    ]);
+    expect(videoAnalyzeStageHint(cold, { running: false })).toBe(
+      '区間 3〜4 はサーバーに送る前にアプリが閉じられたため未開始です。「中断した解析を続ける」は送った区間の結果だけを受け取ります。全区間をやり直すには「動画を解析する」を押してください。',
+    );
+    const one = stageSession([
+      { start: 0, end: 20, handle: 'h0', status: 'in_progress' },
+      { start: 20, end: 40, handle: 'h20', status: 'completed' },
+      { start: 40, end: 60, handle: 'h40', status: 'in_progress' },
+      { start: 60, end: 80, handle: null, status: 'unpolled' },
+    ]);
+    expect(videoAnalyzeStageHint(one)).toContain('区間 4 はサーバーに送る前にアプリが閉じられたため未開始です。');
+    expect(videoAnalyzeStageHint(one)).not.toContain('区間 4〜4');
+  });
+});
+
+describe('start and status rate_limited wording', () => {
+  it('uses the daily-or-burst sentence for a start and the busy sentence for a status', () => {
+    expect(MIN_ROUND_GAP_MS).toBe(15_000);
+    expect(startFailureNotice('rate_limited', 3, 4, true)).toBe(
+      '解析回数の上限（1日の上限、または短時間のリクエスト数の上限）に達したため、区間 3〜4 は解析を始められませんでした。始められた区間だけで下書きを作ります。',
+    );
+    expect(startFailureNotice('rate_limited', 1, 1, false)).toBe(
+      '解析回数の上限（1日の上限、または短時間のリクエスト数の上限）に達したため、区間 1 は解析を始められませんでした。',
+    );
+    expect(clipFailureReasonJa('rate_limited')).toBe(STATUS_RATE_LIMITED_JA);
+    expect(clipFailureReasonJa('timeout')).toBe('時間内に終わりませんでした');
+    expect(STATUS_RATE_LIMITED_JA).not.toContain('今日の解析回数');
   });
 });

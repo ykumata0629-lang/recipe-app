@@ -6,7 +6,9 @@ import {
   CLIP_GIVE_UP_RESUME_JA,
   clipFailureReasonJa,
   coverageFromClipResults,
+  NOT_STARTED_CLOSED_JA,
   runClips,
+  STATUS_RATE_LIMITED_RESUME_JA,
   type ClipRunResult,
   type VideoAnalyzeCaller,
 } from './videoAnalyzeFlow';
@@ -44,6 +46,9 @@ export type StartVideoAnalysisInput = {
   pollIntervalMs?: number;
   giveUpMs?: number;
   statusSpacingMs?: number;
+  budgetLimit?: number;
+  budgetWindowMs?: number;
+  minRoundGapMs?: number;
 };
 
 type ActiveRun = {
@@ -171,6 +176,9 @@ async function runAnalysis(
       pollIntervalMs: input.pollIntervalMs,
       giveUpMs: input.giveUpMs,
       statusSpacingMs: input.statusSpacingMs,
+      budgetLimit: input.budgetLimit,
+      budgetWindowMs: input.budgetWindowMs,
+      minRoundGapMs: input.minRoundGapMs,
       onSession: async (next) => {
         putVideoAnalyzeSession(next);
         emitSession(next);
@@ -213,13 +221,13 @@ function finishOutcome(
   outcome: Awaited<ReturnType<typeof runClips>>,
   input: StartVideoAnalysisInput,
 ): VideoAnalysisResult {
-  if (runLeftClipOpen(outcome)) {
-    const canResume = isSessionResumable(outcome.session, input.nowMs());
-    if (!canResume) clearVideoAnalyzeSession();
+  const leftOpen = runLeftClipOpen(outcome);
+  if (leftOpen && isSessionResumable(outcome.session, input.nowMs())) {
+    const rateLimited = outcome.clips.some((clip) => clip.status === 'timeout' && clip.errorCode === 'rate_limited');
     return {
       type: 'failed',
-      message: canResume ? CLIP_GIVE_UP_RESUME_JA : '時間内に受け取れませんでした。',
-      canResume,
+      message: rateLimited ? STATUS_RATE_LIMITED_RESUME_JA : CLIP_GIVE_UP_RESUME_JA,
+      canResume: true,
     };
   }
   const observations = outcome.clips.flatMap((clip) => clip.observations);
@@ -233,7 +241,9 @@ function finishOutcome(
         clip.status === 'timeout' ||
         clip.status === 'not_started',
     );
-  if (everyClipFailed && observations.length === 0) {
+  // A non-resumable give-up still builds a draft so finished observations
+  // and the open clips (shown as failed) are not thrown away.
+  if (!leftOpen && everyClipFailed && observations.length === 0) {
     const canResume = isSessionResumable(outcome.session, input.nowMs());
     if (!canResume) clearVideoAnalyzeSession();
     return {
@@ -250,7 +260,7 @@ function finishOutcome(
     ...(outcome.session.description ? { description: outcome.session.description } : {}),
   });
   const draft = reconcileDraft(reconcileInput);
-  const failedClips = reviewClipFailures(outcome.clips);
+  const failedClips = reviewClipFailures(outcome.clips, input.mode);
   const reviewId = putVideoReviewSession({
     sourceUrl: outcome.session.sourceUrl,
     videoId: outcome.session.videoId,
@@ -264,12 +274,21 @@ function finishOutcome(
   return outcome.notice ? { type: 'review', reviewId, notice: outcome.notice } : { type: 'review', reviewId };
 }
 
-/** Failed, cancelled, and give-up clips. The phrase is fixed Japanese. */
-function reviewClipFailures(clips: ClipRunResult[]): VideoReviewClipFailure[] {
+/**
+ * Failed, cancelled, give-up, and (on resume) never-sent clips.
+ * A fresh run's not_started tail keeps the start-failure notice instead of
+ * the app-closed phrase. The phrase is fixed Japanese.
+ */
+function reviewClipFailures(clips: ClipRunResult[], mode: 'fresh' | 'resume'): VideoReviewClipFailure[] {
   const rows: VideoReviewClipFailure[] = [];
   for (const clip of clips) {
+    if (clip.status === 'not_started') {
+      if (mode !== 'resume') continue;
+      rows.push({ start: clip.start, end: clip.end, reasonJa: NOT_STARTED_CLOSED_JA });
+      continue;
+    }
     if (clip.status !== 'failed' && clip.status !== 'cancelled' && clip.status !== 'timeout') continue;
-    const code = clip.status === 'cancelled' ? 'cancelled' : clip.status === 'timeout' ? 'timeout' : clip.errorCode;
+    const code = clip.status === 'cancelled' ? 'cancelled' : clip.errorCode;
     rows.push({ start: clip.start, end: clip.end, reasonJa: clipFailureReasonJa(code) });
   }
   return rows;

@@ -38,8 +38,9 @@ import {
   descriptionLinesFromDraft,
   formatVideoAnalyzeProgress,
   shouldOfferVideoAnalysis,
+  videoAnalyzeStageHint,
 } from '@/src/lib/videoAnalyzeFlow';
-import { VIDEO_ANALYZE_RESUME_HINT, VIDEO_ANALYZE_SERVER_HINT, waitForClipPoll } from '@/src/lib/videoAnalyzePollWait';
+import { VIDEO_ANALYZE_RESUME_HINT, waitForClipPoll } from '@/src/lib/videoAnalyzePollWait';
 import {
   registerVideoAnalysisListener,
   startVideoAnalysis,
@@ -93,6 +94,7 @@ export default function ImportScreen() {
   const [storedConsent, setStoredConsent] = useState<YoutubeConsent | null>(null);
   const [heldDraft, setHeldDraft] = useState<ExtractedDraft | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
+  const [analyzeSession, setAnalyzeSession] = useState<VideoAnalyzeSession | null>(null);
   const [canResume, setCanResume] = useState(false);
   const [analysisRunning, setAnalysisRunning] = useState(false);
   const [persistNotice, setPersistNotice] = useState<string | null>(() => readVideoAnalyzePersistNotice());
@@ -113,6 +115,7 @@ export default function ImportScreen() {
     const listener: VideoAnalysisListener = {
       onSession(session) {
         setAnalysisRunning(true);
+        setAnalyzeSession(session);
         setBusy(true);
         setCanResume(false);
         setProgress(formatProgress(session));
@@ -123,10 +126,12 @@ export default function ImportScreen() {
         if (result.type === 'review') {
           setCanResume(false);
           setProgress(null);
+          setAnalyzeSession(null);
           routerRef.current.push({ pathname: '/recipe/video-review', params: { reviewId: result.reviewId } });
           return;
         }
         setProgress(null);
+        if (!result.canResume) setAnalyzeSession(null);
         if (result.type === 'failed') {
           setCanResume(result.canResume);
           setNotice(result.message);
@@ -142,7 +147,12 @@ export default function ImportScreen() {
     if (!videoAnalysisInFlight()) {
       void hydrateVideoAnalyzeSession().then((existing) => {
         if (cancelled || videoAnalysisInFlight()) return;
-        setCanResume(existing != null && isSessionResumable(existing, Date.now()));
+        const resumable = existing != null && isSessionResumable(existing, Date.now());
+        setCanResume(resumable);
+        if (existing && resumable) {
+          setAnalyzeSession(existing);
+          setProgress(formatProgress(existing));
+        }
       });
     }
     return () => {
@@ -259,6 +269,7 @@ export default function ImportScreen() {
       const existing = readVideoAnalyzeSession();
       if (existing) {
         setAnalysisRunning(true);
+        setAnalyzeSession(existing);
         setBusy(true);
         setCanResume(false);
         setProgress(formatProgress(existing));
@@ -266,6 +277,7 @@ export default function ImportScreen() {
       return;
     }
     setAnalysisRunning(true);
+    setAnalyzeSession(session);
     setBusy(true);
     setCanResume(false);
     setProgress(formatProgress(session));
@@ -333,7 +345,10 @@ export default function ImportScreen() {
       setAnalysisRunning(true);
       setBusy(true);
       setCanResume(false);
-      if (running) setProgress(formatProgress(running));
+      if (running) {
+        setAnalyzeSession(running);
+        setProgress(formatProgress(running));
+      }
       setNotice(ANALYSIS_ALREADY_RUNNING);
       Alert.alert('動画解析', ANALYSIS_ALREADY_RUNNING);
       return;
@@ -444,7 +459,7 @@ export default function ImportScreen() {
         </Pressable>
 
         {offerAnalysis || canResume || analysisRunning || progress ? (
-          <Text style={styles.hint}>{VIDEO_ANALYZE_SERVER_HINT}</Text>
+          <Text style={styles.hint}>{videoAnalyzeStageHint(analyzeSession, { running: analysisRunning })}</Text>
         ) : null}
 
         {offerAnalysis ? (
