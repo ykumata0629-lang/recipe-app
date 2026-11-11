@@ -3,6 +3,7 @@ import { reconcileDraft } from '@/src/shared/reconcile/reconcile';
 
 import {
   buildReconcileInput,
+  CLIP_GIVE_UP_RESUME_JA,
   clipFailureReasonJa,
   coverageFromClipResults,
   runClips,
@@ -11,8 +12,10 @@ import {
 } from './videoAnalyzeFlow';
 import {
   clearVideoAnalyzeSession,
+  clipCanRefetch,
   flushVideoAnalyzeSessionStore,
   isSessionResumable,
+  noteVideoAnalyzePersistDeferred,
   putVideoAnalyzeSession,
   readVideoAnalyzeSession,
   type VideoAnalyzeSession,
@@ -38,6 +41,9 @@ export type StartVideoAnalysisInput = {
   sleep: (ms: number) => Promise<void>;
   /** 'resume' only polls clips that already have a handle. It never calls start. */
   mode: 'fresh' | 'resume';
+  pollIntervalMs?: number;
+  giveUpMs?: number;
+  statusSpacingMs?: number;
 };
 
 type ActiveRun = {
@@ -48,18 +54,20 @@ type ActiveRun = {
 /** Longest wait for SecureStore before polling continues with the handle in memory. */
 const PERSIST_WAIT_MS = 5_000;
 
-function settleWithin(work: Promise<void>, ms: number): Promise<void> {
+/** True when `work` settled in time. False when the wait expired or the work rejected. */
+function settleWithin(work: Promise<void>, ms: number): Promise<boolean> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), ms);
     work.then(
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
+      () => finish(true),
+      () => finish(false),
     );
   });
 }
@@ -160,13 +168,19 @@ async function runAnalysis(
       nowMs: input.nowMs,
       sleep: input.sleep,
       allowStart: input.mode === 'fresh',
+      pollIntervalMs: input.pollIntervalMs,
+      giveUpMs: input.giveUpMs,
+      statusSpacingMs: input.statusSpacingMs,
       onSession: async (next) => {
         putVideoAnalyzeSession(next);
         emitSession(next);
         // A new handle must reach storage before the next start or any poll,
         // so process death cannot lose it.
         // A store call that never settles must not pin the loop or the lock.
-        await settleWithin(flushVideoAnalyzeSessionStore(), PERSIST_WAIT_MS);
+        // False stops further starts. Handles already started are still polled.
+        const flushed = await settleWithin(flushVideoAnalyzeSessionStore(), PERSIST_WAIT_MS);
+        if (!flushed) noteVideoAnalyzePersistDeferred();
+        return flushed;
       },
     });
     result = finishOutcome(outcome, input);
@@ -183,10 +197,31 @@ async function runAnalysis(
   return result;
 }
 
+/**
+ * A clip this run did not finish. Give-up keeps the handle and a non-terminal
+ * status. A completed clip we could not re-fetch is also still owed a result.
+ */
+function runLeftClipOpen(outcome: { session: VideoAnalyzeSession; clips: ClipRunResult[] }): boolean {
+  if (outcome.clips.some((clip) => clip.status === 'timeout')) return true;
+  return outcome.session.clips.some((clip) => {
+    if (clip.status === 'completed' || clip.status === 'failed' || clip.status === 'cancelled') return false;
+    return clipCanRefetch(clip);
+  });
+}
+
 function finishOutcome(
   outcome: Awaited<ReturnType<typeof runClips>>,
   input: StartVideoAnalysisInput,
 ): VideoAnalysisResult {
+  if (runLeftClipOpen(outcome)) {
+    const canResume = isSessionResumable(outcome.session, input.nowMs());
+    if (!canResume) clearVideoAnalyzeSession();
+    return {
+      type: 'failed',
+      message: canResume ? CLIP_GIVE_UP_RESUME_JA : '時間内に受け取れませんでした。',
+      canResume,
+    };
+  }
   const observations = outcome.clips.flatMap((clip) => clip.observations);
   const everyClipFailed =
     outcome.clips.length > 0 &&
@@ -229,12 +264,12 @@ function finishOutcome(
   return outcome.notice ? { type: 'review', reviewId, notice: outcome.notice } : { type: 'review', reviewId };
 }
 
-/** Coverage 失敗 ranges are failed and cancelled clips. The phrase is fixed Japanese. */
+/** Failed, cancelled, and give-up clips. The phrase is fixed Japanese. */
 function reviewClipFailures(clips: ClipRunResult[]): VideoReviewClipFailure[] {
   const rows: VideoReviewClipFailure[] = [];
   for (const clip of clips) {
-    if (clip.status !== 'failed' && clip.status !== 'cancelled') continue;
-    const code = clip.status === 'cancelled' ? 'cancelled' : clip.errorCode;
+    if (clip.status !== 'failed' && clip.status !== 'cancelled' && clip.status !== 'timeout') continue;
+    const code = clip.status === 'cancelled' ? 'cancelled' : clip.status === 'timeout' ? 'timeout' : clip.errorCode;
     rows.push({ start: clip.start, end: clip.end, reasonJa: clipFailureReasonJa(code) });
   }
   return rows;

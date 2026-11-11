@@ -126,6 +126,7 @@ export default function ImportScreen() {
           routerRef.current.push({ pathname: '/recipe/video-review', params: { reviewId: result.reviewId } });
           return;
         }
+        setProgress(null);
         if (result.type === 'failed') {
           setCanResume(result.canResume);
           setNotice(result.message);
@@ -280,6 +281,7 @@ export default function ImportScreen() {
   };
 
   const planAndRun = async (rawUrl: string) => {
+    setNotice(null);
     if (videoAnalysisInFlight()) {
       setNotice(ANALYSIS_ALREADY_RUNNING);
       Alert.alert('動画解析', ANALYSIS_ALREADY_RUNNING);
@@ -360,6 +362,7 @@ export default function ImportScreen() {
   };
 
   const resumeAnalysis = async () => {
+    setNotice(null);
     const existing = readVideoAnalyzeSession();
     if (!existing || !isSessionResumable(existing, Date.now())) {
       setCanResume(false);

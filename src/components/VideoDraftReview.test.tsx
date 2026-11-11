@@ -1,5 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react-native';
 
+import { buildReconcileInput, coverageFromClipResults } from '@/src/lib/videoAnalyzeFlow';
+import { reconcileDraft } from '@/src/shared/reconcile/reconcile';
 import type { ReconcileDraft } from '@/src/shared/reconcile/types';
 
 import { VideoDraftReview } from './VideoDraftReview';
@@ -73,7 +75,7 @@ describe('VideoDraftReview draft identity', () => {
     expect(onConfirm).not.toHaveBeenCalled();
   });
 
-  it('appends the Japanese reason to a failed coverage range', async () => {
+  it('shows a failed clip reason on its own line next to the merged coverage span', async () => {
     const draft = draftWith('塩');
     draft.coverage = { processed: [[0, 510]], failed: [[510, 608]], unprocessed: [], complete: false };
     await render(
@@ -85,6 +87,47 @@ describe('VideoDraftReview draft identity', () => {
         failedClips={[{ start: 510, end: 608, reasonJa: 'Gemini 側で解析が失敗しました' }]}
       />,
     );
-    expect(screen.getByText('失敗 8:30–10:08（Gemini 側で解析が失敗しました）')).toBeTruthy();
+    expect(screen.getByText('失敗 8:30–10:08')).toBeTruthy();
+    expect(screen.getByText('8:30–10:08（Gemini 側で解析が失敗しました）')).toBeTruthy();
+  });
+
+  it('keeps both reasons when overlapping failed windows merge into one coverage span', async () => {
+    const coverage = coverageFromClipResults(
+      [
+        { start: 0, end: 180, status: 'failed' },
+        { start: 170, end: 350, status: 'failed' },
+      ],
+      520,
+    );
+    const reconciled = reconcileDraft(
+      buildReconcileInput({
+        observations: [],
+        coverage,
+        videoMeta: { retrievedAt: '2026-05-01T00:00:00.000Z', expiresAt: null },
+      }),
+    );
+    expect(reconciled.coverage.failed).toEqual([[0, 350]]);
+    const draft = draftWith('塩');
+    draft.coverage = {
+      processed: [[350, 520]],
+      failed: reconciled.coverage.failed,
+      unprocessed: [],
+      complete: false,
+    };
+    await render(
+      <VideoDraftReview
+        draft={draft}
+        nowMs={() => NOW}
+        onConfirm={jest.fn()}
+        onCancel={jest.fn()}
+        failedClips={[
+          { start: 0, end: 180, reasonJa: 'Gemini 側で解析が失敗しました' },
+          { start: 170, end: 350, reasonJa: 'Gemini の無料枠の上限に達しました' },
+        ]}
+      />,
+    );
+    expect(screen.getByText('失敗 0:00–5:50')).toBeTruthy();
+    expect(screen.getByText('0:00–3:00（Gemini 側で解析が失敗しました）')).toBeTruthy();
+    expect(screen.getByText('2:50–5:50（Gemini の無料枠の上限に達しました）')).toBeTruthy();
   });
 });

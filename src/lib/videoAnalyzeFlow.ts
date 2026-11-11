@@ -157,6 +157,14 @@ function formatClipClock(sec: number): string {
 const INVALID_HANDLE_JA = '解析の受付情報が無効になりました';
 const UNKNOWN_FAILURE_JA = '原因不明のエラー';
 
+/**
+ * Give-up while the server job may still be running. The handle stays in the
+ * session so resume can collect it. Shown on the import result and, when a
+ * draft is built for an already-terminal timeout, on the review screen.
+ */
+export const CLIP_GIVE_UP_RESUME_JA =
+  '時間内に受け取れませんでした。あとで「中断した解析を続ける」で受け取れます';
+
 /** Short Japanese line for one allowlisted failure code. Other codes share one fallback. */
 export function clipFailureReasonJa(code: string | undefined): string {
   switch (code) {
@@ -167,7 +175,7 @@ export function clipFailureReasonJa(code: string | undefined): string {
     case 'cancelled':
       return 'Gemini 側で解析が中止されました';
     case 'timeout':
-      return '時間内に終わりませんでした';
+      return CLIP_GIVE_UP_RESUME_JA;
     case 'expired_handle':
       return '解析の受付期限（24時間）が切れました';
     case 'invalid_handle':
@@ -189,7 +197,7 @@ const KNOWN_FAILURE_REASON_JA = new Set<string>([
   'Gemini 側で解析が失敗しました',
   'Gemini の無料枠の上限に達しました',
   'Gemini 側で解析が中止されました',
-  '時間内に終わりませんでした',
+  CLIP_GIVE_UP_RESUME_JA,
   '解析の受付期限（24時間）が切れました',
   INVALID_HANDLE_JA,
   '今日の解析回数の上限に達しました',
@@ -243,22 +251,93 @@ const STOP_POLLING_CODES = new Set<string>([
 
 /**
  * Minimum gap between status requests when several clips are polled together.
- * The extractor allows 30 requests per 10 minutes (600s) per IP, shared by
- * plan, start, and status. 600s / 30 = 20s, so a round that polls N clips
- * waits at least N * 20s and stays within that budget.
+ * The extractor allows 30 accepted requests per 10 minutes (600s) per IP,
+ * shared by plan, start, and status. Rejected requests are not counted.
+ * A round that sent N status calls waits at least N * 20s. The per-call budget
+ * below is what keeps a foreground wake inside the server window.
  */
 export const STATUS_SPACING_MS = 20_000;
 
-/** 1-based clip numbers. A single clip is 「区間 X」, a span is 「区間 X〜Y」. */
-export function startFailureNotice(code: string | undefined, from: number, to: number): string {
+/**
+ * Margin under the server's 30 accepted requests per 600s. The fresh-run plan
+ * call occupies one slot, so starts and status polls share the rest.
+ */
+export const REQUEST_BUDGET_LIMIT = 27;
+export const REQUEST_BUDGET_WINDOW_MS = 600_000;
+
+export type RequestBudget = {
+  /** Remember a call that already happened, such as the plan that started this run. */
+  record: (atMs?: number) => void;
+  /** Wait until another call fits in the window, then record it. */
+  acquire: () => Promise<void>;
+};
+
+/**
+ * Sliding window of call times. `acquire` sleeps until fewer than `limit`
+ * calls sit inside the last `windowMs`, then records the new call.
+ * Sleep may return early (the app came to the foreground). The count is
+ * checked again after every sleep, so an early wake cannot issue the call
+ * while the window is still full.
+ */
+export function createRequestBudget(input: {
+  limit: number;
+  windowMs: number;
+  nowMs: () => number;
+  sleep: (ms: number) => Promise<void>;
+}): RequestBudget {
+  const times: number[] = [];
+  const recentAt = (now: number): number[] => {
+    const windowStart = now - input.windowMs;
+    const recent: number[] = [];
+    for (const at of times) {
+      if (at > windowStart) recent.push(at);
+    }
+    return recent;
+  };
+  return {
+    record(atMs?: number) {
+      times.push(atMs ?? input.nowMs());
+    },
+    async acquire() {
+      for (;;) {
+        const now = input.nowMs();
+        const recent = recentAt(now);
+        if (recent.length < input.limit) {
+          times.push(now);
+          return;
+        }
+        recent.sort((a, b) => a - b);
+        const excess = recent.length - input.limit + 1;
+        const oldestBlocking = recent[excess - 1] ?? now;
+        // A timestamp T is inside while T > now - windowMs, so it leaves at now >= T + windowMs.
+        const waitMs = oldestBlocking + input.windowMs - now;
+        await input.sleep(waitMs > 0 ? waitMs : 1);
+      }
+    },
+  };
+}
+
+/**
+ * 1-based clip numbers. A single clip is 「区間 X」, a span is 「区間 X〜Y」.
+ * The draft sentence is only true when at least one clip already has a handle.
+ */
+export function startFailureNotice(
+  code: string | undefined,
+  from: number,
+  to: number,
+  anyStarted: boolean,
+): string {
   const range = from === to ? `区間 ${from}` : `区間 ${from}〜${to}`;
+  let lead: string;
   if (code === 'rate_limited') {
-    return `今日の解析回数の上限に達したため、${range} は解析を始められませんでした。始められた区間だけで下書きを作ります。`;
+    lead = `今日の解析回数の上限に達したため、${range} は解析を始められませんでした。`;
+  } else if (code === 'quota_exhausted') {
+    lead = `Gemini の無料枠の上限に達したため、${range} は解析を始められませんでした。`;
+  } else {
+    lead = `${range} は解析を始められませんでした。`;
   }
-  if (code === 'quota_exhausted') {
-    return `Gemini の無料枠の上限に達したため、${range} は解析を始められませんでした。始められた区間だけで下書きを作ります。`;
-  }
-  return `${range} は解析を始められませんでした。始められた区間だけで下書きを作ります。`;
+  if (!anyStarted) return lead;
+  return `${lead}始められた区間だけで下書きを作ります。`;
 }
 
 /** Thrown to stop the loop. The message is an allowlisted user-facing string. */
@@ -331,8 +410,9 @@ function unstartedSpan(session: VideoAnalyzeSession, failedIndex: number): { fro
   return { from: failedIndex + 1, to: last + 1 };
 }
 
-function roundIntervalMs(pendingCount: number, pollIntervalMs: number, statusSpacingMs: number): number {
-  return Math.max(pollIntervalMs, pendingCount * statusSpacingMs);
+/** Gap after a round. `issuedInLastRound` is status calls sent, not clips still open. */
+function roundIntervalMs(issuedInLastRound: number, pollIntervalMs: number, statusSpacingMs: number): number {
+  return Math.max(pollIntervalMs, issuedInLastRound * statusSpacingMs);
 }
 
 /**
@@ -351,8 +431,12 @@ export async function runClips(input: {
   client: VideoAnalyzeCaller;
   nowMs: () => number;
   sleep: (ms: number) => Promise<void>;
-  /** Awaited so a new handle is stored before the next start and before any poll. */
-  onSession: (session: VideoAnalyzeSession) => void | Promise<void>;
+  /**
+   * Awaited so a new handle is stored before the next start and before any poll.
+   * Return false when the flush did not finish. Further starts then stop.
+   * Polling of handles that already started continues.
+   */
+  onSession: (session: VideoAnalyzeSession) => void | boolean | Promise<void | boolean>;
   /**
    * Only a fresh run passes true. Otherwise (resume, or omitted) clips without a
    * handle are reported as not_started and requestVideoStart is never called.
@@ -367,11 +451,24 @@ export async function runClips(input: {
   const interval = input.pollIntervalMs ?? POLL_INTERVAL_MS;
   const giveUpMs = input.giveUpMs ?? GIVE_UP_MS;
   const spacing = input.statusSpacingMs ?? STATUS_SPACING_MS;
+  const budget = createRequestBudget({
+    limit: REQUEST_BUDGET_LIMIT,
+    windowMs: REQUEST_BUDGET_WINDOW_MS,
+    nowMs: input.nowMs,
+    sleep: input.sleep,
+  });
+  // The plan request already happened for a fresh run and shares the server window.
+  if (input.allowStart === true) budget.record(input.nowMs());
   const planned = session.clips.map((clip) => ({ start: clip.start, end: clip.end }));
   const results: Array<ClipRunResult | undefined> = new Array(planned.length);
   const pending: OpenClip[] = [];
   let notice: string | undefined;
   let stopStarts = false;
+
+  async function publish(next: VideoAnalyzeSession): Promise<void> {
+    const flushed = await input.onSession(next);
+    if (flushed === false) stopStarts = true;
+  }
 
   for (let index = 0; index < planned.length; index += 1) {
     const window = planned[index];
@@ -403,6 +500,7 @@ export async function runClips(input: {
     }
 
     if (!clip.handle) {
+      await budget.acquire();
       const started = await input.client.requestVideoStart({
         videoId: session.videoId,
         start: window.start,
@@ -413,11 +511,12 @@ export async function runClips(input: {
       });
       if (!started.ok) {
         const span = unstartedSpan(session, index);
-        notice = startFailureNotice(started.code, span.from, span.to);
+        const anyStarted = session.clips.some((item) => item.handle);
+        notice = startFailureNotice(started.code, span.from, span.to, anyStarted);
         const code = clipReasonCode(started.code);
         clip = failureSessionClip(window.start, window.end, null, 'failed', code);
         session = { ...withClip(session, clip), notice };
-        await input.onSession(session);
+        await publish(session);
         results[index] = failureResult(window.start, window.end, null, 'start_failed', code);
         stopStarts = true;
         continue;
@@ -425,7 +524,8 @@ export async function runClips(input: {
       clip = { start: window.start, end: window.end, handle: started.handle, status: 'unpolled' };
       session = withClip(session, clip);
       // The handle is stored before the next start or any status poll.
-      await input.onSession(session);
+      // A flush that does not finish stops later starts. This handle is still polled.
+      await publish(session);
     }
 
     const handle = clip.handle;
@@ -438,7 +538,10 @@ export async function runClips(input: {
   let open = pending;
   while (open.length > 0) {
     const still: OpenClip[] = [];
+    let issuedInLastRound = 0;
     for (const item of open) {
+      await budget.acquire();
+      issuedInLastRound += 1;
       const polled = await input.client.requestVideoStatus({
         handle: item.handle,
         start: item.start,
@@ -450,7 +553,7 @@ export async function runClips(input: {
       if (polled.ok && polled.status === 'completed') {
         clip = { ...clip, handle, status: 'completed' };
         session = withClip(session, clip);
-        await input.onSession(session);
+        await publish(session);
         results[item.index] = {
           start: item.start,
           end: item.end,
@@ -465,7 +568,7 @@ export async function runClips(input: {
         const sessionStatus = sessionStatusFor(polled.status);
         clip = failureSessionClip(item.start, item.end, handle, sessionStatus === 'cancelled' ? 'cancelled' : 'failed', code);
         session = withClip(session, clip);
-        await input.onSession(session);
+        await publish(session);
         results[item.index] = failureResult(item.start, item.end, handle, polled.status, code);
         continue;
       }
@@ -476,7 +579,7 @@ export async function runClips(input: {
         const code = clipReasonCode(polled.code);
         clip = failureSessionClip(item.start, item.end, handle, 'failed', code);
         session = withClip(session, clip);
-        await input.onSession(session);
+        await publish(session);
         results[item.index] = failureResult(item.start, item.end, handle, 'failed', code);
         continue;
       }
@@ -488,7 +591,7 @@ export async function runClips(input: {
           const code = clipReasonCode(polled.code);
           clip = failureSessionClip(item.start, item.end, handle, 'failed', code);
           session = withClip(session, clip);
-          await input.onSession(session);
+          await publish(session);
           results[item.index] = failureResult(item.start, item.end, handle, 'failed', code);
           continue;
         }
@@ -499,22 +602,23 @@ export async function runClips(input: {
           clip = { start: item.start, end: item.end, handle, status: 'in_progress' };
           item.clip = clip;
           session = withClip(session, clip);
-          await input.onSession(session);
+          await publish(session);
         }
       }
       if (input.nowMs() >= deadline) {
-        const code = clipReasonCode(polled.ok ? 'timeout' : polled.code);
-        clip = failureSessionClip(item.start, item.end, handle, 'failed', code);
-        session = withClip(session, clip);
-        await input.onSession(session);
-        results[item.index] = failureResult(item.start, item.end, handle, 'timeout', code);
+        // rate_limited, gemini_error, timeout, extractor_unreachable,
+        // extractor_bad_response, network, and in_progress are not terminal.
+        // The server job may still finish. Keep the handle and the current
+        // non-terminal status so resume can collect it.
+        results[item.index] = failureResult(item.start, item.end, handle, 'timeout', 'timeout');
         continue;
       }
       still.push(item);
     }
     open = still;
     if (open.length > 0) {
-      await input.sleep(roundIntervalMs(open.length, interval, spacing));
+      // A foreground wake may return before this gap ends. The next call still waits on the budget.
+      await input.sleep(roundIntervalMs(issuedInLastRound, interval, spacing));
     }
   }
 

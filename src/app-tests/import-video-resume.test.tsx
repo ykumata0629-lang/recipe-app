@@ -346,8 +346,45 @@ describe('import video resume', () => {
     ).toBeTruthy();
     expect(screen.getByText(/完了 0・解析中 2・失敗 1・未開始 1/)).toBeTruthy();
     expect(screen.getByText(/区間 3（0:40〜1:00）：失敗（今日の解析回数の上限に達しました）/)).toBeTruthy();
-    expect(startMock).toHaveBeenCalledTimes(3);
-    void running;
+    expect(startMock.mock.calls.map((call) => call[0].start)).toEqual([0, 20, 40]);
+    await waitFor(() => expect(statusMock).toHaveBeenCalledTimes(2));
+    expect(statusMock.mock.calls.map((call) => call[0].start)).toEqual([0, 20]);
+    statusMock.mockResolvedValue({
+      ok: true,
+      status: 'completed',
+      observations: [CLIP_OBSERVATION],
+    });
+    const result = await act(async () => {
+      for (let attempt = 0; attempt < 20 && pendingPolls().length === 0; attempt += 1) {
+        await Promise.resolve();
+      }
+      const waiting = pendingPolls().splice(0, pendingPolls().length);
+      for (const release of waiting) release();
+      return running;
+    });
+    expect(result.type).toBe('review');
+  });
+
+  it('clears running progress when a run fails and clears the stale notice when resume starts', async () => {
+    putVideoAnalyzeSession(resumableSession());
+    await flushVideoAnalyzeSessionStore();
+    forgetVideoAnalyzeSessionMemoryForTests();
+    statusMock.mockImplementation(async () => {
+      throw new Error('boom');
+    });
+    await render(<ImportScreen />);
+    expect(await screen.findByText('中断した解析を続ける')).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText('端末にだけ保存').props.value).toBe('device-token');
+    });
+    await fireEvent.press(screen.getByText('中断した解析を続ける'));
+    expect(await screen.findByText('動画解析に失敗しました')).toBeTruthy();
+    expect(screen.queryByText(/サーバーで解析中/)).toBeNull();
+
+    statusMock.mockResolvedValue({ ok: true, status: 'in_progress' });
+    await fireEvent.press(screen.getByText('中断した解析を続ける'));
+    expect(await screen.findByText(/サーバーで解析中/)).toBeTruthy();
+    expect(screen.queryByText('動画解析に失敗しました')).toBeNull();
   });
 
   it('shows that this run will not survive leaving when storage rejects it', async () => {

@@ -68,6 +68,14 @@ function setPersistNotice(notice: string | null): void {
   for (const listener of [...persistNoticeListeners]) listener(notice);
 }
 
+/**
+ * The session flush did not finish in time. Further starts must stop.
+ * A later successful write clears this. A write that never finishes leaves it up.
+ */
+export function noteVideoAnalyzePersistDeferred(): void {
+  setPersistNotice(VIDEO_ANALYZE_PERSIST_NOTICE);
+}
+
 export function readVideoAnalyzePersistNotice(): string | null {
   return persistNotice;
 }

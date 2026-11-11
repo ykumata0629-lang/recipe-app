@@ -7,8 +7,11 @@ import type { VideoStartResult, VideoStatusResult } from './videoAnalyzeClient';
 import {
   buildReconcileInput,
   coverageFromClipResults,
+  createRequestBudget,
   descriptionLinesFromDraft,
   formatVideoAnalyzeProgress,
+  REQUEST_BUDGET_LIMIT,
+  REQUEST_BUDGET_WINDOW_MS,
   runClips,
   STATUS_SPACING_MS,
   shouldOfferVideoAnalysis,
@@ -17,9 +20,11 @@ import {
 import { waitUntilPollOrForeground, type PollActivity } from './videoAnalyzePollWait';
 import {
   clearVideoAnalyzeSession,
+  clipCanRefetch,
   flushVideoAnalyzeSessionStore,
   forgetVideoAnalyzeSessionMemoryForTests,
   hydrateVideoAnalyzeSession,
+  isSessionResumable,
   putVideoAnalyzeSession,
   readVideoAnalyzeSession,
   type VideoAnalyzeSession,
@@ -1005,6 +1010,33 @@ describe('runClips', () => {
       statusSpacingMs: 20_000,
     });
     expect(sleeps).toEqual([]);
+
+    sleeps.length = 0;
+    let now = 0;
+    let slowPolls = 0;
+    await runClips({
+      ...baseRun,
+      session: handled([0, 20, 40]),
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: async (input) => {
+          if (input.start !== 0) return { ok: true, status: 'completed', observations: [] };
+          slowPolls += 1;
+          if (slowPolls < 3) return { ok: true, status: 'in_progress' };
+          return { ok: true, status: 'completed', observations: [] };
+        },
+      },
+      nowMs: () => now,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        now += ms;
+      },
+      pollIntervalMs: 8_000,
+      statusSpacingMs: 20_000,
+      giveUpMs: 1_000_000,
+    });
+    // Three status calls went out. One clip stayed open. The gap uses 3, not 1.
+    expect(sleeps[0]).toBe(60_000);
   });
 
   it('keeps clip order when a later clip finishes first, and times out the one still open', async () => {
@@ -1039,10 +1071,11 @@ describe('runClips', () => {
       onSession: () => undefined,
     });
     expect(result.clips.map((clip) => clip.status)).toEqual(['timeout', 'completed']);
-    expect(result.clips[0]).toMatchObject({ errorCode: 'timeout', observations: [] });
+    expect(result.clips[0]).toMatchObject({ errorCode: 'timeout', handle: 'slow', observations: [] });
     expect(result.clips[1]?.observations[0]?.text).toBe('先');
-    expect(result.session.clips[0]?.status).toBe('failed');
-    expect(result.session.clips[0]?.reason).toBe('timeout');
+    expect(result.session.clips[0]).toMatchObject({ status: 'in_progress', handle: 'slow' });
+    expect(result.session.clips[0]?.reason).toBeUndefined();
+    expect(clipCanRefetch(result.session.clips[0]!)).toBe(true);
     expect(result.session.clips[1]?.status).toBe('completed');
   });
 
@@ -1073,6 +1106,66 @@ describe('runClips', () => {
     });
     expect(polls).toBe(2);
     expect(result.clips[0]?.status).toBe('completed');
+  });
+
+  it('keeps the handle resumable when rate_limited lasts until the deadline', async () => {
+    const createdAt = Date.parse('2026-06-01T00:00:00.000Z');
+    let now = createdAt;
+    let polls = 0;
+    const result = await runClips({
+      session: {
+        ...fourClips(),
+        createdAtIso: new Date(createdAt).toISOString(),
+        clips: [{ start: 0, end: 20, handle: 'open-handle', status: 'in_progress' }],
+      },
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: async () => {
+          polls += 1;
+          return { ok: false, code: 'rate_limited', message: 'リクエストが多すぎます' };
+        },
+      },
+      nowMs: () => now,
+      sleep: async () => {
+        now = createdAt + 1_000;
+      },
+      statusSpacingMs: 0,
+      pollIntervalMs: 10,
+      giveUpMs: 1_000,
+      onSession: () => undefined,
+    });
+    expect(polls).toBe(2);
+    expect(result.clips[0]).toMatchObject({ status: 'timeout', errorCode: 'timeout', handle: 'open-handle' });
+    expect(result.session.clips[0]).toMatchObject({ status: 'in_progress', handle: 'open-handle' });
+    expect(result.session.clips[0]?.reason).toBeUndefined();
+    const kept = result.session.clips[0];
+    expect(kept && clipCanRefetch(kept)).toBe(true);
+    expect(isSessionResumable(result.session, now)).toBe(true);
+    expect(isSessionResumable(result.session, createdAt + 24 * 60 * 60 * 1000 + 1)).toBe(false);
+  });
+
+  it('does not promise a draft when no clip could be started', async () => {
+    const result = await runClips({
+      session: fourClips(),
+      allowStart: true,
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: {
+        requestVideoStart: async () => ({ ok: false, code: 'rate_limited', message: 'リクエストが多すぎます' }),
+        requestVideoStatus: jest.fn(),
+      },
+      nowMs: () => 0,
+      sleep: async () => undefined,
+      statusSpacingMs: 0,
+      onSession: () => undefined,
+    });
+    expect(result.notice).toBe(
+      '今日の解析回数の上限に達したため、区間 1〜4 は解析を始められませんでした。',
+    );
   });
 
   it('round-trips polled handles through the session store and leaves the notice out of storage', async () => {
@@ -1155,6 +1248,108 @@ describe('runClips', () => {
       clearVideoAnalyzeSession();
       await flushVideoAnalyzeSessionStore();
     }
+  });
+
+  it('keeps one plan, six starts, and 30 minutes of polling inside 27 calls per 600s', async () => {
+    expect(REQUEST_BUDGET_LIMIT).toBe(27);
+    expect(REQUEST_BUDGET_WINDOW_MS).toBe(600_000);
+    const windowMs = REQUEST_BUDGET_WINDOW_MS;
+    const halfHourMs = 30 * 60 * 1000;
+    let now = 0;
+    let wokeEarly = false;
+    const stamps: number[] = [0];
+    const starts: number[] = [];
+    const inWindow = (at: number) => stamps.filter((t) => t > at - windowMs && t <= at).length;
+
+    const result = await runClips({
+      session: {
+        videoId: 'dQw4w9WgXcQ',
+        sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        createdAtIso: '2026-06-01T00:00:00.000Z',
+        durationSec: 1030,
+        clips: [0, 1, 2, 3, 4, 5].map((index) => ({
+          start: index * 170,
+          end: index * 170 + 180,
+          handle: null,
+          status: 'unpolled' as const,
+        })),
+      },
+      allowStart: true,
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: {
+        requestVideoStart: async (input) => {
+          stamps.push(now);
+          starts.push(input.start);
+          return {
+            ok: true,
+            handle: `h.${input.start}`,
+            videoId: 'dQw4w9WgXcQ',
+            start: input.start,
+            end: input.end,
+          };
+        },
+        requestVideoStatus: async () => {
+          stamps.push(now);
+          if (now >= halfHourMs) return { ok: true, status: 'completed', observations: [] };
+          return { ok: true, status: 'in_progress' };
+        },
+      },
+      nowMs: () => now,
+      sleep: async (ms) => {
+        if (!wokeEarly && inWindow(now) >= REQUEST_BUDGET_LIMIT) {
+          wokeEarly = true;
+          now += 1_000;
+          return;
+        }
+        now += ms;
+      },
+      onSession: () => undefined,
+      giveUpMs: 40 * 60 * 1000,
+      pollIntervalMs: 8_000,
+      statusSpacingMs: STATUS_SPACING_MS,
+    });
+
+    expect(starts).toEqual([0, 170, 340, 510, 680, 850]);
+    expect(wokeEarly).toBe(true);
+    expect(now).toBeGreaterThanOrEqual(halfHourMs);
+    expect(result.clips.every((clip) => clip.status === 'completed')).toBe(true);
+    expect(stamps.length).toBeGreaterThan(REQUEST_BUDGET_LIMIT);
+    const sorted = [...stamps].sort((a, b) => a - b);
+    let maxInWindow = 0;
+    let left = 0;
+    for (let right = 0; right < sorted.length; right += 1) {
+      while ((sorted[right] ?? 0) - (sorted[left] ?? 0) >= windowMs) left += 1;
+      maxInWindow = Math.max(maxInWindow, right - left + 1);
+    }
+    expect(maxInWindow).toBeLessThanOrEqual(REQUEST_BUDGET_LIMIT);
+  });
+});
+
+describe('createRequestBudget', () => {
+  it('re-checks after an early wake and does not record until the window has room', async () => {
+    let now = 0;
+    const sleeps: number[] = [];
+    const budget = createRequestBudget({
+      limit: 2,
+      windowMs: 1_000,
+      nowMs: () => now,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        if (ms > 100) {
+          now += 100;
+          return;
+        }
+        now += ms;
+      },
+    });
+    budget.record(0);
+    budget.record(0);
+    await budget.acquire();
+    expect(now).toBeGreaterThanOrEqual(1_000);
+    expect(sleeps.length).toBeGreaterThan(1);
+    expect(sleeps[0]).toBe(1_000);
   });
 });
 

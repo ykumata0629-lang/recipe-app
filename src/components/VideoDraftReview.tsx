@@ -32,7 +32,10 @@ export type VideoDraftReviewProps = {
   onCancel: () => void;
   /** Partial start failure. Shown above the coverage banner. */
   notice?: string;
-  /** Japanese reasons for coverage 失敗 ranges. Memory only. */
+  /**
+   * One line per planned window that failed. Shown beside the merged coverage
+   * span, because reconcile joins windows that overlap by 10 seconds.
+   */
   failedClips?: VideoReviewClipFailure[];
 };
 
@@ -65,17 +68,6 @@ function formatRange(range: TimeRange): string {
 function formatRanges(ranges: TimeRange[]): string {
   if (ranges.length === 0) return 'なし';
   return ranges.map(formatRange).join('、');
-}
-
-function formatFailedRanges(ranges: TimeRange[], reasons: VideoReviewClipFailure[] | undefined): string {
-  if (ranges.length === 0) return 'なし';
-  return ranges
-    .map((range) => {
-      const label = formatRange(range);
-      const reason = reasons?.find((item) => item.start === range[0] && item.end === range[1]);
-      return reason ? `${label}（${reason.reasonJa}）` : label;
-    })
-    .join('、');
 }
 
 function candidateSourceLabel(candidate: AmountCandidate): string {
@@ -234,7 +226,12 @@ export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel, notice, fa
       <View style={styles.banner}>
         <Text style={styles.bannerTitle}>範囲</Text>
         <Text style={styles.bannerLine}>処理済み {formatRanges(state.coverage.processed)}</Text>
-        <Text style={styles.bannerLine}>失敗 {formatFailedRanges(state.coverage.failed, failedClips)}</Text>
+        <Text style={styles.bannerLine}>失敗 {formatRanges(state.coverage.failed)}</Text>
+        {failedClips?.map((clip, index) => (
+          <Text key={`${clip.start}-${clip.end}-${index}`} style={styles.bannerLine}>
+            {formatRange([clip.start, clip.end])}（{clip.reasonJa}）
+          </Text>
+        ))}
         <Text style={styles.bannerLine}>未処理 {formatRanges(state.coverage.unprocessed)}</Text>
         {!state.coverage.complete ? <Text style={styles.warn}>未完了</Text> : null}
         {!state.coverage.complete && !state.acknowledgedIncomplete ? (

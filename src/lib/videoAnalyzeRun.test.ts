@@ -1,15 +1,7 @@
 import type { VideoObservation } from '@/src/shared/reconcile/types';
 
 import { secureDelete, secureGet, secureSet } from '@/src/lib/secureStore';
-import {
-  clearVideoAnalyzeSession,
-  flushVideoAnalyzeSessionStore,
-  forgetVideoAnalyzeSessionMemoryForTests,
-  hydrateVideoAnalyzeSession,
-  readVideoAnalyzeSession,
-  type VideoAnalyzeSession,
-} from './videoAnalyzeSession';
-import { formatVideoAnalyzeProgress } from './videoAnalyzeFlow';
+import { CLIP_GIVE_UP_RESUME_JA, formatVideoAnalyzeProgress } from './videoAnalyzeFlow';
 import {
   registerVideoAnalysisListener,
   resetVideoAnalysisRunForTests,
@@ -17,7 +9,19 @@ import {
   videoAnalysisInFlight,
   type VideoAnalysisResult,
 } from './videoAnalyzeRun';
-import { clearVideoReviewSession, readVideoReviewSession } from './videoReviewStore';
+import {
+  clearVideoAnalyzeSession,
+  clipCanRefetch,
+  flushVideoAnalyzeSessionStore,
+  forgetVideoAnalyzeSessionMemoryForTests,
+  hydrateVideoAnalyzeSession,
+  isSessionResumable,
+  readVideoAnalyzePersistNotice,
+  readVideoAnalyzeSession,
+  VIDEO_ANALYZE_PERSIST_NOTICE,
+  type VideoAnalyzeSession,
+} from './videoAnalyzeSession';
+import { clearVideoReviewSession, readCurrentVideoReviewSession, readVideoReviewSession } from './videoReviewStore';
 
 jest.mock('@/src/lib/secureStore', () => ({
   secureGet: jest.fn(async () => null),
@@ -619,8 +623,7 @@ describe('startVideoAnalysis', () => {
     expect(requestVideoStatus).not.toHaveBeenCalled();
     expect(result).toEqual({
       type: 'failed',
-      message:
-        '今日の解析回数の上限に達したため、区間 1〜4 は解析を始められませんでした。始められた区間だけで下書きを作ります。',
+      message: '今日の解析回数の上限に達したため、区間 1〜4 は解析を始められませんでした。',
       canResume: false,
     });
     expect(videoAnalysisInFlight()).toBe(false);
@@ -724,6 +727,174 @@ describe('startVideoAnalysis', () => {
     ]);
     expect(JSON.stringify(review).includes('clip-4-handle')).toBe(false);
     clearVideoReviewSession();
+  });
+
+  it('puts a give-up reason on the review when a terminal timeout clip is part of a draft', async () => {
+    const result = await startVideoAnalysis({
+      session: session({
+        durationSec: 60,
+        clips: [
+          { start: 0, end: 30, handle: HANDLE, status: 'in_progress' },
+          { start: 30, end: 60, handle: 'closed-handle', status: 'failed', reason: 'timeout' },
+        ],
+      }),
+      token: 'device-token',
+      title: null,
+      mode: 'resume',
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: async () => ({ ok: true as const, status: 'completed' as const, observations: [observation()] }),
+      },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(result.type).toBe('review');
+    if (result.type !== 'review') return;
+    expect(readVideoReviewSession(result.reviewId)?.failedClips).toEqual([
+      { start: 30, end: 60, reasonJa: CLIP_GIVE_UP_RESUME_JA },
+    ]);
+    clearVideoReviewSession();
+  });
+
+  it('keeps a rate_limited clip resumable when the deadline passes', async () => {
+    const createdAt = Date.parse('2026-06-01T00:00:00.000Z');
+    let now = createdAt;
+    const result = await startVideoAnalysis({
+      session: session({
+        createdAtIso: new Date(createdAt).toISOString(),
+        clips: [{ start: 0, end: 30, handle: HANDLE, status: 'in_progress' }],
+      }),
+      token: 'device-token',
+      title: null,
+      mode: 'resume',
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: async () => ({ ok: false as const, code: 'rate_limited', message: 'リクエストが多すぎます' }),
+      },
+      nowMs: () => now,
+      sleep: async () => {
+        now = createdAt + 1_000;
+      },
+      giveUpMs: 1_000,
+      pollIntervalMs: 10,
+      statusSpacingMs: 0,
+    });
+    expect(result).toEqual({ type: 'failed', message: CLIP_GIVE_UP_RESUME_JA, canResume: true });
+    const kept = readVideoAnalyzeSession();
+    expect(kept?.clips[0]).toMatchObject({ handle: HANDLE, status: 'in_progress' });
+    expect(kept?.clips[0]?.reason).toBeUndefined();
+    expect(kept && clipCanRefetch(kept.clips[0]!)).toBe(true);
+    expect(kept && isSessionResumable(kept, now)).toBe(true);
+    expect(kept && isSessionResumable(kept, createdAt + 24 * 60 * 60 * 1000 + 1)).toBe(false);
+    expect(readCurrentVideoReviewSession()).toBeNull();
+  });
+
+  it('keeps an in-progress clip resumable at the deadline and offers resume instead of a draft', async () => {
+    const createdAt = Date.parse('2026-06-01T00:00:00.000Z');
+    let now = createdAt;
+    const result = await startVideoAnalysis({
+      session: session({
+        createdAtIso: new Date(createdAt).toISOString(),
+        durationSec: 60,
+        clips: [
+          { start: 0, end: 30, handle: HANDLE, status: 'in_progress' },
+          { start: 30, end: 60, handle: 'fast-handle', status: 'in_progress' },
+        ],
+      }),
+      token: 'device-token',
+      title: null,
+      mode: 'resume',
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: async (input: { start: number }) => {
+          if (input.start === 30) {
+            return { ok: true as const, status: 'completed' as const, observations: [observation()] };
+          }
+          return { ok: true as const, status: 'in_progress' as const };
+        },
+      },
+      nowMs: () => now,
+      sleep: async () => {
+        now = createdAt + 1_000;
+      },
+      giveUpMs: 1_000,
+      pollIntervalMs: 10,
+      statusSpacingMs: 0,
+    });
+    expect(result).toEqual({ type: 'failed', message: CLIP_GIVE_UP_RESUME_JA, canResume: true });
+    const kept = readVideoAnalyzeSession();
+    expect(kept?.clips[0]).toMatchObject({ handle: HANDLE, status: 'in_progress' });
+    expect(kept?.clips[1]).toMatchObject({ handle: 'fast-handle', status: 'completed' });
+    expect(kept && clipCanRefetch(kept.clips[0]!)).toBe(true);
+    expect(kept && isSessionResumable(kept, now)).toBe(true);
+    expect(readCurrentVideoReviewSession()).toBeNull();
+  });
+
+  it('stops further starts when the handle flush does not finish and still polls the started clip', async () => {
+    jest.useFakeTimers();
+    const hung: Array<() => void> = [];
+    try {
+      secureSetMock.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            hung.push(resolve);
+          }),
+      );
+      const starts: number[] = [];
+      const statuses: string[] = [];
+      const running = startVideoAnalysis({
+        session: session({
+          clips: [
+            { start: 0, end: 20, handle: null, status: 'unpolled' },
+            { start: 20, end: 40, handle: null, status: 'unpolled' },
+          ],
+        }),
+        token: 'device-token',
+        title: null,
+        mode: 'fresh',
+        client: {
+          requestVideoStart: jest.fn(async (input: { start: number; end: number }) => {
+            starts.push(input.start);
+            return {
+              ok: true as const,
+              handle: `h.${input.start}`,
+              videoId: 'dQw4w9WgXcQ',
+              start: input.start,
+              end: input.end,
+            };
+          }),
+          requestVideoStatus: jest.fn(async (input: { handle: string }) => {
+            statuses.push(input.handle);
+            return { ok: true as const, status: 'completed' as const, observations: [observation()] };
+          }),
+        },
+        nowMs: () => Date.now(),
+        sleep: async () => undefined,
+      });
+      await jest.advanceTimersByTimeAsync(4_000);
+      expect(starts).toEqual([0]);
+      expect(statuses).toEqual([]);
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(readVideoAnalyzePersistNotice()).toBe(VIDEO_ANALYZE_PERSIST_NOTICE);
+      expect(starts).toEqual([0]);
+      expect(statuses).toEqual(['h.0']);
+      expect(videoAnalysisInFlight()).toBe(true);
+      await jest.advanceTimersByTimeAsync(5_000);
+      const result = await running;
+      expect(starts).toEqual([0]);
+      expect(statuses).toEqual(['h.0']);
+      expect(result.type).toBe('review');
+      expect(videoAnalysisInFlight()).toBe(false);
+    } finally {
+      secureSetMock.mockImplementation(async (key: string, value: string) => {
+        store.set(key, value);
+      });
+      for (let round = 0; round < 20 && hung.length > 0; round += 1) {
+        for (const resolve of hung.splice(0, hung.length)) resolve();
+        await jest.advanceTimersByTimeAsync(0);
+      }
+      jest.useRealTimers();
+    }
   });
 });
 
