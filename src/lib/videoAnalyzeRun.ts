@@ -43,6 +43,25 @@ type ActiveRun = {
   promise: Promise<VideoAnalysisResult>;
 };
 
+/** Longest wait for SecureStore before polling continues with the handle in memory. */
+const PERSIST_WAIT_MS = 5_000;
+
+function settleWithin(work: Promise<void>, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    work.then(
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+    );
+  });
+}
+
 const listeners = new Set<VideoAnalysisListener>();
 let active: ActiveRun | null = null;
 /** Finished while no screen was listening. Delivered once, then cleared. */
@@ -143,7 +162,8 @@ async function runAnalysis(
         putVideoAnalyzeSession(next);
         emitSession(next);
         // A new handle must reach storage before polling, so process death cannot lose it.
-        await flushVideoAnalyzeSessionStore();
+        // A store call that never settles must not pin the loop or the lock.
+        await settleWithin(flushVideoAnalyzeSessionStore(), PERSIST_WAIT_MS);
       },
     });
     result = finishOutcome(outcome, input);

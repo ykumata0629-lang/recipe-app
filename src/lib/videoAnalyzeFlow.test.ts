@@ -133,6 +133,7 @@ describe('runClipsSequentially', () => {
     const saved: VideoAnalyzeSession[] = [];
     const first = await runClipsSequentially({
       session: initial,
+      allowStart: true,
       token: 'device-token',
       youtubeConsent: true,
       geminiConsent: true,
@@ -453,6 +454,7 @@ describe('runClipsSequentially', () => {
       const order: string[] = [];
       await runClipsSequentially({
         session: { ...base, clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] },
+        allowStart: true,
         token: 'device-token',
         youtubeConsent: true,
         geminiConsent: true,
@@ -477,6 +479,54 @@ describe('runClipsSequentially', () => {
         },
       });
       expect(order).toEqual(['stored', 'poll']);
+    });
+
+    it('does not start a clip when allowStart is omitted', async () => {
+      const requestVideoStart = jest.fn();
+      const result = await runClipsSequentially({
+        session: { ...base, clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] },
+        token: 'device-token',
+        youtubeConsent: true,
+        geminiConsent: true,
+        client: { requestVideoStart, requestVideoStatus: jest.fn() },
+        nowMs: () => 0,
+        sleep: async () => undefined,
+        onSession: () => undefined,
+      });
+      expect(requestVideoStart).not.toHaveBeenCalled();
+      expect(result.clips[0]?.status).toBe('not_started');
+    });
+
+    it('stops on quota_exhausted and keeps the handle instead of polling until give-up', async () => {
+      const requestVideoStatus = jest.fn(async (): Promise<VideoStatusResult> => ({
+        ok: false,
+        code: 'quota_exhausted',
+        message: '無料枠の上限に達しました',
+      }));
+      await expect(
+        runClipsSequentially({
+          session: { ...base, clips: [{ start: 0, end: 30, handle: 'quota-handle', status: 'in_progress' }] },
+          token: 'device-token',
+          youtubeConsent: true,
+          geminiConsent: true,
+          client: { requestVideoStart: jest.fn(), requestVideoStatus },
+          nowMs: () => 0,
+          sleep: async () => undefined,
+          onSession: () => undefined,
+        }),
+      ).rejects.toBeInstanceOf(VideoPollStoppedError);
+      expect(requestVideoStatus).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves a not_started clip as an unprocessed gap in coverage', () => {
+      const coverage = coverageFromClipResults(
+        [
+          { start: 0, end: 30, status: 'completed' },
+          { start: 30, end: 60, status: 'not_started' },
+        ],
+        60,
+      );
+      expect(coverage).toEqual({ processed: [[0, 30]], failed: [], durationSec: 60 });
     });
   });
 });

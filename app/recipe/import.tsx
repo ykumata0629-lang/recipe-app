@@ -340,7 +340,12 @@ export default function ImportScreen() {
       ...(description ? { description } : {}),
     };
     if (videoAnalysisInFlight()) {
-      setBusy(false);
+      // Another run took the lock during plan. Keep its busy state; do not start this one.
+      const running = readVideoAnalyzeSession();
+      setAnalysisRunning(true);
+      setBusy(true);
+      setCanResume(false);
+      if (running) setProgress(formatProgress(running));
       setNotice(ANALYSIS_ALREADY_RUNNING);
       Alert.alert('動画解析', ANALYSIS_ALREADY_RUNNING);
       return;

@@ -109,7 +109,7 @@ describe('startVideoAnalysis', () => {
           release = resolve;
         }),
     });
-    await tick();
+    await tick(200);
     expect(polls).toBe(1);
     expect(videoAnalysisInFlight()).toBe(true);
 
@@ -508,6 +508,81 @@ describe('startVideoAnalysis', () => {
     expect(result).toMatchObject({ type: 'failed', canResume: false });
     await flushVideoAnalyzeSessionStore();
     expect(store.size).toBe(0);
+  });
+
+  it('replaces a stop message that is not allowlisted and keeps the session resumable', async () => {
+    const result = await startVideoAnalysis({
+      session: session(),
+      token: 'device-token',
+      title: null,
+      mode: 'resume',
+      client: {
+        requestVideoStart: jest.fn(),
+        requestVideoStatus: jest.fn(async () => ({
+          ok: false as const,
+          code: 'quota_exhausted',
+          message: 'https://example.invalid/raw-server-text',
+        })),
+      },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(result).toMatchObject({ type: 'error', message: '動画解析に失敗しました', canResume: true });
+    expect(JSON.stringify(result).includes('example.invalid')).toBe(false);
+    expect(videoAnalysisInFlight()).toBe(false);
+  });
+
+  it('keeps polling when SecureStore never settles, so the lock cannot stick', async () => {
+    jest.useFakeTimers();
+    const hung: Array<() => void> = [];
+    try {
+      secureSetMock.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            hung.push(resolve);
+          }),
+      );
+      const requestVideoStatus = jest.fn(async () => ({
+        ok: true as const,
+        status: 'completed' as const,
+        observations: [observation()],
+      }));
+      const running = startVideoAnalysis({
+        session: session({ clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] }),
+        token: 'device-token',
+        title: null,
+        mode: 'fresh',
+        client: {
+          requestVideoStart: jest.fn(async () => ({
+            ok: true as const,
+            handle: 'hung-store-handle',
+            videoId: 'dQw4w9WgXcQ',
+            start: 0,
+            end: 30,
+          })),
+          requestVideoStatus,
+        },
+        nowMs: () => Date.now(),
+        sleep: async () => undefined,
+      });
+      await jest.advanceTimersByTimeAsync(4_000);
+      expect(requestVideoStatus).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(20_000);
+      const result = await running;
+      expect(requestVideoStatus).toHaveBeenCalledTimes(1);
+      expect(result.type).toBe('review');
+      expect(videoAnalysisInFlight()).toBe(false);
+    } finally {
+      // Let the stuck writes finish so later tests start with an idle store queue.
+      secureSetMock.mockImplementation(async (key: string, value: string) => {
+        store.set(key, value);
+      });
+      for (let round = 0; round < 20 && hung.length > 0; round += 1) {
+        for (const resolve of hung.splice(0, hung.length)) resolve();
+        await jest.advanceTimersByTimeAsync(0);
+      }
+      jest.useRealTimers();
+    }
   });
 });
 

@@ -129,6 +129,7 @@ const DEAD_HANDLE_CODES = new Set<string>(['invalid_handle', 'expired_handle', '
  */
 const STOP_POLLING_CODES = new Set<string>([
   'unauthorized',
+  'quota_exhausted',
   'not_configured',
   'gemini_not_configured',
   'extractor_not_configured',
@@ -174,8 +175,8 @@ export async function runClipsSequentially(input: {
   /** Awaited so a new handle is stored before the first poll. */
   onSession: (session: VideoAnalyzeSession) => void | Promise<void>;
   /**
-   * false on resume: clips without a handle are reported as not_started and
-   * requestVideoStart is never called. Defaults to true for a fresh run.
+   * Only a fresh run passes true. Otherwise (resume, or omitted) clips without a
+   * handle are reported as not_started and requestVideoStart is never called.
    */
   allowStart?: boolean;
   pollIntervalMs?: number;
@@ -207,7 +208,7 @@ export async function runClipsSequentially(input: {
       continue;
     }
 
-    if (!clip.handle && input.allowStart === false) {
+    if (!clip.handle && input.allowStart !== true) {
       results.push({
         start: window.start,
         end: window.end,
