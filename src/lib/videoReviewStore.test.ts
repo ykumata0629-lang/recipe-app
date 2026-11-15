@@ -50,7 +50,7 @@ describe('videoReviewStore', () => {
     expect(first).not.toContain('塩');
     expect(readVideoReviewSession(first)).toBeNull();
     expect(readVideoReviewSession(second)?.draft.materials[0]?.name).toBe('胡椒');
-    expect(readVideoReviewSession(second)?.modelId).toBe('gemini-3.8-flash');
+    expect(readVideoReviewSession(second)?.modelId).toBe('gemini-4-hydrogen');
     expect(readCurrentVideoReviewSession()?.videoId).toBe('abcdefghijk');
     clearVideoReviewSession(second);
     expect(readVideoReviewSession(second)).toBeNull();
