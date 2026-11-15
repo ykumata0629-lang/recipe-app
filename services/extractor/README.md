@@ -67,10 +67,22 @@ EXTRACTOR_ENABLED=1 EXTRACTOR_TOKEN_SHA256_LIST=<64桁のhex> YOUTUBE_API_KEY=..
 
 `api/extract.ts` は同じ処理を `export default function handler(req, res)` で出します。型は `node:http` です。`@vercel` のパッケージは使いません。
 
+## AIとのレシピ相談（任意・サーバーのみ）
+
+`POST /recipe-chat`（Vercel では `api/recipe-chat.ts`）。アプリの「AIと相談して直す」が使います。
+
+- 本文は `{ "geminiConsent": true, "recipe": {...}, "messages": [{ "role": "user" | "assistant", "text": "..." }] }` です。`geminiConsent` が真偽値の `true` でないときは Gemini を呼ばず **403** `consent_required` です。
+- `recipe` はタイトル・説明・人数（不明なら null）・調理時間・材料・手順だけです。メモ・タグ・画像・出典 URL は受け取りません。形と上限は `src/shared/chat/recipeChat.ts`（材料 60、手順 40、会話 20 件など）で、超えると **400** `invalid_recipe` / `invalid_messages` です。この経路だけ本文の上限を 256 KiB にしています。
+- Gemini Interactions を **同期・`store: false`** で1回呼びます（`background` なし）。Google 側に interaction を残しません。会話はアプリが毎回すべて送り、サーバーは何も保存しません。
+- 構造化出力（`response_format` の JSON schema）で `{ reply, recipe | null }` を受け、サーバーで同じ上限で検査してから `{ "ok": true, "reply": "...", "proposal": {...} | null }` を返します。形の崩れた提案は捨て、返事だけ返します。
+- ログは `event`・`status`・エラーコード・会話の件数・提案の有無・所要時間だけです。レシピ、会話、返事は出しません。
+- キーは動画解析と同じ `RECIPE_GEMINI_API_KEY` です。未設定なら **503** `gemini_not_configured` です。Gemini 側のタイムアウトは 25 秒です（Vercel の `maxDuration` 30 秒以内）。
+
 ## レート制限
 
 - `extract`、`plan`、`start` … 認証済みトークン（一致した SHA-256）ごとに 10 分 30 回
 - `status` … 同じくトークンごとに別枠で 10 分 600 回（8 秒ごとのポーリングを 8 区間同時に行っても足りる量）
+- `recipe-chat` … トークンごとに別枠で 10 分 40 回
 - 認証の失敗 … 接続元アドレスごとに 10 分 20 回。認証前なのでアドレスしか鍵が無い
 
 Vercel の背後では接続元が Vercel のプロキシになるため、認証後の制限はアドレスではなくトークンで数えます。
@@ -115,7 +127,7 @@ JSON-LD の Recipe だけを採用します。接続前に `dns.lookup`（`all: 
 - Install Command: 空でよい（`dependencies` は空）
 - Build Command: 空でよい。共有コードは `shared-generated/` としてこのディレクトリの中に入れる
 - Include Files: 追加なし。`shared-generated` は Root Directory の内側にある
-- 関数: `api/extract.ts`、`api/video-analyze/plan.ts`、`api/video-analyze/start.ts`、`api/video-analyze/status.ts`（いずれも `export default function handler(req, res)`。型は `node:http`）
+- 関数: `api/extract.ts`、`api/recipe-chat.ts`、`api/video-analyze/plan.ts`、`api/video-analyze/start.ts`、`api/video-analyze/status.ts`（いずれも `export default function handler(req, res)`。型は `node:http`）
 
 Vercel の Root Directory を `services/extractor` にすると、親の `src/shared` はアップロードされません。抽出が使う純モジュールは `services/extractor/shared-generated/` にコピーします。モノレポで `src/shared` を直したあとは、デプロイ前に次を実行します。
 

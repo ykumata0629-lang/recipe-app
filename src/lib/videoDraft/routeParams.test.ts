@@ -25,6 +25,15 @@ describe('parseEditRouteParams', () => {
       kind: 'video_draft',
       videoDraftId: 'v1',
     });
+    expect(parseEditRouteParams({ chatDraftId: 'c1' })).toEqual({
+      ok: true,
+      kind: 'chat_draft',
+      chatDraftId: 'c1',
+    });
+    expect(parseEditRouteParams({ id: 'recipe-1', chatDraftId: 'c1' })).toEqual({
+      ok: false,
+      reason: 'ambiguous_params',
+    });
   });
 
   it('trims a single value and ignores unrelated keys', () => {

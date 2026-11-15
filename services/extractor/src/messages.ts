@@ -30,6 +30,8 @@ const MESSAGES: Record<string, string> = {
   expired_handle: '解析の再開期限が切れています',
   quota_exhausted: '動画解析の利用枠に達しました',
   gemini_error: '動画解析に失敗しました',
+  invalid_recipe: 'レシピの内容が不正か、大きすぎます',
+  invalid_messages: '会話の内容が不正か、長すぎます',
 };
 
 /** Static messages only — never interpolate URLs, response bodies, tokens, or the API key. */
