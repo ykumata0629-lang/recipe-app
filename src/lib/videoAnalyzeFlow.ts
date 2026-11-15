@@ -193,8 +193,9 @@ export async function runClipsSequentially(input: {
         token: input.token,
         signal: input.signal,
       });
-      checkAborted();
       if (!started.ok) {
+        // An aborted start is not a failed clip: leave it unstarted for resume.
+        checkAborted();
         clip = { ...clip, handle: null, status: 'failed' };
         session = withClip(session, clip);
         input.onSession(session);
@@ -210,7 +211,10 @@ export async function runClipsSequentially(input: {
       }
       clip = { start: window.start, end: window.end, handle: started.handle, status: 'unpolled' };
       session = withClip(session, clip);
+      // Persist the handle before honoring cancellation, so a resume polls it
+      // instead of starting a second Gemini interaction.
       input.onSession(session);
+      checkAborted();
     }
 
     const handle = clip.handle;

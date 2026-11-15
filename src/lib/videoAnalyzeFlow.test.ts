@@ -280,3 +280,69 @@ describe('runClipsSequentially stop conditions', () => {
     expect(requestVideoStatus).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('runClipsSequentially cancellation after start', () => {
+  it('saves a returned handle before throwing on abort', async () => {
+    const ctrl = new AbortController();
+    const saved: VideoAnalyzeSession[] = [];
+    const requestVideoStatus = jest.fn();
+    await expect(
+      runClipsSequentially({
+        session: {
+          videoId: 'dQw4w9WgXcQ',
+          sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+          createdAtIso: '2026-11-01T00:00:00.000Z',
+          durationSec: 30,
+          clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }],
+        },
+        token: 't',
+        youtubeConsent: true,
+        geminiConsent: true,
+        client: {
+          requestVideoStart: async (): Promise<VideoStartResult> => {
+            ctrl.abort();
+            return { ok: true, handle: "started-handle", videoId: "dQw4w9WgXcQ", start: 0, end: 30 };
+          },
+          requestVideoStatus,
+        },
+        nowMs: () => 0,
+        sleep: async () => undefined,
+        onSession: (next) => saved.push(next),
+        signal: ctrl.signal,
+      }),
+    ).rejects.toBeInstanceOf(VideoAnalyzeAbortedError);
+    expect(saved.at(-1)?.clips[0]?.handle).toBe('started-handle');
+    expect(requestVideoStatus).not.toHaveBeenCalled();
+  });
+
+  it('does not record an aborted start as a failed clip', async () => {
+    const ctrl = new AbortController();
+    const saved: VideoAnalyzeSession[] = [];
+    await expect(
+      runClipsSequentially({
+        session: {
+          videoId: 'dQw4w9WgXcQ',
+          sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+          createdAtIso: '2026-11-01T00:00:00.000Z',
+          durationSec: 30,
+          clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }],
+        },
+        token: 't',
+        youtubeConsent: true,
+        geminiConsent: true,
+        client: {
+          requestVideoStart: async (): Promise<VideoStartResult> => {
+            ctrl.abort();
+            return { ok: false, code: 'aborted', message: 'x' };
+          },
+          requestVideoStatus: jest.fn(),
+        },
+        nowMs: () => 0,
+        sleep: async () => undefined,
+        onSession: (next) => saved.push(next),
+        signal: ctrl.signal,
+      }),
+    ).rejects.toBeInstanceOf(VideoAnalyzeAbortedError);
+    expect(saved).toEqual([]);
+  });
+});
