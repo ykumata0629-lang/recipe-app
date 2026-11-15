@@ -76,7 +76,7 @@ EXTRACTOR_ENABLED=1 EXTRACTOR_TOKEN_SHA256_LIST=<64桁のhex> YOUTUBE_API_KEY=..
 - Gemini Interactions を **同期・`store: false`** で1回呼びます（`background` なし）。Google 側に interaction を残しません。会話はアプリが毎回すべて送り、サーバーは何も保存しません。
 - 構造化出力（`response_format` の JSON schema）で `{ reply, recipe | null }` を受け、サーバーで同じ上限で検査してから `{ "ok": true, "reply": "...", "proposal": {...} | null }` を返します。形の崩れた提案は捨て、返事だけ返します。
 - ログは `event`・`status`・エラーコード・会話の件数・提案の有無・所要時間だけです。レシピ、会話、返事は出しません。
-- キーは動画解析と同じ `RECIPE_GEMINI_API_KEY` です。未設定なら **503** `gemini_not_configured` です。Gemini 側のタイムアウトは 25 秒です（Vercel の `maxDuration` 30 秒以内）。
+- キーは動画解析と同じ `RECIPE_GEMINI_API_KEY` です。未設定なら **503** `gemini_not_configured` です。Gemini 側のタイムアウトは 30 秒です（`api/recipe-chat.ts` の `maxDuration` 35 秒以内。思考レベルは `low`）。
 
 ## レート制限
 
@@ -123,7 +123,7 @@ JSON-LD の Recipe だけを採用します。接続前に `dns.lookup`（`all: 
 - Root Directory: `services/extractor`
 - Framework Preset: Other
 - Node.js Version: 22.x（`package.json` の `engines.node`。ローカルの確認は Node 24 でも可）
-- `vercel.json`: `api/**/*.ts` の `maxDuration` を 30 秒にするだけ
+- `vercel.json`: 動画系と extract は `maxDuration` 30 秒、`api/recipe-chat.ts` だけ 35 秒（Hobby 上限は 300 秒）
 - Install Command: 空でよい（`dependencies` は空）
 - Build Command: 空でよい。共有コードは `shared-generated/` としてこのディレクトリの中に入れる
 - Include Files: 追加なし。`shared-generated` は Root Directory の内側にある
