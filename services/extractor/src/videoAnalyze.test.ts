@@ -263,6 +263,78 @@ describe('pollClip', () => {
     });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(result).toEqual({ ok: true, status: 'failed', errorCode: 'quota_exhausted' });
+    expect(JSON.stringify(result)).not.toContain('quota exceeded');
+  });
+
+  it('keeps an allowlisted Gemini error code and status and drops the message', async () => {
+    const secret = 'end_offset past the video https://leak.example/secret';
+    const fetchImpl = jest.fn(async () =>
+      fakeResponse(200, {
+        id: 'v1_SECRET_INTERACTION',
+        status: 'failed',
+        error: { code: 400, status: 'INVALID_ARGUMENT', message: secret },
+      }),
+    );
+    const result = await pollClip({
+      interactionId: 'interactionOk1',
+      start: 510,
+      end: 608,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      apiKey: GEMINI_KEY,
+    });
+    expect(result).toEqual({
+      ok: true,
+      status: 'failed',
+      errorCode: 'gemini_failed',
+      detail: '400_INVALID_ARGUMENT',
+    });
+    const encoded = JSON.stringify(result);
+    expect(encoded).not.toContain(secret);
+    expect(encoded).not.toContain('https://');
+    expect(encoded).not.toContain('v1_SECRET_INTERACTION');
+    expect(encoded).not.toContain(GEMINI_KEY);
+
+    const messageOnly = await pollClip({
+      interactionId: 'interactionOk1',
+      start: 0,
+      end: 30,
+      fetchImpl: jest.fn(async () =>
+        fakeResponse(200, {
+          status: 'failed',
+          error: { code: 400, status: 'not a status', message: 'INVALID_ARGUMENT ' + secret },
+        }),
+      ) as unknown as typeof fetch,
+      apiKey: GEMINI_KEY,
+    });
+    expect(messageOnly).toEqual({ ok: true, status: 'failed', errorCode: 'gemini_failed', detail: '400' });
+    expect(JSON.stringify(messageOnly)).not.toContain('INVALID_ARGUMENT');
+    expect(JSON.stringify(messageOnly)).not.toContain(secret);
+
+    const statusOnly = await pollClip({
+      interactionId: 'interactionOk1',
+      start: 0,
+      end: 30,
+      fetchImpl: jest.fn(async () =>
+        fakeResponse(200, { status: 'failed', error: { status: 'INTERNAL', message: secret } }),
+      ) as unknown as typeof fetch,
+      apiKey: GEMINI_KEY,
+    });
+    expect(statusOnly).toEqual({ ok: true, status: 'failed', errorCode: 'gemini_failed', detail: 'INTERNAL' });
+    expect(JSON.stringify(statusOnly)).not.toContain(secret);
+
+    const tooLong = 'A'.repeat(41);
+    const rejectedStatus = await pollClip({
+      interactionId: 'interactionOk1',
+      start: 0,
+      end: 30,
+      fetchImpl: jest.fn(async () =>
+        fakeResponse(200, { status: 'failed', error: { status: tooLong, message: secret } }),
+      ) as unknown as typeof fetch,
+      apiKey: GEMINI_KEY,
+    });
+    expect(rejectedStatus).toEqual({ ok: true, status: 'failed', errorCode: 'gemini_failed' });
+    expect(JSON.stringify(rejectedStatus)).not.toContain(tooLong);
+    expect(JSON.stringify(rejectedStatus)).not.toContain(secret);
   });
 
   it('treats documented terminal statuses as failed and an unknown status as invalid_response', async () => {

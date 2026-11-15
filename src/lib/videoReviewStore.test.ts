@@ -56,4 +56,21 @@ describe('videoReviewStore', () => {
     expect(readVideoReviewSession(second)).toBeNull();
     expect(readCurrentVideoReviewSession()).toBeNull();
   });
+
+  it('keeps a known Japanese failure phrase and drops free text', () => {
+    const id = putVideoReviewSession({
+      sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      videoId: 'dQw4w9WgXcQ',
+      modelId: GEMINI_MODEL_ID,
+      draft: draft('塩'),
+      failedClips: [
+        { start: 510, end: 608, reasonJa: 'Gemini 側で解析が失敗しました' },
+        { start: 0, end: 30, reasonJa: 'https://leak.example/secret' },
+      ],
+    });
+    expect(readVideoReviewSession(id)?.failedClips).toEqual([
+      { start: 510, end: 608, reasonJa: 'Gemini 側で解析が失敗しました' },
+    ]);
+    expect(JSON.stringify(readVideoReviewSession(id)).includes('leak.example')).toBe(false);
+  });
 });

@@ -17,6 +17,7 @@ import {
   isClipSpan,
   isElevenCharVideoId,
   parsePublicVideoId,
+  isGeminiErrorDetail,
   planClips,
   pollClip,
   startClip,
@@ -79,6 +80,108 @@ function sendAndClose(res: ServerResponse, status: number, body: unknown, req: I
     send(res, status, body);
   }
   res.once('finish', () => req.destroy());
+}
+
+type VideoLogEvent = 'video_plan' | 'video_start' | 'video_status';
+
+function failureCode(body: unknown): string | null {
+  if (!body || typeof body !== 'object') return null;
+  const record = body as { ok?: unknown; code?: unknown; errorCode?: unknown };
+  if (record.ok === false && typeof record.code === 'string') return record.code;
+  if (record.ok === true && typeof record.errorCode === 'string') return record.errorCode;
+  return null;
+}
+
+const VIDEO_OUTCOMES = new Set(['in_progress', 'completed', 'failed', 'cancelled']);
+
+function outcomeFields(httpStatus: number, body: unknown): {
+  outcome?: string;
+  errorCode?: string;
+  detail?: string;
+  observations?: number;
+} {
+  if (httpStatus !== 200 || !body || typeof body !== 'object') return {};
+  const record = body as Record<string, unknown>;
+  if (record.ok !== true) return {};
+  const extra: { outcome?: string; errorCode?: string; detail?: string; observations?: number } = {};
+  if (typeof record.status === 'string' && VIDEO_OUTCOMES.has(record.status)) extra.outcome = record.status;
+  if (typeof record.errorCode === 'string' && /^[a-z0-9_]+$/.test(record.errorCode)) extra.errorCode = record.errorCode;
+  if (typeof record.errorDetail === 'string' && isGeminiErrorDetail(record.errorDetail)) extra.detail = record.errorDetail;
+  if (extra.outcome === 'completed' && Array.isArray(record.observations)) {
+    extra.observations = record.observations.length;
+  }
+  return extra;
+}
+
+/**
+ * Allowlisted fields only. Never pass a handle, token, interaction id, API key, URL, or query.
+ * Vercel Hobby runtime logs keep about 1 hour, so a missing line may already have aged out.
+ * stdout (console.log) is what those logs retain; console.info was not showing up.
+ */
+function logVideoAnalyze(fields: {
+  event: VideoLogEvent;
+  videoId?: string | null;
+  start?: number | null;
+  end?: number | null;
+  status: number;
+  error?: string | null;
+  durationMs: number;
+  outcome?: string | null;
+  errorCode?: string | null;
+  detail?: string | null;
+  observations?: number | null;
+}): void {
+  const line: Record<string, string | number> = {
+    event: fields.event,
+    status: fields.status,
+  };
+  if (typeof fields.videoId === 'string' && isElevenCharVideoId(fields.videoId)) {
+    line.videoId = fields.videoId;
+  }
+  if (typeof fields.start === 'number' && Number.isFinite(fields.start)) line.start = fields.start;
+  if (typeof fields.end === 'number' && Number.isFinite(fields.end)) line.end = fields.end;
+  if (typeof fields.error === 'string' && /^[a-z0-9_]+$/.test(fields.error)) line.error = fields.error;
+  if (fields.outcome && VIDEO_OUTCOMES.has(fields.outcome)) line.outcome = fields.outcome;
+  if (typeof fields.errorCode === 'string' && /^[a-z0-9_]+$/.test(fields.errorCode)) {
+    line.errorCode = fields.errorCode;
+  }
+  if (typeof fields.detail === 'string' && isGeminiErrorDetail(fields.detail)) line.detail = fields.detail;
+  if (typeof fields.observations === 'number' && Number.isInteger(fields.observations) && fields.observations >= 0) {
+    line.observations = fields.observations;
+  }
+  if (Number.isFinite(fields.durationMs) && fields.durationMs >= 0) {
+    line.durationMs = Math.round(fields.durationMs);
+  }
+  console.log(JSON.stringify(line));
+}
+
+function replyVideo(
+  res: ServerResponse,
+  httpStatus: number,
+  body: unknown,
+  meta: {
+    event: VideoLogEvent;
+    startedAt: number;
+    videoId?: string | null;
+    start?: number | null;
+    end?: number | null;
+  },
+): void {
+  const extra = outcomeFields(httpStatus, body);
+  logVideoAnalyze({
+    event: meta.event,
+    videoId: meta.videoId,
+    start: meta.start,
+    end: meta.end,
+    status: httpStatus,
+    error: failureCode(body),
+    durationMs: Date.now() - meta.startedAt,
+    outcome: extra.outcome,
+    errorCode: extra.errorCode,
+    detail: extra.detail,
+    observations: extra.observations,
+  });
+  send(res, httpStatus, body);
 }
 
 function logCode(event: string): void {
@@ -214,17 +317,18 @@ function authenticate(
   req: IncomingMessage,
   res: ServerResponse,
   hashes: readonly string[],
+  reply: (status: number, body: unknown) => void = (status, body) => send(res, status, body),
 ): { token: string; hash: string } | null {
   const ip = clientAddress(req);
   const now = Date.now();
   if (authFailureLimiter.isLimited(ip, now)) {
-    send(res, 429, failure('rate_limited'));
+    reply(429, failure('rate_limited'));
     return null;
   }
   const token = bearerToken(req);
   if (!token || !tokenMatchesList(token, hashes)) {
     authFailureLimiter.check(ip, now);
-    send(res, 401, failure('unauthorized'));
+    reply(401, failure('unauthorized'));
     return null;
   }
   return { token, hash: tokenHash(token) };
@@ -244,24 +348,29 @@ const inflightStarts = new Map<string, Promise<Reply>>();
  * is configured, videos.list?part=contentDetails. No job is stored.
  */
 async function handleVideoPlan(res: ServerResponse, body: Record<string, unknown>): Promise<void> {
+  const startedAt = Date.now();
+  let videoId: string | null = null;
+  const reply = (status: number, payload: unknown) => {
+    replyVideo(res, status, payload, { event: 'video_plan', startedAt, videoId });
+  };
   if (!bothConsents(body)) {
-    send(res, 403, failure('consent_required'));
+    reply(403, failure('consent_required'));
     return;
   }
   if (typeof body.url !== 'string') {
-    send(res, 400, failure('invalid_url'));
+    reply(400, failure('invalid_url'));
     return;
   }
-  const videoId = parsePublicVideoId(body.url);
+  videoId = parsePublicVideoId(body.url);
   if (!videoId) {
-    send(res, 400, failure('invalid_url'));
+    reply(400, failure('invalid_url'));
     return;
   }
 
   let durationSec: number | null = null;
   if (body.durationSec != null) {
     if (typeof body.durationSec !== 'number' || !Number.isFinite(body.durationSec) || body.durationSec <= 0) {
-      send(res, 400, failure('invalid_duration'));
+      reply(400, failure('invalid_duration'));
       return;
     }
     durationSec = body.durationSec;
@@ -273,7 +382,7 @@ async function handleVideoPlan(res: ServerResponse, body: Record<string, unknown
   }
 
   if (durationSec == null) {
-    send(res, 200, {
+    reply(200, {
       ok: true,
       videoId,
       durationSec: null,
@@ -287,10 +396,10 @@ async function handleVideoPlan(res: ServerResponse, body: Record<string, unknown
   try {
     clips = planClips(durationSec);
   } catch {
-    send(res, 400, failure('invalid_duration'));
+    reply(400, failure('invalid_duration'));
     return;
   }
-  send(res, 200, { ok: true, videoId, durationSec, clips });
+  reply(200, { ok: true, videoId, durationSec, clips });
 }
 
 /** One background interaction. Caps are in-memory and not durable across isolates. */
@@ -300,38 +409,54 @@ async function handleVideoStart(
   token: string,
   hash: string,
 ): Promise<void> {
+  const startedAt = Date.now();
+  let logVideoId: string | null = null;
+  let logStart: number | null = null;
+  let logEnd: number | null = null;
+  const reply = (status: number, payload: unknown) => {
+    replyVideo(res, status, payload, {
+      event: 'video_start',
+      startedAt,
+      videoId: logVideoId,
+      start: logStart,
+      end: logEnd,
+    });
+  };
   if (!bothConsents(body)) {
-    send(res, 403, failure('consent_required'));
+    reply(403, failure('consent_required'));
     return;
   }
   const videoId = typeof body.videoId === 'string' ? body.videoId : '';
   const start = typeof body.start === 'number' ? body.start : Number.NaN;
   const end = typeof body.end === 'number' ? body.end : Number.NaN;
+  logVideoId = videoId;
+  logStart = start;
+  logEnd = end;
   if (!isElevenCharVideoId(videoId) || !isClipSpan(start, end)) {
-    send(res, 400, failure('invalid_clip'));
+    reply(400, failure('invalid_clip'));
     return;
   }
   const apiKey = process.env.RECIPE_GEMINI_API_KEY?.trim() ?? '';
   if (!apiKey) {
-    send(res, 503, failure('gemini_not_configured'));
+    reply(503, failure('gemini_not_configured'));
     return;
   }
   const key = idempotencyKey(hash, videoId, start, end);
   const pending = inflightStarts.get(key);
   if (pending) {
     const shared = await pending;
-    send(res, shared.status, shared.body);
+    reply(shared.status, shared.body);
     return;
   }
   const work = runVideoStart({ token, hash, videoId, start, end, apiKey });
   inflightStarts.set(key, work);
-  let reply: Reply;
+  let result: Reply;
   try {
-    reply = await work;
+    result = await work;
   } finally {
     inflightStarts.delete(key);
   }
-  send(res, reply.status, reply.body);
+  reply(result.status, result.body);
 }
 
 async function runVideoStart(input: {
@@ -375,11 +500,18 @@ async function runVideoStart(input: {
 
 /** One GET poll. The response never includes the raw Gemini payload. */
 async function handleVideoStatus(req: IncomingMessage, res: ServerResponse, hashes: readonly string[]): Promise<void> {
-  const auth = authenticate(req, res, hashes);
+  const startedAt = Date.now();
+  let videoId: string | null = null;
+  let start: number | null = null;
+  let end: number | null = null;
+  const reply = (status: number, payload: unknown) => {
+    replyVideo(res, status, payload, { event: 'video_status', startedAt, videoId, start, end });
+  };
+  const auth = authenticate(req, res, hashes, reply);
   if (!auth) return;
   const { token } = auth;
   if (!statusLimiter.check(auth.hash, Date.now()).ok) {
-    send(res, 429, failure('rate_limited'));
+    reply(429, failure('rate_limited'));
     return;
   }
 
@@ -392,33 +524,44 @@ async function handleVideoStatus(req: IncomingMessage, res: ServerResponse, hash
     startRaw = url.searchParams.get('start');
     endRaw = url.searchParams.get('end');
   } catch {
-    send(res, 400, failure('invalid_handle'));
+    reply(400, failure('invalid_handle'));
     return;
   }
+  if (startRaw != null) {
+    const parsed = Number(startRaw);
+    if (Number.isFinite(parsed)) start = parsed;
+  }
+  if (endRaw != null) {
+    const parsed = Number(endRaw);
+    if (Number.isFinite(parsed)) end = parsed;
+  }
   if (!handle) {
-    send(res, 400, failure('invalid_handle'));
+    reply(400, failure('invalid_handle'));
     return;
   }
   const apiKey = process.env.RECIPE_GEMINI_API_KEY?.trim() ?? '';
   if (!apiKey) {
-    send(res, 503, failure('gemini_not_configured'));
+    reply(503, failure('gemini_not_configured'));
     return;
   }
 
   const verified = verifyHandle(handle, token, apiKey, Date.now());
   if (!verified.ok) {
     if (verified.structural) {
-      send(res, 400, failure('invalid_handle'));
+      reply(400, failure('invalid_handle'));
       return;
     }
-    send(res, 403, failure(verified.code));
+    reply(403, failure(verified.code));
     return;
   }
+  videoId = verified.videoId;
+  start = verified.start;
+  end = verified.end;
   if (startRaw != null || endRaw != null) {
-    const start = Number(startRaw);
-    const end = Number(endRaw);
-    if (start !== verified.start || end !== verified.end) {
-      send(res, 400, failure('invalid_clip'));
+    const queryStart = Number(startRaw);
+    const queryEnd = Number(endRaw);
+    if (queryStart !== verified.start || queryEnd !== verified.end) {
+      reply(400, failure('invalid_clip'));
       return;
     }
   }
@@ -432,18 +575,24 @@ async function handleVideoStatus(req: IncomingMessage, res: ServerResponse, hash
   });
   if (!polled.ok) {
     const status = polled.code === 'quota_exhausted' ? 429 : polled.code === 'timeout' ? 504 : polled.code === 'invalid_interaction' ? 400 : 502;
-    send(res, status, failure(polled.code === 'invalid_response' ? 'gemini_error' : polled.code));
+    reply(status, failure(polled.code === 'invalid_response' ? 'gemini_error' : polled.code));
     return;
   }
   if (polled.status === 'completed') {
-    send(res, 200, { ok: true, status: polled.status, observations: polled.observations });
+    reply(200, { ok: true, status: polled.status, observations: polled.observations });
     return;
   }
   if (polled.status === 'failed') {
-    send(res, 200, { ok: true, status: polled.status, errorCode: polled.errorCode });
+    const errorDetail = polled.detail && isGeminiErrorDetail(polled.detail) ? polled.detail : undefined;
+    reply(200, {
+      ok: true,
+      status: polled.status,
+      errorCode: polled.errorCode,
+      ...(errorDetail ? { errorDetail } : {}),
+    });
     return;
   }
-  send(res, 200, { ok: true, status: polled.status });
+  reply(200, { ok: true, status: polled.status });
 }
 
 /**

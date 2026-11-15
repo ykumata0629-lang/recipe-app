@@ -20,6 +20,7 @@ import {
   type ReviewState,
   type StepReviewRow,
 } from '@/src/lib/videoDraft/reviewState';
+import type { VideoReviewClipFailure } from '@/src/lib/videoReviewStore';
 import type { AmountCandidate, DraftMaterialStatus, ReconcileDraft, TimeRange } from '@/src/shared/reconcile/types';
 
 type ProvenanceForSave = ReturnType<typeof provenanceForSave>;
@@ -29,6 +30,13 @@ export type VideoDraftReviewProps = {
   nowMs: () => number;
   onConfirm: (input: RecipeDraftInput, provenance: ProvenanceForSave, state: ReviewState) => void;
   onCancel: () => void;
+  /** Partial start failure. Shown above the coverage banner. */
+  notice?: string;
+  /**
+   * One line per planned window that failed. Shown beside the merged coverage
+   * span, because reconcile joins windows that overlap by 10 seconds.
+   */
+  failedClips?: VideoReviewClipFailure[];
 };
 
 const STATUS_JA: Record<DraftMaterialStatus, string> = {
@@ -192,7 +200,7 @@ function StepRowView({ row, dispatch }: { row: StepReviewRow; dispatch: Dispatch
   );
 }
 
-export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel }: VideoDraftReviewProps) {
+export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel, notice, failedClips }: VideoDraftReviewProps) {
   const fingerprint = useMemo(() => draftFingerprint(draft), [draft]);
   const [state, dispatch] = useReducer(reviewReducer, draft, initReviewState);
   useEffect(() => {
@@ -210,10 +218,20 @@ export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel }: VideoDra
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+      {notice ? (
+        <View style={styles.reasons}>
+          <Text style={styles.reasonLine}>{notice}</Text>
+        </View>
+      ) : null}
       <View style={styles.banner}>
         <Text style={styles.bannerTitle}>範囲</Text>
         <Text style={styles.bannerLine}>処理済み {formatRanges(state.coverage.processed)}</Text>
         <Text style={styles.bannerLine}>失敗 {formatRanges(state.coverage.failed)}</Text>
+        {failedClips?.map((clip, index) => (
+          <Text key={`${clip.start}-${clip.end}-${index}`} style={styles.bannerLine}>
+            {formatRange([clip.start, clip.end])}（{clip.reasonJa}）
+          </Text>
+        ))}
         <Text style={styles.bannerLine}>未処理 {formatRanges(state.coverage.unprocessed)}</Text>
         {!state.coverage.complete ? <Text style={styles.warn}>未完了</Text> : null}
         {!state.coverage.complete && !state.acknowledgedIncomplete ? (
