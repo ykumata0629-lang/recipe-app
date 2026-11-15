@@ -15,6 +15,8 @@ export const md3 = {
   outline: '#85736B',
   outlineVariant: '#D8C2B8',
   surfaceTint: '#C45C26',
+  error: '#B3261E',
+  onError: '#FFFFFF',
 } as const;
 
 export const PLACEHOLDER_PALETTE = [

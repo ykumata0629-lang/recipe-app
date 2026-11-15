@@ -17,6 +17,7 @@ import {
 import { shouldPurgeYoutubeData } from '@/src/shared/youtube/purge';
 
 import { getDb } from './client';
+import { withWriteTransaction } from './tx';
 import type {
   GeminiVideoApiColumns,
   Ingredient,
@@ -77,10 +78,6 @@ function servingsColumns(input: RecipeInput): { servings: number; servingsUnknow
   return { servings, servingsUnknown: input.servings_unknown ? 1 : 0 };
 }
 
-function originColumn(value: FieldOrigin | undefined): FieldOrigin {
-  return value === 'api' || value === 'user' ? value : null;
-}
-
 type StoredOrigins = {
   servings_origin: FieldOrigin;
   minutes_origin: FieldOrigin;
@@ -99,7 +96,7 @@ function originForWrite(
   apiSourced: boolean,
 ): FieldOrigin {
   if (!hasValue) return null;
-  if (!apiSourced) return originColumn(requested);
+  if (!apiSourced) return asOrigin(requested);
   if (requested === 'user' && stored === 'user') return 'user';
   return 'api';
 }
@@ -248,14 +245,14 @@ export async function listRecipes(
   if (search) {
     sql += `
       AND (
-        r.title LIKE ?
+        r.title LIKE ? ESCAPE '\\'
         OR EXISTS (
           SELECT 1 FROM ingredients i
-          WHERE i.recipe_id = r.id AND i.name LIKE ?
+          WHERE i.recipe_id = r.id AND i.name LIKE ? ESCAPE '\\'
         )
       )
     `;
-    const like = `%${search}%`;
+    const like = `%${search.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
     params.push(like, like);
   }
 
@@ -304,8 +301,9 @@ export async function getRecipe(id: string): Promise<RecipeDetail | null> {
   };
 }
 
-async function ensureTagIds(names: string[]): Promise<string[]> {
-  const db = await getDb();
+type Db = Awaited<ReturnType<typeof getDb>>;
+
+async function ensureTagIds(db: Db, names: string[]): Promise<string[]> {
   const ids: string[] = [];
   for (const raw of names) {
     const name = raw.trim();
@@ -326,10 +324,10 @@ async function ensureTagIds(names: string[]): Promise<string[]> {
 }
 
 async function insertChildren(
+  db: Db,
   recipeId: string,
   input: RecipeInput,
 ): Promise<void> {
-  const db = await getDb();
 
   for (let i = 0; i < input.ingredients.length; i++) {
     const ing = input.ingredients[i];
@@ -359,7 +357,7 @@ async function insertChildren(
     );
   }
 
-  const tagIds = await ensureTagIds(input.tags);
+  const tagIds = await ensureTagIds(db, input.tags);
   for (const tagId of tagIds) {
     await db.runAsync(
       `INSERT OR IGNORE INTO recipe_tags (recipe_id, tag_id) VALUES (?, ?)`,
@@ -373,13 +371,11 @@ export async function createRecipe(input: RecipeInput): Promise<string> {
   const api = columnsForPersist(apiForWrite(input.api, now));
   const title = input.title.trim();
   if (!title) throw new Error('タイトルは必須です');
-  const db = await getDb();
   const id = newId();
   const ts = nowIso();
   const servings = servingsColumns(input);
 
-  await db.execAsync('BEGIN');
-  try {
+  await withWriteTransaction(async (db) => {
     await db.runAsync(
       `INSERT INTO recipes (
         id, title, description, servings, servings_unknown, servings_origin,
@@ -414,12 +410,8 @@ export async function createRecipe(input: RecipeInput): Promise<string> {
         ts,
       ],
     );
-    await insertChildren(id, input);
-    await db.execAsync('COMMIT');
-  } catch (e) {
-    await db.execAsync('ROLLBACK');
-    throw e;
-  }
+    await insertChildren(db, id, input);
+  });
   return id;
 }
 
@@ -449,8 +441,7 @@ export async function updateRecipe(
   const minutes = normalizeTotalMinutes(input.total_minutes);
   const image = input.image_uri?.trim() || null;
   const ts = nowIso();
-  await db.execAsync('BEGIN');
-  try {
+  await withWriteTransaction(async (db) => {
     await db.runAsync(
       `UPDATE recipes SET
         title = ?, description = ?, servings = ?, servings_unknown = ?, servings_origin = ?,
@@ -488,46 +479,39 @@ export async function updateRecipe(
     await db.runAsync(`DELETE FROM ingredients WHERE recipe_id = ?`, [id]);
     await db.runAsync(`DELETE FROM steps WHERE recipe_id = ?`, [id]);
     await db.runAsync(`DELETE FROM recipe_tags WHERE recipe_id = ?`, [id]);
-    await insertChildren(id, input);
-    await db.execAsync('COMMIT');
-  } catch (e) {
-    await db.execAsync('ROLLBACK');
-    throw e;
-  }
+    await insertChildren(db, id, input);
+  });
 }
 
 export async function softDeleteRecipe(id: string): Promise<void> {
-  const db = await getDb();
-  const row = await db.getFirstAsync<{ api_source: string | null }>(
-    `SELECT api_source FROM recipes WHERE id = ? AND deleted_at IS NULL`,
-    [id],
-  );
-  if (!row) return;
-  // Only YouTube API rows lose their body. gemini_video and manual stay intact.
-  if (row.api_source === 'youtube') {
-    await clearApiDerivedContent(id, CLEARED_YOUTUBE_TITLE);
-  }
-  const ts = nowIso();
-  await db.runAsync(
-    `UPDATE recipes SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
-    [ts, ts, id],
-  );
+  await withWriteTransaction(async (db) => {
+    const row = await db.getFirstAsync<{ api_source: string | null }>(
+      `SELECT api_source FROM recipes WHERE id = ? AND deleted_at IS NULL`,
+      [id],
+    );
+    if (!row) return;
+    // Only YouTube API rows lose their body. gemini_video and manual stay intact.
+    // Clearing and the delete mark commit together, so a failure leaves neither.
+    if (row.api_source === 'youtube') {
+      await clearApiDerivedContentIn(db, id, CLEARED_YOUTUBE_TITLE);
+    }
+    const ts = nowIso();
+    await db.runAsync(
+      `UPDATE recipes SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
+      [ts, ts, id],
+    );
+  });
 }
 
-async function clearApiDerivedContent(id: string, title: string): Promise<void> {
-  const db = await getDb();
-  const ts = nowIso();
-  await db.execAsync('BEGIN');
-  try {
-    await db.runAsync(clearApiDerivedUpdateSql(), [title, ts, id]);
-    for (const sql of API_DERIVED_CHILD_DELETES) {
-      await db.runAsync(sql, [id]);
-    }
-    await db.execAsync('COMMIT');
-  } catch (error) {
-    await db.execAsync('ROLLBACK');
-    throw error;
+async function clearApiDerivedContentIn(db: Db, id: string, title: string): Promise<void> {
+  await db.runAsync(clearApiDerivedUpdateSql(), [title, nowIso(), id]);
+  for (const sql of API_DERIVED_CHILD_DELETES) {
+    await db.runAsync(sql, [id]);
   }
+}
+
+function clearApiDerivedContent(id: string, title: string): Promise<void> {
+  return withWriteTransaction((db) => clearApiDerivedContentIn(db, id, title));
 }
 
 /**

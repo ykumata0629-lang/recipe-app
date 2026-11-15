@@ -1,4 +1,5 @@
 import { Link } from 'expo-router';
+import { memo } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { RecipeThumb } from '@/components/RecipeThumb';
@@ -13,10 +14,10 @@ function formatMeta(item: RecipeListItem): string {
   return parts.join(' · ');
 }
 
-export function RecipeCardItem({ item }: { item: RecipeListItem }) {
+export const RecipeCardItem = memo(function RecipeCardItem({ item }: { item: RecipeListItem }) {
   return (
     <Link href={`/recipe/${item.id}`} asChild>
-      <Pressable style={styles.card}>
+      <Pressable style={styles.card} accessibilityRole="link" accessibilityLabel={`${item.title}、${formatMeta(item)}`}>
         <RecipeThumb
           id={item.id}
           title={item.title}
@@ -41,9 +42,9 @@ export function RecipeCardItem({ item }: { item: RecipeListItem }) {
       </Pressable>
     </Link>
   );
-}
+});
 
-export function RecipeRowItem({
+export const RecipeRowItem = memo(function RecipeRowItem({
   item,
   showDivider,
 }: {
@@ -54,6 +55,8 @@ export function RecipeRowItem({
     <Link href={`/recipe/${item.id}`} asChild>
       <Pressable
         style={[styles.row, showDivider && styles.rowDivider]}
+        accessibilityRole="link"
+        accessibilityLabel={`${item.title}、${formatMeta(item)}`}
       >
         <RecipeThumb
           id={item.id}
@@ -79,7 +82,7 @@ export function RecipeRowItem({
       </Pressable>
     </Link>
   );
-}
+});
 
 const styles = StyleSheet.create({
   card: {

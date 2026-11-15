@@ -7,6 +7,7 @@ import {
   descriptionLinesFromDraft,
   runClipsSequentially,
   shouldOfferVideoAnalysis,
+  VideoAnalyzeAbortedError,
 } from './videoAnalyzeFlow';
 import { putVideoAnalyzeSession, type VideoAnalyzeSession } from './videoAnalyzeSession';
 import type { VideoStartResult, VideoStatusResult } from './videoAnalyzeClient';
@@ -199,5 +200,83 @@ describe('runClipsSequentially', () => {
     expect(resumed.clips[0]?.observations[0]?.text).toBe('再取得');
     expect(resumed.clips[1]).toMatchObject({ status: 'failed', handle: 'id.20.ok', errorCode: 'gemini_failed' });
     expect(JSON.stringify(resumed.session).includes('再取得')).toBe(false);
+  });
+});
+
+describe('runClipsSequentially stop conditions', () => {
+  function session(): VideoAnalyzeSession {
+    return {
+      videoId: 'dQw4w9WgXcQ',
+      sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      createdAtIso: '2026-11-01T00:00:00.000Z',
+      durationSec: 60,
+      clips: [
+        { start: 0, end: 30, handle: 'h1', status: 'unpolled' },
+        { start: 30, end: 60, handle: 'h2', status: 'unpolled' },
+      ],
+    };
+  }
+
+  it('stops a clip at once on an unauthorized poll instead of polling until the deadline', async () => {
+    const requestVideoStatus = jest.fn(
+      async (): Promise<VideoStatusResult> => ({ ok: false, code: 'unauthorized', message: 'x' }),
+    );
+    const sleep = jest.fn(async () => undefined);
+    const out = await runClipsSequentially({
+      session: session(),
+      token: 't',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: { requestVideoStart: jest.fn(), requestVideoStatus },
+      nowMs: () => 0,
+      sleep,
+      onSession: () => undefined,
+    });
+    expect(requestVideoStatus).toHaveBeenCalledTimes(2);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(out.clips.map((c) => [c.status, c.errorCode])).toEqual([
+      ['failed', 'unauthorized'],
+      ['failed', 'unauthorized'],
+    ]);
+  });
+
+  it('keeps polling through a transient timeout', async () => {
+    const results: VideoStatusResult[] = [
+      { ok: false, code: 'timeout', message: 'x' },
+      { ok: true, status: 'completed', observations: [] },
+      { ok: true, status: 'completed', observations: [] },
+    ];
+    const out = await runClipsSequentially({
+      session: session(),
+      token: 't',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: { requestVideoStart: jest.fn(), requestVideoStatus: async () => results.shift()! },
+      nowMs: () => 0,
+      sleep: async () => undefined,
+      onSession: () => undefined,
+    });
+    expect(out.clips.map((c) => c.status)).toEqual(['completed', 'completed']);
+  });
+
+  it('throws VideoAnalyzeAbortedError once the signal aborts and polls no further', async () => {
+    const ctrl = new AbortController();
+    const requestVideoStatus = jest.fn(async (): Promise<VideoStatusResult> => ({ ok: true, status: 'in_progress' }));
+    await expect(
+      runClipsSequentially({
+        session: session(),
+        token: 't',
+        youtubeConsent: true,
+        geminiConsent: true,
+        client: { requestVideoStart: jest.fn(), requestVideoStatus },
+        nowMs: () => 0,
+        sleep: async () => {
+          ctrl.abort();
+        },
+        onSession: () => undefined,
+        signal: ctrl.signal,
+      }),
+    ).rejects.toBeInstanceOf(VideoAnalyzeAbortedError);
+    expect(requestVideoStatus).toHaveBeenCalledTimes(1);
   });
 });

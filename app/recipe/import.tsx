@@ -2,6 +2,7 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
+  KeyboardAvoidingView,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -40,7 +41,9 @@ import {
   descriptionLinesFromDraft,
   runClipsSequentially,
   shouldOfferVideoAnalysis,
+  VideoAnalyzeAbortedError,
 } from '@/src/lib/videoAnalyzeFlow';
+import { useKeyboardOffset } from '@/src/lib/useKeyboardOffset';
 import {
   clearVideoAnalyzeSession,
   isSessionResumable,
@@ -53,6 +56,7 @@ import { putVideoReviewSession } from '@/src/lib/videoReviewStore';
 import type { ExtractedDraft } from '@/src/shared/extract/types';
 import { GEMINI_MODEL_ID } from '@/src/shared/gemini/constants';
 import { reconcileDraft } from '@/src/shared/reconcile/reconcile';
+import { md3 } from '@/constants/theme';
 
 function firstParam(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
@@ -116,20 +120,56 @@ export default function ImportScreen() {
   const [progress, setProgress] = useState<string | null>(null);
   const [canResume, setCanResume] = useState(false);
   const heldRef = useRef<ExtractedDraft | null>(null);
-  heldRef.current = heldDraft;
+  // One import or analysis at a time; set synchronously so a double tap cannot start two.
+  const busyRef = useRef(false);
+  // Aborted when the screen goes away so polling and late navigation stop with it.
+  const abortRef = useRef<AbortController | null>(null);
+  const keyboardOffset = useKeyboardOffset();
 
   useEffect(() => {
-    void getExtractorToken().then((value) => setToken(value ?? ''));
-    void getYoutubeConsent().then((value) => setStoredConsent(value));
+    heldRef.current = heldDraft;
+  }, [heldDraft]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    return () => ctrl.abort();
+  }, []);
+
+  const isGone = () => abortRef.current?.signal.aborted === true;
+
+  const setBusyState = (value: boolean) => {
+    busyRef.current = value;
+    if (!isGone()) setBusy(value);
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    // Loaded values never overwrite what the user already typed.
+    void getExtractorToken().then((value) => {
+      if (!cancelled && value) setToken((current) => current || value);
+    });
+    void getYoutubeConsent().then((value) => {
+      if (!cancelled) setStoredConsent(value);
+    });
     const existing = readVideoAnalyzeSession();
-    setCanResume(existing != null && isSessionResumable(existing, Date.now()));
+    const resumable = existing != null && isSessionResumable(existing, Date.now());
+    if (resumable) void Promise.resolve().then(() => !cancelled && setCanResume(true));
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
     if (!recipeId) return;
+    let cancelled = false;
     void getRecipe(recipeId).then((recipe) => {
-      if (recipe?.source_url) setUrl(recipe.source_url);
+      const source = recipe?.source_url;
+      if (!cancelled && source) setUrl((current) => current || source);
     });
+    return () => {
+      cancelled = true;
+    };
   }, [recipeId]);
 
   const openEditor = (
@@ -181,6 +221,8 @@ export default function ImportScreen() {
   };
 
   const run = async (rawUrl: string, decision?: YoutubeConsent) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setChoices(null);
     setHeldDraft(null);
     let fetching = false;
@@ -198,28 +240,31 @@ export default function ImportScreen() {
               setNotice(saved.notice);
               throw new ExtractorTokenSaveError();
             }
-            setBusy(true);
+            setBusyState(true);
           }
-          return requestExtraction(pageUrl, options);
+          return requestExtraction(pageUrl, { ...options, signal: abortRef.current?.signal });
         },
       });
+      if (isGone()) return;
       applyOutcome(outcome);
     } catch (error) {
+      if (isGone()) return;
       if (error instanceof ExtractorTokenSaveError) {
         setNotice(error.message);
         Alert.alert('トークンを保存できません', error.message);
         return;
       }
-      throw error;
+      // Never surface a raw Error: it may carry a URL or token.
+      Alert.alert('取り込めませんでした', '取り込み中に問題が起きました。もう一度お試しください。');
     } finally {
-      setBusy(false);
+      setBusyState(false);
     }
   };
 
   const executeClips = async (session: VideoAnalyzeSession, authToken: string) => {
     if (analysisLock) return;
     analysisLock = true;
-    setBusy(true);
+    setBusyState(true);
     setProgress(formatProgress(session));
     try {
       putVideoAnalyzeSession(session);
@@ -233,9 +278,11 @@ export default function ImportScreen() {
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         onSession: (next) => {
           putVideoAnalyzeSession(next);
-          setProgress(formatProgress(next));
+          if (!isGone()) setProgress(formatProgress(next));
         },
+        signal: abortRef.current?.signal,
       });
+      if (isGone()) return;
       const observations = outcome.clips.flatMap((clip) => clip.observations);
       const everyClipFailed =
         outcome.clips.length > 0 &&
@@ -277,51 +324,66 @@ export default function ImportScreen() {
       setCanResume(false);
       router.push({ pathname: '/recipe/video-review', params: { reviewId } });
     } catch (error) {
+      // Leaving the screen aborts; the session keeps its handles for a later resume.
+      if (error instanceof VideoAnalyzeAbortedError || isGone()) return;
       const message = analyzeFailureMessage(error);
       setNotice(message);
       Alert.alert('動画解析に失敗しました', message);
     } finally {
       analysisLock = false;
-      setBusy(false);
+      setBusyState(false);
+      if (!isGone()) setProgress(null);
     }
   };
 
   const planAndRun = async (rawUrl: string) => {
-    const saved = await persistExtractorToken(token.trim() || null, setExtractorToken);
-    if (!saved.ok) {
-      setNotice(saved.notice);
-      Alert.alert('トークンを保存できません', saved.notice);
-      return;
+    if (busyRef.current) return;
+    busyRef.current = true;
+    let handedOff = false;
+    try {
+      const saved = await persistExtractorToken(token.trim() || null, setExtractorToken);
+      if (!saved.ok) {
+        setNotice(saved.notice);
+        Alert.alert('トークンを保存できません', saved.notice);
+        return;
+      }
+      setBusyState(true);
+      const planned = await requestVideoPlan({
+        url: rawUrl,
+        youtubeConsent: true,
+        geminiConsent: true,
+        token: token.trim(),
+        signal: abortRef.current?.signal,
+      });
+      if (isGone()) return;
+      if (!planned.ok) {
+        setNotice(planned.message);
+        Alert.alert('動画を解析できません', planned.message);
+        return;
+      }
+      const description = descriptionForSession(heldRef.current);
+      const session: VideoAnalyzeSession = {
+        videoId: planned.videoId,
+        sourceUrl: rawUrl,
+        createdAtIso: new Date().toISOString(),
+        durationSec: planned.durationSec,
+        clips: planned.clips.map((clip) => ({
+          start: clip.start,
+          end: clip.end,
+          handle: null,
+          status: 'unpolled',
+        })),
+        ...(planned.warning ? { warning: planned.warning } : {}),
+        ...(description ? { description } : {}),
+      };
+      handedOff = true;
+      busyRef.current = false;
+      await executeClips(session, token.trim());
+    } catch {
+      if (!isGone()) Alert.alert('動画を解析できません', '動画解析を開始できませんでした');
+    } finally {
+      if (!handedOff) setBusyState(false);
     }
-    setBusy(true);
-    const planned = await requestVideoPlan({
-      url: rawUrl,
-      youtubeConsent: true,
-      geminiConsent: true,
-      token: token.trim(),
-    });
-    if (!planned.ok) {
-      setBusy(false);
-      setNotice(planned.message);
-      Alert.alert('動画を解析できません', planned.message);
-      return;
-    }
-    const description = descriptionForSession(heldRef.current);
-    const session: VideoAnalyzeSession = {
-      videoId: planned.videoId,
-      sourceUrl: rawUrl,
-      createdAtIso: new Date().toISOString(),
-      durationSec: planned.durationSec,
-      clips: planned.clips.map((clip) => ({
-        start: clip.start,
-        end: clip.end,
-        handle: null,
-        status: 'unpolled',
-      })),
-      ...(planned.warning ? { warning: planned.warning } : {}),
-      ...(description ? { description } : {}),
-    };
-    await executeClips(session, token.trim());
   };
 
   const beginAnalyze = async () => {
@@ -352,17 +414,19 @@ export default function ImportScreen() {
       Alert.alert('入力エラー', 'この端末の取り込みトークンが未入力です');
       return;
     }
+    if (busyRef.current) return;
     await executeClips(existing, token.trim());
   };
 
   const offerAnalysis = shouldOfferVideoAnalysis(url);
 
   return (
-    <>
+    <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding" keyboardVerticalOffset={keyboardOffset}>
       <ScrollView
         style={styles.container}
         contentContainerStyle={styles.content}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="interactive"
       >
         <Text style={styles.label}>レシピの URL</Text>
         <Text style={styles.hint}>
@@ -549,12 +613,12 @@ export default function ImportScreen() {
           setGeminiOpen(false);
         }}
       />
-    </>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#fff' },
+  container: { flex: 1, backgroundColor: md3.surface },
   content: { padding: 16, paddingBottom: 48 },
   label: {
     fontSize: 13,
@@ -571,11 +635,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 10,
     fontSize: 16,
-    backgroundColor: '#fafafa',
+    color: md3.onSurface,
+    backgroundColor: md3.surfaceContainerLowest,
   },
   primary: {
     marginTop: 20,
-    backgroundColor: '#2f6fed',
+    backgroundColor: md3.primary,
     borderRadius: 12,
     paddingVertical: 14,
     alignItems: 'center',
@@ -584,12 +649,12 @@ const styles = StyleSheet.create({
   secondary: {
     marginTop: 10,
     borderWidth: 1,
-    borderColor: '#2f6fed',
+    borderColor: md3.primary,
     borderRadius: 12,
     paddingVertical: 12,
     alignItems: 'center',
   },
-  secondaryText: { color: '#2f6fed', fontSize: 16, fontWeight: '700' },
+  secondaryText: { color: md3.primary, fontSize: 16, fontWeight: '700' },
   disabled: { opacity: 0.6 },
   notice: {
     marginTop: 12,

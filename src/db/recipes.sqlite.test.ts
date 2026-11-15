@@ -8,6 +8,7 @@ import { getDb } from './client';
 import {
   createRecipe,
   getRecipe,
+  listRecipes,
   purgeExpiredYoutubeData,
   softDeleteRecipe,
   updateRecipe,
@@ -573,5 +574,67 @@ describe('sticky API provenance across clear/retype and save/reopen (sqlite)', (
     expect(r?.total_minutes).toBe(40);
     expect(r?.image_uri).toBe('file://mine.jpg');
     expect(r?.notes).toBe('mine');
+  });
+});
+
+describe('write serialization and search (sqlite)', () => {
+  function manual(title: string): RecipeInput {
+    return {
+      title,
+      description: null,
+      servings: 2,
+      servings_unknown: false,
+      total_minutes: null,
+      image_uri: null,
+      notes: null,
+      source_url: null,
+      ingredients: [{ name: `${title} 材料`, quantity: 1, unit: null, note: null }],
+      steps: [{ text: 'step' }],
+      tags: ['tag'],
+      api: null,
+    };
+  }
+
+  it('runs concurrent writes and purges without nested BEGIN or lost rows', async () => {
+    await migrate(adapter);
+    const results = await Promise.all([
+      createRecipe(manual('a')),
+      purgeExpiredYoutubeData(new Date()),
+      createRecipe(manual('b')),
+      purgeExpiredYoutubeData(new Date()),
+      createRecipe(manual('c')),
+    ]);
+    const ids = [results[0], results[2], results[4]] as string[];
+    await Promise.all([updateRecipe(ids[0], manual('a2')), softDeleteRecipe(ids[1])]);
+    const rows = await adapter.getAllAsync<{ title: string; deleted_at: string | null }>(
+      `SELECT title, deleted_at FROM recipes ORDER BY title`,
+    );
+    expect(rows.map((r) => [r.title, r.deleted_at != null])).toEqual([
+      ['a2', false],
+      ['b', true],
+      ['c', false],
+    ]);
+    const ingredients = await adapter.getAllAsync<{ n: number }>(`SELECT COUNT(*) AS n FROM ingredients`);
+    expect(ingredients[0].n).toBe(3);
+  });
+
+  it('a failed write rolls back and the next write still runs', async () => {
+    await migrate(adapter);
+    await expect(createRecipe(manual('   '))).rejects.toThrow();
+    await expect(
+      updateRecipe('missing', manual('x')),
+    ).rejects.toThrow('レシピが見つかりません');
+    const id = await createRecipe(manual('ok'));
+    expect((await getRecipe(id))?.title).toBe('ok');
+  });
+
+  it('treats % and _ in search as literal characters', async () => {
+    await migrate(adapter);
+    await createRecipe(manual('100%カレー'));
+    await createRecipe(manual('普通のカレー'));
+    await createRecipe(manual('a_b'));
+    await createRecipe(manual('axb'));
+    expect((await listRecipes({ search: '%' })).map((r) => r.title)).toEqual(['100%カレー']);
+    expect((await listRecipes({ search: 'a_b' })).map((r) => r.title)).toEqual(['a_b']);
   });
 });

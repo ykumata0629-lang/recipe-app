@@ -3,6 +3,8 @@ import { assessUrl } from '@/src/shared/net/ssrf';
 import { isValidYoutubeProvenance } from '@/src/shared/youtube/provenance';
 import { VIDEO_ID_PATTERN } from '@/src/shared/youtube/constants';
 
+import { linkAbort } from './videoAnalyzeClient';
+
 const TIMEOUT_MS = 15000;
 
 export type ExtractionRequestOptions = {
@@ -13,6 +15,8 @@ export type ExtractionRequestOptions = {
   /** Per-device token entered by the user. Never bundled. Empty skips the network. */
   token?: string | null;
   timeoutMs?: number;
+  /** Caller cancellation (screen left). Combined with the timeout. */
+  signal?: AbortSignal;
   /** Sent only when true. The server ignores every other value. */
   youtubeConsent?: boolean;
 };
@@ -83,6 +87,7 @@ export async function requestExtraction(
   const fetchImpl = options.fetchImpl ?? fetch;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), options.timeoutMs ?? TIMEOUT_MS);
+  const unlink = linkAbort(ctrl, options.signal);
   try {
     const res = await fetchImpl(endpoint, {
       method: 'POST',
@@ -133,11 +138,13 @@ export async function requestExtraction(
       ...(videoUrl ? { videoUrl } : {}),
     };
   } catch (error) {
+    if (options.signal?.aborted) return bad('aborted', '中止しました');
     if (ctrl.signal.aborted || isAbort(error)) {
       return bad('timeout', '取得がタイムアウトしました');
     }
     return bad('extractor_unreachable', '取り込みサーバーに接続できませんでした');
   } finally {
     clearTimeout(timer);
+    unlink();
   }
 }

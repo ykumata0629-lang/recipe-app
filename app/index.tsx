@@ -1,6 +1,6 @@
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import { useFocusEffect, useNavigation, useRouter } from 'expo-router';
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   FlatList,
@@ -22,7 +22,6 @@ import {
   getListViewMode,
   listRecipes,
   listTags,
-  purgeExpiredYoutubeData,
   setListViewMode,
   type ListViewMode,
   type RecipeListItem,
@@ -46,6 +45,8 @@ export default function RecipeListScreen() {
   const [recipes, setRecipes] = useState<RecipeListItem[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const loadSeq = useRef(0);
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useState<ListViewMode>('card');
@@ -54,10 +55,6 @@ export default function RecipeListScreen() {
 
   useLayoutEffect(() => {
     navigation.setOptions({
-      title: 'レシピ',
-      headerStyle: { backgroundColor: md3.surface },
-      headerTintColor: md3.onSurface,
-      headerShadowVisible: false,
       headerRight: () => (
         <Pressable
           accessibilityRole="button"
@@ -97,27 +94,41 @@ export default function RecipeListScreen() {
     }, []),
   );
 
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search.trim()), 250);
+    return () => clearTimeout(timer);
+  }, [search]);
+
   const load = useCallback(async () => {
+    // Only the newest request may write state; an older, slower query is dropped.
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
-      await purgeExpiredYoutubeData(new Date());
       const [r, t] = await Promise.all([
         listRecipes({
-          search: search.trim() || undefined,
+          search: debouncedSearch || undefined,
           tagIds: selectedTagIds.length ? selectedTagIds : undefined,
         }),
         listTags(),
       ]);
+      if (seq !== loadSeq.current) return;
       setRecipes(r);
       setTags(t);
+    } catch (error) {
+      if (seq !== loadSeq.current) return;
+      Alert.alert('読み込みエラー', error instanceof Error ? error.message : String(error));
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
-  }, [search, selectedTagIds]);
+  }, [debouncedSearch, selectedTagIds]);
 
   useFocusEffect(
     useCallback(() => {
-      load();
+      void load();
+      return () => {
+        // Leaving the screen invalidates any in-flight load.
+        loadSeq.current += 1;
+      };
     }, [load]),
   );
 
@@ -195,6 +206,21 @@ export default function RecipeListScreen() {
 
   const allSelected = selectedTagIds.length === 0;
 
+  const renderCard = useCallback(
+    ({ item }: { item: RecipeListItem }) => (
+      <View style={styles.cardCell}>
+        <RecipeCardItem item={item} />
+      </View>
+    ),
+    [],
+  );
+  const renderRow = useCallback(
+    ({ item, index }: { item: RecipeListItem; index: number }) => (
+      <RecipeRowItem item={item} showDivider={index > 0} />
+    ),
+    [],
+  );
+
   return (
     <View style={styles.container}>
       <View style={styles.searchWrap}>
@@ -224,6 +250,10 @@ export default function RecipeListScreen() {
       >
         <Pressable
           onPress={clearTags}
+          accessibilityRole="button"
+          accessibilityLabel="すべてのタグ"
+          accessibilityState={{ selected: allSelected }}
+          hitSlop={{ top: 6, bottom: 6 }}
           style={[styles.chip, allSelected && styles.chipSelected]}
         >
           <Text
@@ -241,6 +271,10 @@ export default function RecipeListScreen() {
             <Pressable
               key={tag.id}
               onPress={() => toggleTag(tag.id)}
+              accessibilityRole="button"
+              accessibilityLabel={`タグ ${tag.name}`}
+              accessibilityState={{ selected: active }}
+              hitSlop={{ top: 6, bottom: 6 }}
               style={[styles.chip, active && styles.chipSelected]}
             >
               <Text
@@ -306,11 +340,7 @@ export default function RecipeListScreen() {
           ListEmptyComponent={
             <Text style={styles.emptyText}>{emptyLabel}</Text>
           }
-          renderItem={({ item }) => (
-            <View style={styles.cardCell}>
-              <RecipeCardItem item={item} />
-            </View>
-          )}
+          renderItem={renderCard}
         />
       ) : (
         <FlatList
@@ -325,9 +355,7 @@ export default function RecipeListScreen() {
           ListEmptyComponent={
             <Text style={styles.emptyText}>{emptyLabel}</Text>
           }
-          renderItem={({ item, index }) => (
-            <RecipeRowItem item={item} showDivider={index > 0} />
-          )}
+          renderItem={renderRow}
         />
       )}
 

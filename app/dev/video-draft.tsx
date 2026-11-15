@@ -128,7 +128,7 @@ const styles = StyleSheet.create({
     color: md3.onSurface,
   },
   clockToggle: { marginTop: 6, marginHorizontal: 16, alignSelf: 'flex-start', paddingVertical: 6 },
-  clockToggleText: { fontSize: 13, color: '#2f6fed', fontWeight: '700' },
+  clockToggleText: { fontSize: 13, color: md3.primary, fontWeight: '700' },
   body: { fontSize: 16, color: md3.onSurface },
   note: { marginTop: 12, color: md3.onSurfaceVariant, fontSize: 14 },
   json: {
@@ -140,7 +140,7 @@ const styles = StyleSheet.create({
   },
   editLink: {
     marginTop: 16,
-    backgroundColor: '#2f6fed',
+    backgroundColor: md3.primary,
     borderRadius: 12,
     paddingVertical: 14,
     alignItems: 'center',

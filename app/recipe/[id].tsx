@@ -1,8 +1,7 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   Alert,
-  Linking,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -13,10 +12,11 @@ import {
 import {
   clearYoutubeDerivedData,
   getRecipe,
-  purgeExpiredYoutubeData,
   softDeleteRecipe,
   type RecipeDetail,
 } from '@/src/db';
+import { md3 } from '@/constants/theme';
+import { goHome, isOpenableUrl, openExternalUrl } from '@/src/lib/navigation';
 import { formatQuantity, scaleQuantity } from '@/src/lib/scale';
 import {
   DELETE_YOUTUBE_DATA_LABEL,
@@ -31,15 +31,22 @@ export default function RecipeDetailScreen() {
   const [recipe, setRecipe] = useState<RecipeDetail | null>(null);
   const [servings, setServings] = useState(1);
   const [loading, setLoading] = useState(true);
+  // Servings are reset only when a different recipe (or a changed base) loads,
+  // so returning from edit or another screen keeps the user's scaling.
+  const servingsBase = useRef<string | null>(null);
 
   const load = useCallback(async () => {
     if (!id) return;
-    setLoading(true);
     try {
-      await purgeExpiredYoutubeData(new Date());
       const r = await getRecipe(id);
       setRecipe(r);
-      if (r && !r.servings_unknown) setServings(r.servings);
+      const baseKey = r && !r.servings_unknown ? `${r.id}:${r.servings}` : null;
+      if (r && baseKey !== servingsBase.current) {
+        servingsBase.current = baseKey;
+        if (!r.servings_unknown) setServings(r.servings);
+      }
+    } catch (error) {
+      Alert.alert('読み込みエラー', error instanceof Error ? error.message : String(error));
     } finally {
       setLoading(false);
     }
@@ -47,7 +54,7 @@ export default function RecipeDetailScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      load();
+      void load();
     }, [load]),
   );
 
@@ -87,8 +94,12 @@ export default function RecipeDetailScreen() {
           text: '削除',
           style: 'destructive',
           onPress: async () => {
-            await clearYoutubeDerivedData(recipe.id);
-            await load();
+            try {
+              await clearYoutubeDerivedData(recipe.id);
+              await load();
+            } catch (error) {
+              Alert.alert('削除できません', error instanceof Error ? error.message : String(error));
+            }
           },
         },
       ],
@@ -103,14 +114,18 @@ export default function RecipeDetailScreen() {
         text: '削除',
         style: 'destructive',
         onPress: async () => {
-          await softDeleteRecipe(recipe.id);
-          router.replace('/');
+          try {
+            await softDeleteRecipe(recipe.id);
+            goHome();
+          } catch (error) {
+            Alert.alert('削除できません', error instanceof Error ? error.message : String(error));
+          }
         },
       },
     ]);
   };
 
-  if (loading) {
+  if (loading && !recipe) {
     return (
       <View style={styles.centered}>
         <Text>読み込み中…</Text>
@@ -122,7 +137,7 @@ export default function RecipeDetailScreen() {
     return (
       <View style={styles.centered}>
         <Text>レシピが見つかりません</Text>
-        <Pressable onPress={() => router.replace('/')} style={styles.linkBtn}>
+        <Pressable onPress={goHome} accessibilityRole="button" style={styles.linkBtn}>
           <Text style={styles.linkBtnText}>一覧へ戻る</Text>
         </Pressable>
       </View>
@@ -145,24 +160,25 @@ export default function RecipeDetailScreen() {
       <View style={styles.actions}>
         <Pressable
           style={styles.secondaryBtn}
+          accessibilityRole="button"
           onPress={() =>
             router.push({ pathname: '/recipe/edit', params: { id: recipe.id } })
           }
         >
           <Text style={styles.secondaryBtnText}>編集</Text>
         </Pressable>
-        <Pressable style={styles.dangerBtn} onPress={onDelete}>
+        <Pressable style={styles.dangerBtn} onPress={onDelete} accessibilityRole="button" accessibilityLabel="レシピを削除">
           <Text style={styles.dangerBtnText}>削除</Text>
         </Pressable>
       </View>
 
       {youtubeVideo || apiDerived ? (
         <View style={styles.actions}>
-          <Pressable style={styles.secondaryBtn} onPress={onRefetch}>
+          <Pressable style={styles.secondaryBtn} onPress={onRefetch} accessibilityRole="button">
             <Text style={styles.secondaryBtnText}>{REFRESH_YOUTUBE_LABEL}</Text>
           </Pressable>
           {apiDerived ? (
-            <Pressable style={styles.dangerBtn} onPress={onClearYoutube}>
+            <Pressable style={styles.dangerBtn} onPress={onClearYoutube} accessibilityRole="button">
               <Text style={styles.dangerBtnText}>{DELETE_YOUTUBE_DATA_LABEL}</Text>
             </Pressable>
           ) : null}
@@ -178,13 +194,19 @@ export default function RecipeDetailScreen() {
             <View style={styles.stepper}>
               <Pressable
                 style={styles.stepBtn}
+                accessibilityRole="button"
+                accessibilityLabel="人数を減らす"
+                hitSlop={4}
                 onPress={() => setServings((s) => Math.max(1, Math.round((s - 1) * 10) / 10))}
               >
                 <Text style={styles.stepBtnText}>−</Text>
               </Pressable>
-              <Text style={styles.servingsValue}>{servings}</Text>
+              <Text style={styles.servingsValue} accessibilityLabel={`${servings}人分`}>{servings}</Text>
               <Pressable
                 style={styles.stepBtn}
+                accessibilityRole="button"
+                accessibilityLabel="人数を増やす"
+                hitSlop={4}
                 onPress={() => setServings((s) => Math.round((s + 1) * 10) / 10)}
               >
                 <Text style={styles.stepBtnText}>＋</Text>
@@ -250,7 +272,11 @@ export default function RecipeDetailScreen() {
             <Text style={styles.notes}>{recipe.api_channel_title}</Text>
           ) : null}
           {recipe.source_url ? (
-            <Pressable onPress={() => Linking.openURL(recipe.source_url!)}>
+            <Pressable
+              onPress={() => void openExternalUrl(recipe.source_url)}
+              disabled={!isOpenableUrl(recipe.source_url)}
+              accessibilityRole="link"
+            >
               <Text style={styles.url}>{recipe.source_url}</Text>
             </Pressable>
           ) : null}
@@ -258,7 +284,11 @@ export default function RecipeDetailScreen() {
       ) : recipe.source_url ? (
         <>
           <Text style={[styles.sectionTitle, { marginTop: 20 }]}>出典</Text>
-          <Pressable onPress={() => Linking.openURL(recipe.source_url!)}>
+          <Pressable
+              onPress={() => void openExternalUrl(recipe.source_url)}
+              disabled={!isOpenableUrl(recipe.source_url)}
+              accessibilityRole="link"
+            >
             <Text style={styles.url}>{recipe.source_url}</Text>
           </Pressable>
         </>
@@ -268,27 +298,31 @@ export default function RecipeDetailScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#fff' },
+  container: { flex: 1, backgroundColor: md3.surface },
   content: { padding: 16, paddingBottom: 40 },
   centered: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 },
-  title: { fontSize: 24, fontWeight: '800', color: '#111' },
+  title: { fontSize: 24, fontWeight: '800', color: md3.onSurface },
   metaLine: { marginTop: 6, fontSize: 14, color: '#666' },
   description: { marginTop: 8, fontSize: 15, color: '#444', lineHeight: 22 },
   actions: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 14 },
   secondaryBtn: {
     paddingHorizontal: 14,
     paddingVertical: 8,
+    minHeight: 44,
+    justifyContent: 'center',
     borderRadius: 8,
-    backgroundColor: '#eef2ff',
+    backgroundColor: md3.primaryContainer,
   },
-  secondaryBtnText: { color: '#2f6fed', fontWeight: '600' },
+  secondaryBtnText: { color: md3.onPrimaryContainer, fontWeight: '600' },
   dangerBtn: {
     paddingHorizontal: 14,
     paddingVertical: 8,
+    minHeight: 44,
+    justifyContent: 'center',
     borderRadius: 8,
     backgroundColor: '#fdecea',
   },
-  dangerBtnText: { color: '#b00020', fontWeight: '600' },
+  dangerBtnText: { color: md3.error, fontWeight: '600' },
   servingsRow: { marginTop: 20, marginBottom: 8 },
   sectionTitle: {
     fontSize: 16,
@@ -298,15 +332,15 @@ const styles = StyleSheet.create({
   },
   stepper: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   stepBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: '#2f6fed',
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: md3.primary,
     alignItems: 'center',
     justifyContent: 'center',
   },
   stepBtnText: { color: '#fff', fontSize: 22, fontWeight: '700', lineHeight: 24 },
-  servingsValue: { fontSize: 22, fontWeight: '700', minWidth: 40, textAlign: 'center' },
+  servingsValue: { fontSize: 22, fontWeight: '700', color: md3.onSurface, minWidth: 40, textAlign: 'center' },
   baseHint: { marginTop: 6, color: '#888', fontSize: 12 },
   ingRow: {
     flexDirection: 'row',
@@ -324,7 +358,7 @@ const styles = StyleSheet.create({
     width: 26,
     height: 26,
     borderRadius: 13,
-    backgroundColor: '#2f6fed',
+    backgroundColor: md3.primary,
     color: '#fff',
     textAlign: 'center',
     lineHeight: 26,
@@ -341,12 +375,12 @@ const styles = StyleSheet.create({
   },
   tagText: { fontSize: 13, color: '#333' },
   notes: { fontSize: 15, lineHeight: 22, color: '#333' },
-  url: { color: '#2f6fed', fontSize: 14 },
+  url: { color: md3.primary, fontSize: 14 },
   linkBtn: {
     marginTop: 8,
     paddingHorizontal: 14,
     paddingVertical: 8,
-    backgroundColor: '#2f6fed',
+    backgroundColor: md3.primary,
     borderRadius: 8,
   },
   linkBtnText: { color: '#fff', fontWeight: '600' },
