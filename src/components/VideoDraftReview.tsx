@@ -7,12 +7,14 @@ import {
   descriptionAmountPending,
   draftFingerprint,
   draftWarningNeedsAck,
+  formatConfirmReason,
   initReviewState,
   isDraftWarningsAcknowledged,
   provenanceForSave,
   reviewReducer,
   sourceFreshness,
   toRecipeDraftInput,
+  type ConfirmReason,
   type Freshness,
   type MaterialReviewRow,
   type RecipeDraftInput,
@@ -76,20 +78,26 @@ function candidateSourceLabel(candidate: AmountCandidate): string {
   return '動画';
 }
 
-function reasonLabel(reason: string, state: ReviewState): string {
-  if (reason === 'coverage_incomplete') return '未完了の範囲があります';
-  if (reason === 'video_source_expired_or_unknown') return '動画の出典が期限切れか不明です';
-  if (reason === 'description_source_expired_or_unknown') return '概要欄の出典が期限切れか不明です';
-  const [code, rowId] = reason.split(':');
-  const row = state.materials.find((item) => item.id === rowId);
-  const name = row?.name ?? rowId ?? '';
-  if (code === 'quantity_conflict') return `${name}: 分量の食い違いを選ぶか確認してください`;
-  if (code === 'alias_candidate') return `${name}: 別名候補を確認してください`;
-  if (code === 'quantity_missing') return `${name}: 分量なしを選ぶか確認してください`;
-  if (code === 'description_only') return `${name}: 概要欄の分量を選ぶか、分量不明を確認してください`;
-  if (code === 'from_summary_card') return `${name}: 材料カード由来の分量を選んでください`;
-  if (code === 'draft_warnings') return '下書きの警告を確認してください';
-  return reason;
+function rowDisplayName(reason: ConfirmReason, state: ReviewState): string {
+  if (!('rowId' in reason)) return 'この材料';
+  const row = state.materials.find((item) => item.id === reason.rowId);
+  const name = row?.name?.trim();
+  return name ? name : 'この材料';
+}
+
+/** Visible confirm-blocker text. Exported so tests can cover JSON-like row ids. */
+export function reasonLabel(reason: ConfirmReason, state: ReviewState): string {
+  if (reason.code === 'coverage_incomplete') return '未完了の範囲があります';
+  if (reason.code === 'video_source_expired_or_unknown') return '動画の出典が期限切れか不明です';
+  if (reason.code === 'description_source_expired_or_unknown') return '概要欄の出典が期限切れか不明です';
+  if (reason.code === 'draft_warnings') return '下書きの警告を確認してください';
+  const name = rowDisplayName(reason, state);
+  if (reason.code === 'quantity_conflict') return `${name}: 分量の食い違いを選ぶか確認してください`;
+  if (reason.code === 'alias_candidate') return `${name}: 別名候補を確認してください`;
+  if (reason.code === 'quantity_missing') return `${name}: 分量なしを選ぶか確認してください`;
+  if (reason.code === 'description_only') return `${name}: 概要欄の分量を選ぶか、分量不明を確認してください`;
+  if (reason.code === 'from_summary_card') return `${name}: 材料カード由来の分量を選んでください`;
+  return reason.code;
 }
 
 const DRAFT_WARNING_JA: Record<string, string> = {
@@ -212,7 +220,6 @@ export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel, notice, fa
   const stale = state.draftFingerprint !== fingerprint;
   const freshness = sourceFreshness(state.provenance, now);
   const gate = canConfirm(state, now);
-  const reasons = useMemo(() => gate.reasons.map((reason) => reasonLabel(reason, state)), [gate.reasons, state]);
   const pendingDraftWarnings = state.warnings.filter(draftWarningNeedsAck);
   const draftWarningsAcked = isDraftWarningsAcknowledged(state);
 
@@ -271,11 +278,11 @@ export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel, notice, fa
       <Text style={styles.bannerLine}>動画 {FRESHNESS_JA[freshness.video]}</Text>
       <Text style={styles.bannerLine}>概要欄 {FRESHNESS_JA[freshness.description]}</Text>
 
-      {reasons.length > 0 ? (
+      {gate.reasons.length > 0 ? (
         <View style={styles.reasons}>
-          {reasons.map((line) => (
-            <Text key={line} style={styles.reasonLine}>
-              {line}
+          {gate.reasons.map((reason) => (
+            <Text key={formatConfirmReason(reason)} style={styles.reasonLine}>
+              {reasonLabel(reason, state)}
             </Text>
           ))}
         </View>
