@@ -99,7 +99,7 @@ async function migrate(db: Adapter): Promise<void> {
 
 let adapter: Adapter;
 let memory: Map<string, string>;
-let scriptedGets: Array<string | null>;
+let scriptedGets: (string | null)[];
 const consoleSpies: jest.SpiedFunction<(...args: unknown[]) => void>[] = [];
 
 async function sqliteToken(): Promise<string | null> {

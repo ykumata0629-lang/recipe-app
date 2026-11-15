@@ -8,16 +8,19 @@ Expo + React Native（TypeScript）のローカルファーストなレシピ帳
 ## 構成
 
 ```
-app/                 # expo-router 画面
-  index.tsx          # 一覧（検索・タグフィルタ、URL取り込みへの入口）
-  recipe/import.tsx  # URL を1つ受け取る取り込み
-  recipe/[id].tsx    # 詳細（人数が分かるときだけスケール、YouTube の出典表示）
-  recipe/edit.tsx    # 追加・編集（取り込み結果はメモリ上の id で渡す）
+app/                      # expo-router 画面
+  index.tsx               # 一覧（検索・タグフィルタ、URL取り込みへの入口）
+  recipe/import.tsx       # URL を1つ受け取る取り込み（YouTube なら動画解析の入口）
+  recipe/video-review.tsx # 動画解析の結果を確認して編集へ渡す
+  recipe/[id].tsx         # 詳細（人数が分かるときだけスケール、YouTube の出典表示）
+  recipe/edit.tsx         # 追加・編集（取り込み結果はメモリ上の id で渡す）
+  dev/video-draft.tsx     # 開発ビルドだけで開ける合成データの確認画面
 src/
-  db/                # SQLite クライアント・マイグレーション・リポジトリ
-  shared/            # 動画ID・説明文パーサ・SSRF 判定・30日期限
-  lib/               # スケール、取り込みクライアント、下書きストア、バックアップ
-services/extractor/  # URL 取り込みサーバー（未デプロイ）
+  db/                     # SQLite クライアント・マイグレーション・リポジトリ（書き込みは tx.ts の1本のキュー）
+  shared/                 # 動画ID・説明文パーサ・SSRF 判定・30日期限・下書きの突き合わせ
+  lib/                    # スケール、取り込み・動画解析クライアント、下書きストア、バックアップ
+  components/             # 動画下書きの確認 UI
+services/extractor/       # URL 取り込み・動画解析サーバー（未デプロイ）
 ```
 
 ## セットアップ / 実行（Android・Expo Go）
@@ -34,6 +37,7 @@ npx expo start
 その他:
 
 ```bash
+npm run lint                   # expo lint（ESLint）
 npm run typecheck              # tsc --noEmit（アプリ）
 npm run typecheck:extractor    # services/extractor の tsc
 npm test                       # 共有パーサ、クライアント、extractor のユニットテスト
@@ -104,6 +108,8 @@ YouTube の同意は「許可」のあいだだけ省略します。断った次
 ストアには出しません。この端末に直接入れるリリース APK です。パッケージ名は `com.yusukekkk.recipeapp`、`versionCode` は 1 からです。
 
 Expo Go で作ったデータは APK へ自動では移りません。Expo Go のアプリ ID とこの APK のアプリ ID は別なので、SQLite も SecureStore も別の領域です。一覧の「バックアップを書き出す」で JSON を共有し、APK の「バックアップから復元」で戻してください。同じ ID のレシピは上書きしません。形式はバージョン 2 です。バージョン 1 のファイルも読めますが、YouTube Data API 由来の本文が入っていれば、書き込む前に同じ規則で落とします。期限は延ばしません。
+
+書き出したファイルは端末のキャッシュに残し、次に書き出すときに消します。共有先のアプリが共有シートを閉じたあとでファイルを読むことがあるためです。
 
 画像（`image_uri`）はバックアップに入れません。端末内のパスは別のインストールでは使えないためです。復元したレシピの画像は空です。
 

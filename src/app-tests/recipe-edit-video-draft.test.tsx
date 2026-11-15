@@ -4,6 +4,9 @@ import { Alert } from 'react-native';
 
 import { clearAllConfirmedVideoDrafts, putConfirmedVideoDraft } from '@/src/lib/videoDraft/confirmedDraftStore';
 
+import RecipeEditScreen from '../../app/recipe/edit';
+import { createRecipe, getRecipe, purgeExpiredYoutubeData, updateRecipe } from '@/src/db/recipes';
+
 const mockParams: { current: { id?: string; draftId?: string; videoDraftId?: string } } = {
   current: {},
 };
@@ -28,9 +31,6 @@ jest.mock('@/src/db/recipes', () => ({
   getRecipe: jest.fn(),
   purgeExpiredYoutubeData: jest.fn(),
 }));
-
-import RecipeEditScreen from '../../app/recipe/edit';
-import { createRecipe, getRecipe, purgeExpiredYoutubeData, updateRecipe } from '@/src/db/recipes';
 
 const createRecipeMock = jest.mocked(createRecipe);
 const updateRecipeMock = jest.mocked(updateRecipe);

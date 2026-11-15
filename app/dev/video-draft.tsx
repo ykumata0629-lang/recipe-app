@@ -1,5 +1,5 @@
 import { useRouter } from 'expo-router';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { VideoDraftReview } from '@/src/components/VideoDraftReview';
@@ -17,6 +17,7 @@ export default function VideoDraftDevRoute() {
       </View>
     );
   }
+  // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only in dev
   const demo = require('@/src/dev/fixtures/videoDraftDemo') as typeof import('@/src/dev/fixtures/videoDraftDemo');
   return <VideoDraftDevBody draft={demo.videoDraftDemo()} />;
 }
@@ -32,8 +33,10 @@ function VideoDraftDevBody({ draft }: { draft: ReconcileDraft }) {
   const [simulatedNow, setSimulatedNow] = useState(SIMULATED_NOW);
   const realClockRef = useRef(realClock);
   const simulatedNowRef = useRef(simulatedNow);
-  realClockRef.current = realClock;
-  simulatedNowRef.current = simulatedNow;
+  useEffect(() => {
+    realClockRef.current = realClock;
+    simulatedNowRef.current = simulatedNow;
+  }, [realClock, simulatedNow]);
 
   const readNowMs = () => (realClockRef.current ? Date.now() : simulatedNowRef.current);
 
