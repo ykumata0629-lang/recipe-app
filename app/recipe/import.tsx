@@ -36,59 +36,38 @@ import {
 } from '@/src/lib/importFlow';
 import { requestVideoPlan, requestVideoStart, requestVideoStatus } from '@/src/lib/videoAnalyzeClient';
 import {
-  buildReconcileInput,
-  coverageFromClipResults,
   descriptionLinesFromDraft,
-  runClipsSequentially,
+  formatVideoAnalyzeProgress,
   shouldOfferVideoAnalysis,
-  VideoAnalyzeAbortedError,
+  videoAnalyzeStageHint,
 } from '@/src/lib/videoAnalyzeFlow';
+import { VIDEO_ANALYZE_RESUME_HINT, waitForClipPoll } from '@/src/lib/videoAnalyzePollWait';
 import { useKeyboardOffset } from '@/src/lib/useKeyboardOffset';
 import {
-  clearVideoAnalyzeSession,
+  registerVideoAnalysisListener,
+  startVideoAnalysis,
+  videoAnalysisInFlight,
+  type VideoAnalysisListener,
+} from '@/src/lib/videoAnalyzeRun';
+import {
+  hydrateVideoAnalyzeSession,
   isSessionResumable,
-  putVideoAnalyzeSession,
+  readVideoAnalyzePersistNotice,
   readVideoAnalyzeSession,
+  subscribeVideoAnalyzePersistNotice,
   type VideoAnalyzeSession,
-  type VideoClipSessionStatus,
 } from '@/src/lib/videoAnalyzeSession';
-import { putVideoReviewSession } from '@/src/lib/videoReviewStore';
 import type { ExtractedDraft } from '@/src/shared/extract/types';
-import { GEMINI_MODEL_ID } from '@/src/shared/gemini/constants';
-import { reconcileDraft } from '@/src/shared/reconcile/reconcile';
 import { md3 } from '@/constants/theme';
 
 function firstParam(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
-const STATUS_JA: Record<VideoClipSessionStatus, string> = {
-  unpolled: '未開始',
-  in_progress: '解析中',
-  completed: '完了',
-  failed: '失敗',
-  cancelled: '中止',
-};
-
-let analysisLock = false;
+const ANALYSIS_ALREADY_RUNNING = '別の動画解析が進行中です。終わってから始めてください。';
 
 function formatProgress(session: VideoAnalyzeSession): string {
-  const n = Math.max(session.clips.length, 1);
-  const active = session.clips.findIndex((clip) => clip.status === 'in_progress' || clip.status === 'unpolled');
-  const index = active >= 0 ? active : Math.max(session.clips.length - 1, 0);
-  const clip = session.clips[index];
-  const state = clip ? STATUS_JA[clip.status] : '';
-  const lines = [`区間 ${index + 1}/${n}・${state}`];
-  if (session.warning === 'duration_unknown') {
-    lines.push('長さが不明なため先頭3分だけを解析します');
-  }
-  return lines.join('\n');
-}
-
-/** User-facing text only. A thrown Error may contain a URL or token, so only a string is shown. */
-function analyzeFailureMessage(error: unknown): string {
-  if (typeof error === 'string' && error.trim()) return error;
-  return '動画解析に失敗しました';
+  return formatVideoAnalyzeProgress(session);
 }
 
 function descriptionForSession(draft: ExtractedDraft | null): VideoAnalyzeSession['description'] {
@@ -118,17 +97,27 @@ export default function ImportScreen() {
   const [storedConsent, setStoredConsent] = useState<YoutubeConsent | null>(null);
   const [heldDraft, setHeldDraft] = useState<ExtractedDraft | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
+  const [analyzeSession, setAnalyzeSession] = useState<VideoAnalyzeSession | null>(null);
   const [canResume, setCanResume] = useState(false);
+  const [analysisRunning, setAnalysisRunning] = useState(false);
+  const [persistNotice, setPersistNotice] = useState<string | null>(() => readVideoAnalyzePersistNotice());
   const heldRef = useRef<ExtractedDraft | null>(null);
-  // One import or analysis at a time; set synchronously so a double tap cannot start two.
+  const routerRef = useRef(router);
+  // One import or plan at a time; set synchronously so a double tap cannot start two.
   const busyRef = useRef(false);
-  // Aborted when the screen goes away so polling and late navigation stop with it.
+  // Aborted when the screen goes away so URL extraction and the plan request stop with it.
+  // A started video run is not tied to this screen: it lives in videoAnalyzeRun and
+  // delivers its result to the next mount.
   const abortRef = useRef<AbortController | null>(null);
   const keyboardOffset = useKeyboardOffset();
 
   useEffect(() => {
     heldRef.current = heldDraft;
   }, [heldDraft]);
+
+  useEffect(() => {
+    routerRef.current = router;
+  }, [router]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -152,11 +141,61 @@ export default function ImportScreen() {
     void getYoutubeConsent().then((value) => {
       if (!cancelled) setStoredConsent(value);
     });
-    const existing = readVideoAnalyzeSession();
-    const resumable = existing != null && isSessionResumable(existing, Date.now());
-    if (resumable) void Promise.resolve().then(() => !cancelled && setCanResume(true));
     return () => {
       cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => subscribeVideoAnalyzePersistNotice(setPersistNotice), []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const listener: VideoAnalysisListener = {
+      onSession(session) {
+        setAnalysisRunning(true);
+        setAnalyzeSession(session);
+        setBusy(true);
+        setCanResume(false);
+        setProgress(formatProgress(session));
+      },
+      onComplete(result) {
+        setAnalysisRunning(false);
+        setBusy(false);
+        if (result.type === 'review') {
+          setCanResume(false);
+          setProgress(null);
+          setAnalyzeSession(null);
+          routerRef.current.push({ pathname: '/recipe/video-review', params: { reviewId: result.reviewId } });
+          return;
+        }
+        setProgress(null);
+        if (!result.canResume) setAnalyzeSession(null);
+        if (result.type === 'failed') {
+          setCanResume(result.canResume);
+          setNotice(result.message);
+          Alert.alert(result.message, result.message);
+          return;
+        }
+        setCanResume(result.canResume);
+        setNotice(result.message);
+        Alert.alert('動画解析に失敗しました', result.message);
+      },
+    };
+    const unsubscribe = registerVideoAnalysisListener(listener);
+    if (!videoAnalysisInFlight()) {
+      void hydrateVideoAnalyzeSession().then((existing) => {
+        if (cancelled || videoAnalysisInFlight()) return;
+        const resumable = existing != null && isSessionResumable(existing, Date.now());
+        setCanResume(resumable);
+        if (existing && resumable) {
+          setAnalyzeSession(existing);
+          setProgress(formatProgress(existing));
+        }
+      });
+    }
+    return () => {
+      cancelled = true;
+      unsubscribe();
     };
   }, []);
 
@@ -261,79 +300,44 @@ export default function ImportScreen() {
     }
   };
 
-  const executeClips = async (session: VideoAnalyzeSession, authToken: string) => {
-    if (analysisLock) return;
-    analysisLock = true;
-    setBusyState(true);
-    setProgress(formatProgress(session));
-    try {
-      putVideoAnalyzeSession(session);
-      const outcome = await runClipsSequentially({
-        session,
-        token: authToken,
-        youtubeConsent: true,
-        geminiConsent: true,
-        client: { requestVideoStart, requestVideoStatus },
-        nowMs: () => Date.now(),
-        sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-        onSession: (next) => {
-          putVideoAnalyzeSession(next);
-          if (!isGone()) setProgress(formatProgress(next));
-        },
-        signal: abortRef.current?.signal,
-      });
-      if (isGone()) return;
-      const observations = outcome.clips.flatMap((clip) => clip.observations);
-      const everyClipFailed =
-        outcome.clips.length > 0 &&
-        outcome.clips.every(
-          (clip) =>
-            clip.status === 'failed' ||
-            clip.status === 'cancelled' ||
-            clip.status === 'start_failed' ||
-            clip.status === 'timeout',
-        );
-      if (everyClipFailed && observations.length === 0) {
-        const keepSession = outcome.session.clips.some((clip) => Boolean(clip.handle));
-        if (keepSession) {
-          setCanResume(isSessionResumable(outcome.session, Date.now()));
-        } else {
-          clearVideoAnalyzeSession();
-          setCanResume(false);
-        }
-        setNotice('動画解析に失敗しました');
-        Alert.alert('動画解析に失敗しました', '動画解析に失敗しました');
-        return;
+  // A filled field returns a string so the press handler can paint progress
+  // before its first await. An empty field reads the device store.
+  const resolveAuthToken = (): string | Promise<string> => {
+    const typed = token.trim();
+    if (typed) return typed;
+    return getExtractorToken().then((value) => {
+      const stored = value?.trim() ?? '';
+      if (stored) setToken(stored);
+      return stored;
+    });
+  };
+
+  const executeClips = async (session: VideoAnalyzeSession, authToken: string, mode: 'fresh' | 'resume') => {
+    if (videoAnalysisInFlight()) {
+      const existing = readVideoAnalyzeSession();
+      if (existing) {
+        setAnalysisRunning(true);
+        setAnalyzeSession(existing);
+        setBusy(true);
+        setCanResume(false);
+        setProgress(formatProgress(existing));
       }
-      const coverage = coverageFromClipResults(outcome.clips, outcome.session.durationSec ?? null);
-      const reconcileInput = buildReconcileInput({
-        observations,
-        coverage,
-        videoMeta: { retrievedAt: new Date().toISOString(), expiresAt: null },
-        ...(outcome.session.description ? { description: outcome.session.description } : {}),
-      });
-      const draft = reconcileDraft(reconcileInput);
-      const reviewId = putVideoReviewSession({
-        sourceUrl: outcome.session.sourceUrl,
-        videoId: outcome.session.videoId,
-        modelId: GEMINI_MODEL_ID,
-        draft,
-        title: heldRef.current?.title ?? null,
-      });
-      clearVideoAnalyzeSession();
-      setCanResume(false);
-      router.push({ pathname: '/recipe/video-review', params: { reviewId } });
-    } catch (error) {
-      // Leaving the screen aborts; the session keeps its handles for a later resume.
-      if (error instanceof VideoAnalyzeAbortedError || isGone()) return;
-      const message = analyzeFailureMessage(error);
-      setNotice(message);
-      Alert.alert('動画解析に失敗しました', message);
-    } finally {
-      analysisLock = false;
-      setBusyState(false);
-      if (!isGone()) setProgress(null);
+      return;
     }
+    setAnalysisRunning(true);
+    setAnalyzeSession(session);
+    setBusy(true);
+    setCanResume(false);
+    setProgress(formatProgress(session));
+    await startVideoAnalysis({
+      session,
+      token: authToken,
+      title: heldRef.current?.title ?? null,
+      client: { requestVideoStart, requestVideoStatus },
+      nowMs: () => Date.now(),
+      sleep: (ms) => waitForClipPoll(ms),
+      mode,
+    });
   };
 
   const planAndRun = async (rawUrl: string) => {
@@ -341,55 +345,90 @@ export default function ImportScreen() {
     busyRef.current = true;
     let handedOff = false;
     try {
-      const saved = await persistExtractorToken(token.trim() || null, setExtractorToken);
-      if (!saved.ok) {
-        setNotice(saved.notice);
-        Alert.alert('トークンを保存できません', saved.notice);
-        return;
-      }
-      setBusyState(true);
-      const planned = await requestVideoPlan({
-        url: rawUrl,
-        youtubeConsent: true,
-        geminiConsent: true,
-        token: token.trim(),
-        signal: abortRef.current?.signal,
-      });
-      if (isGone()) return;
-      if (!planned.ok) {
-        setNotice(planned.message);
-        Alert.alert('動画を解析できません', planned.message);
-        return;
-      }
-      const description = descriptionForSession(heldRef.current);
-      const session: VideoAnalyzeSession = {
-        videoId: planned.videoId,
-        sourceUrl: rawUrl,
-        createdAtIso: new Date().toISOString(),
-        durationSec: planned.durationSec,
-        clips: planned.clips.map((clip) => ({
-          start: clip.start,
-          end: clip.end,
-          handle: null,
-          status: 'unpolled',
-        })),
-        ...(planned.warning ? { warning: planned.warning } : {}),
-        ...(description ? { description } : {}),
-      };
-      handedOff = true;
-      busyRef.current = false;
-      await executeClips(session, token.trim());
+      handedOff = await planThenStart(rawUrl);
     } catch {
       if (!isGone()) Alert.alert('動画を解析できません', '動画解析を開始できませんでした');
     } finally {
-      if (!handedOff) setBusyState(false);
+      busyRef.current = false;
+      if (!handedOff && !videoAnalysisInFlight() && !isGone()) setBusy(false);
     }
+  };
+
+  /** True once the run was handed to videoAnalyzeRun, which then owns the busy state. */
+  const planThenStart = async (rawUrl: string): Promise<boolean> => {
+    setNotice(null);
+    if (videoAnalysisInFlight()) {
+      setNotice(ANALYSIS_ALREADY_RUNNING);
+      Alert.alert('動画解析', ANALYSIS_ALREADY_RUNNING);
+      return false;
+    }
+    const resolved = resolveAuthToken();
+    const authToken = typeof resolved === 'string' ? resolved : await resolved;
+    if (!authToken) {
+      Alert.alert('入力エラー', 'この端末の取り込みトークンが未入力です');
+      return false;
+    }
+    const saved = await persistExtractorToken(authToken, setExtractorToken);
+    if (!saved.ok) {
+      setNotice(saved.notice);
+      Alert.alert('トークンを保存できません', saved.notice);
+      return false;
+    }
+    setBusy(true);
+    const planned = await requestVideoPlan({
+      url: rawUrl,
+      youtubeConsent: true,
+      geminiConsent: true,
+      token: authToken,
+      signal: abortRef.current?.signal,
+    });
+    if (isGone()) return false;
+    if (!planned.ok) {
+      setNotice(planned.message);
+      Alert.alert('動画を解析できません', planned.message);
+      return false;
+    }
+    const description = descriptionForSession(heldRef.current);
+    const session: VideoAnalyzeSession = {
+      videoId: planned.videoId,
+      sourceUrl: rawUrl,
+      createdAtIso: new Date().toISOString(),
+      durationSec: planned.durationSec,
+      clips: planned.clips.map((clip) => ({
+        start: clip.start,
+        end: clip.end,
+        handle: null,
+        status: 'unpolled',
+      })),
+      ...(planned.warning ? { warning: planned.warning } : {}),
+      ...(description ? { description } : {}),
+    };
+    if (videoAnalysisInFlight()) {
+      // Another run took the lock during plan. Keep its busy state; do not start this one.
+      const running = readVideoAnalyzeSession();
+      setAnalysisRunning(true);
+      setBusy(true);
+      setCanResume(false);
+      if (running) {
+        setAnalyzeSession(running);
+        setProgress(formatProgress(running));
+      }
+      setNotice(ANALYSIS_ALREADY_RUNNING);
+      Alert.alert('動画解析', ANALYSIS_ALREADY_RUNNING);
+      return false;
+    }
+    // The run owns busy state from here; release the tap guard before it starts.
+    busyRef.current = false;
+    await executeClips(session, authToken, 'fresh');
+    return true;
   };
 
   const beginAnalyze = async () => {
     const raw = url.trim();
     if (!shouldOfferVideoAnalysis(raw)) return;
-    if (!token.trim()) {
+    const resolved = resolveAuthToken();
+    const authToken = typeof resolved === 'string' ? resolved : await resolved;
+    if (!authToken) {
       Alert.alert('入力エラー', 'この端末の取り込みトークンが未入力です');
       return;
     }
@@ -405,17 +444,19 @@ export default function ImportScreen() {
   };
 
   const resumeAnalysis = async () => {
+    setNotice(null);
     const existing = readVideoAnalyzeSession();
     if (!existing || !isSessionResumable(existing, Date.now())) {
       setCanResume(false);
       return;
     }
-    if (!token.trim()) {
+    const resolved = resolveAuthToken();
+    const authToken = typeof resolved === 'string' ? resolved : await resolved;
+    if (!authToken) {
       Alert.alert('入力エラー', 'この端末の取り込みトークンが未入力です');
       return;
     }
-    if (busyRef.current) return;
-    await executeClips(existing, token.trim());
+    await executeClips(existing, authToken, 'resume');
   };
 
   const offerAnalysis = shouldOfferVideoAnalysis(url);
@@ -485,6 +526,10 @@ export default function ImportScreen() {
           <Text style={styles.primaryText}>{busy ? '取得中…' : 'このURLを取り込む'}</Text>
         </Pressable>
 
+        {offerAnalysis || canResume || analysisRunning || progress ? (
+          <Text style={styles.hint}>{videoAnalyzeStageHint(analyzeSession, { running: analysisRunning })}</Text>
+        ) : null}
+
         {offerAnalysis ? (
           <>
             <Text style={styles.hint}>
@@ -500,17 +545,21 @@ export default function ImportScreen() {
           </>
         ) : null}
 
-        {canResume ? (
-          <Pressable
-            style={[styles.secondary, busy && styles.disabled]}
-            disabled={busy}
-            onPress={() => void resumeAnalysis()}
-          >
-            <Text style={styles.secondaryText}>中断した解析を続ける</Text>
-          </Pressable>
+        {canResume && !analysisRunning ? (
+          <>
+            <Pressable
+              style={[styles.secondary, busy && styles.disabled]}
+              disabled={busy}
+              onPress={() => void resumeAnalysis()}
+            >
+              <Text style={styles.secondaryText}>中断した解析を続ける</Text>
+            </Pressable>
+            <Text style={styles.hint}>{VIDEO_ANALYZE_RESUME_HINT}</Text>
+          </>
         ) : null}
 
         {progress ? <Text style={styles.notice}>{progress}</Text> : null}
+        {persistNotice ? <Text style={styles.notice}>{persistNotice}</Text> : null}
         {notice ? <Text style={styles.notice}>{notice}</Text> : null}
 
         {heldDraft ? (

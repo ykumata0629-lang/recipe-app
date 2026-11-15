@@ -46,8 +46,13 @@ export type VideoStartResult =
 export type VideoStatusResult =
   | { ok: true; status: 'in_progress' | 'cancelled' }
   | { ok: true; status: 'completed'; observations: VideoObservation[] }
-  | { ok: true; status: 'failed'; errorCode: string }
+  | { ok: true; status: 'failed'; errorCode: string; errorDetail?: string }
   | { ok: false; code: string; message: string };
+
+/** Server error codes are short tokens. A sentence or URL is not a code. */
+const ERROR_CODE_PATTERN = /^[a-z0-9_]{1,40}$/;
+/** Gemini error.code plus error.status. Free-text messages never match. */
+const ERROR_DETAIL_PATTERN = /^(?:[0-9]{1,3}_[A-Z_]{1,40}|[0-9]{1,3}|[A-Z_]{1,40})$/;
 
 const HANDLE_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
@@ -333,8 +338,19 @@ export async function requestVideoStatus(
       return { ok: true, status: record.status };
     }
     if (record.status === 'failed') {
-      const errorCode = typeof record.errorCode === 'string' ? record.errorCode : 'gemini_failed';
-      return { ok: true, status: 'failed', errorCode };
+      const errorCode =
+        typeof record.errorCode === 'string' && ERROR_CODE_PATTERN.test(record.errorCode)
+          ? record.errorCode
+          : typeof record.errorCode === 'string'
+            ? 'unknown'
+            : 'gemini_failed';
+      const errorDetail =
+        typeof record.errorDetail === 'string' && ERROR_DETAIL_PATTERN.test(record.errorDetail)
+          ? record.errorDetail
+          : undefined;
+      return errorDetail
+        ? { ok: true, status: 'failed', errorCode, errorDetail }
+        : { ok: true, status: 'failed', errorCode };
     }
     if (record.status !== 'completed' || !Array.isArray(record.observations)) {
       return bad('extractor_bad_response', '取り込み結果を解釈できませんでした');
