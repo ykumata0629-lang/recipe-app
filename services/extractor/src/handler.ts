@@ -6,6 +6,8 @@ import { lookupAddresses } from './dnsLookup';
 import { extractRecipeFromUrl } from './extract';
 import { emitEvent } from './httpUtil';
 import { failure } from './messages';
+import { parseChatBody, runRecipeChat } from './recipeChat';
+import { CHAT_MAX_BODY_BYTES } from '../shared-generated/chat/recipeChat';
 import {
   consumeStartCap,
   fetchOfficialDuration,
@@ -54,12 +56,15 @@ const statusLimiter = createRateLimiter({ limit: 600, windowMs: LIMIT_WINDOW_MS 
  * requests are refused before the token is compared.
  */
 const authFailureLimiter = createRateLimiter({ limit: 20, windowMs: LIMIT_WINDOW_MS });
+/** recipe-chat turns. Separate from extract so a long conversation does not block imports. */
+const chatLimiter = createRateLimiter({ limit: 40, windowMs: LIMIT_WINDOW_MS });
 
 /** Test-only. Clears the per-process limiters and in-flight starts. */
 export function resetExtractorLimiterForTests(): void {
   limiter.reset();
   statusLimiter.reset();
   authFailureLimiter.reset();
+  chatLimiter.reset();
   inflightStarts.clear();
 }
 
@@ -202,12 +207,13 @@ function pathnameOf(req: IncomingMessage): string {
 
 function routeOf(
   path: string,
-): 'health' | 'extract' | 'video_plan' | 'video_start' | 'video_status' | 'other' {
+): 'health' | 'extract' | 'video_plan' | 'video_start' | 'video_status' | 'recipe_chat' | 'other' {
   if (path === '/health') return 'health';
   if (path === '/extract' || path === '/api/extract' || path === '/') return 'extract';
   if (path === '/video-analyze/plan' || path === '/api/video-analyze/plan') return 'video_plan';
   if (path === '/video-analyze/start' || path === '/api/video-analyze/start') return 'video_start';
   if (path === '/video-analyze/status' || path === '/api/video-analyze/status') return 'video_status';
+  if (path === '/recipe-chat' || path === '/api/recipe-chat') return 'recipe_chat';
   return 'other';
 }
 
@@ -596,6 +602,51 @@ async function handleVideoStatus(req: IncomingMessage, res: ServerResponse, hash
 }
 
 /**
+ * One chat turn. Logs only the event, status, error code, counts, and time:
+ * never the recipe, the messages, or the reply.
+ */
+async function handleRecipeChat(res: ServerResponse, body: Record<string, unknown>): Promise<void> {
+  const startedAt = Date.now();
+  const reply = (status: number, payload: unknown, turns?: number, proposal?: boolean) => {
+    const line: Record<string, string | number | boolean> = { event: 'recipe_chat', status };
+    const code = failureCode(payload);
+    if (code && /^[a-z0-9_]+$/.test(code)) line.error = code;
+    if (typeof turns === 'number') line.turns = turns;
+    if (typeof proposal === 'boolean') line.proposal = proposal;
+    line.durationMs = Date.now() - startedAt;
+    console.log(JSON.stringify(line));
+    send(res, status, payload);
+  };
+  const input = parseChatBody(body);
+  if (!input.ok) {
+    reply(input.code === 'consent_required' ? 403 : 400, failure(input.code));
+    return;
+  }
+  const apiKey = process.env.RECIPE_GEMINI_API_KEY?.trim() ?? '';
+  if (!apiKey) {
+    reply(503, failure('gemini_not_configured'));
+    return;
+  }
+  const result = await runRecipeChat({
+    recipe: input.recipe,
+    messages: input.messages,
+    fetchImpl: fetch,
+    apiKey,
+  });
+  if (!result.ok) {
+    const status = result.code === 'quota_exhausted' ? 429 : result.code === 'timeout' ? 504 : 502;
+    reply(status, failure(result.code === 'invalid_response' ? 'gemini_error' : result.code), input.messages.length);
+    return;
+  }
+  reply(
+    200,
+    { ok: true, reply: result.reply, proposal: result.proposal },
+    input.messages.length,
+    result.proposal != null,
+  );
+}
+
+/**
  * Shared by the local server and the Vercel Node function.
  * Never logs the URL, query, body, bearer token, or API key.
  */
@@ -635,8 +686,9 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
       return;
     }
 
+    const maxBody = route === 'recipe_chat' ? CHAT_MAX_BODY_BYTES : MAX_BODY;
     const advertised = Number(req.headers['content-length'] ?? '');
-    if (Number.isFinite(advertised) && advertised > MAX_BODY) {
+    if (Number.isFinite(advertised) && advertised > maxBody) {
       send(res, 413, failure('request_too_large'));
       req.destroy();
       return;
@@ -644,7 +696,7 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
 
     let raw: string;
     try {
-      raw = await readLimited(req, MAX_BODY, bodyReadTimeoutMs);
+      raw = await readLimited(req, maxBody, bodyReadTimeoutMs);
     } catch (error) {
       const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
       if (code === 'too_large') {
@@ -663,7 +715,7 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
     const auth = authenticate(req, res, config.hashes);
     if (!auth) return;
 
-    const gate = limiter.check(auth.hash, Date.now());
+    const gate = (route === 'recipe_chat' ? chatLimiter : limiter).check(auth.hash, Date.now());
     if (!gate.ok) {
       send(res, 429, failure('rate_limited'));
       return;
@@ -674,6 +726,15 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
       parsed = JSON.parse(raw) as unknown;
     } catch {
       send(res, 400, failure('invalid_json'));
+      return;
+    }
+
+    if (route === 'recipe_chat') {
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        send(res, 400, failure('invalid_json'));
+        return;
+      }
+      await handleRecipeChat(res, parsed as Record<string, unknown>);
       return;
     }
 

@@ -9,23 +9,36 @@ type Props = {
   onDecline: () => void;
   /** Back button and scrim. Does not grant or decline. */
   onDismiss: () => void;
+  /** Defaults are the video-analysis copy. */
+  title?: string;
+  body?: string;
+  grantLabel?: string;
 };
 
-export function GeminiConsentModal({ visible, onGrant, onDecline, onDismiss }: Props) {
+const VIDEO_BODY =
+  '公開の YouTube URL を Google の Gemini で区間解析します。結果は確認画面を経て保存するまで、端末内の一時データです。字幕を別途取得することはありません。';
+
+export function GeminiConsentModal({
+  visible,
+  onGrant,
+  onDecline,
+  onDismiss,
+  title = '動画の解析について',
+  body = VIDEO_BODY,
+  grantLabel = '同意して解析',
+}: Props) {
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onDismiss}>
       <View style={styles.backdrop}>
         <View style={styles.card}>
-          <Text style={styles.title}>動画の解析について</Text>
-          <Text style={styles.body}>
-            公開の YouTube URL を Google の Gemini で区間解析します。結果は確認画面を経て保存するまで、端末内の一時データです。字幕を別途取得することはありません。
-          </Text>
+          <Text style={styles.title}>{title}</Text>
+          <Text style={styles.body}>{body}</Text>
           <Text style={styles.body}>{GEMINI_FREE_TIER_CONSENT_JA}</Text>
           <Pressable accessibilityRole="link" onPress={() => Linking.openURL(GEMINI_TERMS_URL)}>
             <Text style={styles.link}>{GEMINI_TERMS_URL}</Text>
           </Pressable>
           <Pressable style={styles.primary} onPress={onGrant} accessibilityRole="button">
-            <Text style={styles.primaryText}>同意して解析</Text>
+            <Text style={styles.primaryText}>{grantLabel}</Text>
           </Pressable>
           <Pressable style={styles.secondary} onPress={onDecline} accessibilityRole="button">
             <Text style={styles.secondaryText}>同意しない</Text>

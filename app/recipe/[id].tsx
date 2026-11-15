@@ -167,6 +167,13 @@ export default function RecipeDetailScreen() {
         >
           <Text style={styles.secondaryBtnText}>編集</Text>
         </Pressable>
+        <Pressable
+          style={styles.secondaryBtn}
+          accessibilityRole="button"
+          onPress={() => router.push({ pathname: '/recipe/chat', params: { id: recipe.id } })}
+        >
+          <Text style={styles.secondaryBtnText}>AIと相談して直す</Text>
+        </Pressable>
         <Pressable style={styles.dangerBtn} onPress={onDelete} accessibilityRole="button" accessibilityLabel="レシピを削除">
           <Text style={styles.dangerBtnText}>削除</Text>
         </Pressable>

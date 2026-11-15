@@ -39,6 +39,10 @@ export default function RootLayout() {
           options={{ title: 'レシピ編集', presentation: 'modal' }}
         />
         <Stack.Screen
+          name="recipe/chat"
+          options={{ title: 'AIと相談して直す', presentation: 'modal' }}
+        />
+        <Stack.Screen
           name="recipe/video-review"
           options={{ title: '動画の確認', presentation: 'modal' }}
         />

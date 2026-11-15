@@ -22,6 +22,7 @@ import { useKeyboardOffset } from '@/src/lib/useKeyboardOffset';
 import type { IngredientInput, StepInput, YoutubeApiColumns } from '@/src/db/types';
 import { originAfterEdit } from '@/src/lib/fieldOrigin';
 import { clearImportSession, readImportSession } from '@/src/lib/importDraftStore';
+import { clearChatDraft, readChatDraft } from '@/src/lib/recipeChat/draftStore';
 import {
   clearConfirmedVideoDraft,
   readConfirmedVideoDraft,
@@ -92,6 +93,13 @@ const VIDEO_SAVE_MISSING = '動画下書きの確認情報がないため保存�
 const VIDEO_SAVE_STALE = '出典の期限が切れているか不明なため保存できません。';
 const ROUTE_AMBIGUOUS = 'レシピの指定が複数あるため開けません。';
 const ROUTE_MALFORMED = 'レシピの指定が不正なため開けません。';
+const CHAT_MISS = 'AIの提案が見つかりません。もう一度AIとの相談から反映してください。';
+const CHAT_NOTICE = 'AIの提案を反映しました。内容を確かめてから保存してください。';
+const CHAT_YOUTUBE_NOTICE =
+  '保存すると、このレシピは YouTube 由来の扱いから外れ、自分のレシピとして残ります（30日で自動削除されません）。';
+const CHAT_YOUTUBE_CONFIRM =
+  'このレシピは YouTube から取り込んだ内容をもとにしています。保存すると YouTube 由来の印を外し、30日での自動削除の対象から外します。' +
+  'YouTube API の利用規約上の扱いは、ご自身の判断になります。保存しますか？';
 
 type VideoEditGuard = VideoDraftSaveSession & {
   label: ConfirmedVideoDraftLabel;
@@ -102,10 +110,23 @@ type VideoEditGuard = VideoDraftSaveSession & {
 };
 
 export default function RecipeEditScreen() {
-  const params = useLocalSearchParams<{ id?: string; draftId?: string; videoDraftId?: string }>();
+  const params = useLocalSearchParams<{
+    id?: string;
+    draftId?: string;
+    videoDraftId?: string;
+    chatDraftId?: string;
+  }>();
   const parsedRoute = parseEditRouteParams(params);
   const routeError = parsedRoute.ok ? null : parsedRoute.reason;
-  const id = parsedRoute.ok && parsedRoute.kind === 'manual' ? parsedRoute.id : undefined;
+  const chatDraftId = parsedRoute.ok && parsedRoute.kind === 'chat_draft' ? parsedRoute.chatDraftId : undefined;
+  // Read once: the draft is cleared when this screen goes away, not on re-render.
+  const [chatDraft] = useState(() => (chatDraftId ? readChatDraft(chatDraftId) : null));
+  const id =
+    parsedRoute.ok && parsedRoute.kind === 'manual'
+      ? parsedRoute.id
+      : parsedRoute.ok && parsedRoute.kind === 'chat_draft'
+        ? chatDraft?.recipeId
+        : undefined;
   const draftId = parsedRoute.ok && parsedRoute.kind === 'youtube_import' ? parsedRoute.draftId : undefined;
   const videoDraftId = parsedRoute.ok && parsedRoute.kind === 'video_draft' ? parsedRoute.videoDraftId : undefined;
   const isEdit = Boolean(id);
@@ -157,6 +178,22 @@ export default function RecipeEditScreen() {
   }, [navigation, draftId]);
 
   useEffect(() => {
+    if (!chatDraftId) return;
+    const nav = navigation as unknown as {
+      addListener: (type: 'beforeRemove', callback: () => void) => () => void;
+    };
+    return nav.addListener('beforeRemove', () => {
+      clearChatDraft(chatDraftId);
+    });
+  }, [navigation, chatDraftId]);
+
+  useEffect(() => {
+    if (!chatDraftId || chatDraft) return;
+    Alert.alert('エラー', CHAT_MISS);
+    goBackOrHome(router);
+  }, [chatDraftId, chatDraft, router]);
+
+  useEffect(() => {
     if (!videoDraftId) return;
     const nav = navigation as unknown as {
       addListener: (type: 'beforeRemove', callback: () => void) => () => void;
@@ -187,6 +224,7 @@ export default function RecipeEditScreen() {
 
   useEffect(() => {
     if (routeError != null) return;
+    if (chatDraftId && !chatDraft) return;
     let cancelled = false;
     (async () => {
       let recipe: Awaited<ReturnType<typeof getRecipe>> = null;
@@ -300,6 +338,31 @@ export default function RecipeEditScreen() {
               }
             : null,
         );
+        if (chatDraft) {
+          const next = chatDraft.proposal;
+          setTitle(next.title);
+          setDescription(next.description ?? '');
+          setServingsUnknown(next.servings == null);
+          setServings(next.servings == null ? '' : String(next.servings));
+          setTotalMinutes(next.totalMinutes == null ? '' : String(next.totalMinutes));
+          setIngredients(
+            toIngRows(
+              next.ingredients.map((item) => ({
+                name: item.name,
+                quantity: item.quantity,
+                unit: item.unit,
+                note: item.note,
+                raw: item.note ?? '',
+              })),
+            ),
+          );
+          setSteps(toStepRows(next.steps.map((step) => ({ text: step }))));
+          setImportNotice(
+            recipe.api_source === 'youtube' || chatDraft.fromYoutube
+              ? `${CHAT_NOTICE}\n${CHAT_YOUTUBE_NOTICE}`
+              : CHAT_NOTICE,
+          );
+        }
       }
 
       if (session && !incoming) {
@@ -317,13 +380,13 @@ export default function RecipeEditScreen() {
     return () => {
       cancelled = true;
     };
-  }, [routeError, id, draftId, videoDraftId, router, applyMerged]);
+  }, [routeError, id, draftId, videoDraftId, chatDraftId, chatDraft, router, applyMerged]);
 
   const updateIng = (key: string, patch: Partial<IngRow>) => {
     setIngredients((rows) => rows.map((row) => (row.key === key ? { ...row, ...patch } : row)));
   };
 
-  const onSave = async () => {
+  const onSave = async (ownershipConfirmed = false) => {
     if (saving || saveLock.current) return;
     if (!parsedRoute.ok) {
       Alert.alert('エラー', routeError === 'ambiguous_params' ? ROUTE_AMBIGUOUS : ROUTE_MALFORMED);
@@ -397,19 +460,29 @@ export default function RecipeEditScreen() {
       .split(/[,、]/)
       .map((tag) => tag.trim())
       .filter(Boolean);
+    // A chat-edited YouTube recipe becomes the user's own (their choice):
+    // provenance is cleared and every field is user-supplied, so no purge.
+    const chatTakesOwnership =
+      parsedRoute.kind === 'chat_draft' && (api != null || chatDraft?.fromYoutube === true);
+    if (chatTakesOwnership && !ownershipConfirmed) return;
+    const ownedOrigin = (hasValue: boolean): FieldOrigin => (hasValue ? 'user' : null);
     const basePayload = {
       title,
       description: description || null,
       servings: servingsNum,
       servings_unknown: unknown,
-      servings_origin: servingsOriginToSave,
+      servings_origin: chatTakesOwnership ? ownedOrigin(!unknown) : servingsOriginToSave,
       total_minutes: totalMinutesNum,
-      minutes_origin: originAfterEdit(minutesOrigin, totalMinutesNum != null, api != null),
+      minutes_origin: chatTakesOwnership
+        ? ownedOrigin(totalMinutesNum != null)
+        : originAfterEdit(minutesOrigin, totalMinutesNum != null, api != null),
       source_url: sourceUrl || null,
       notes: notes || null,
       image_uri: imageUri,
-      image_origin: originAfterEdit(imageOrigin, Boolean(imageUri?.trim()), api != null),
-      api,
+      image_origin: chatTakesOwnership
+        ? ownedOrigin(Boolean(imageUri?.trim()))
+        : originAfterEdit(imageOrigin, Boolean(imageUri?.trim()), api != null),
+      api: chatTakesOwnership ? null : api,
       ingredients: parsedIngredients,
       steps: stepsToSave,
       tags: tagsToSave,
@@ -439,6 +512,7 @@ export default function RecipeEditScreen() {
     setSaving(true);
     try {
       if (draftId) clearImportSession(draftId);
+      if (chatDraftId) clearChatDraft(chatDraftId);
       if (isEdit && id) {
         await updateRecipe(id, payload);
         goBackOrHome(router);
@@ -646,7 +720,20 @@ export default function RecipeEditScreen() {
 
       <Pressable
         style={[styles.saveBtn, saving && { opacity: 0.6 }]}
-        onPress={() => void onSave()}
+        onPress={() => {
+          if (
+            parsedRoute.ok &&
+            parsedRoute.kind === 'chat_draft' &&
+            (api != null || chatDraft?.fromYoutube === true)
+          ) {
+            Alert.alert('自分のレシピとして保存', CHAT_YOUTUBE_CONFIRM, [
+              { text: 'キャンセル', style: 'cancel' },
+              { text: '保存する', onPress: () => void onSave(true) },
+            ]);
+            return;
+          }
+          void onSave();
+        }}
         disabled={saving}
         accessibilityRole="button"
         accessibilityState={{ disabled: saving, busy: saving }}
@@ -658,6 +745,7 @@ export default function RecipeEditScreen() {
         onPress={() => {
           if (draftId) clearImportSession(draftId);
           if (videoDraftId) clearConfirmedVideoDraft(videoDraftId);
+          if (chatDraftId) clearChatDraft(chatDraftId);
           goBackOrHome(router);
         }}
         accessibilityRole="button"
