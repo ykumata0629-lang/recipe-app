@@ -110,6 +110,7 @@ export function registerVideoAnalysisListener(listener: VideoAnalysisListener): 
   else if (pendingResult) {
     const waiting = pendingResult;
     pendingResult = null;
+    if (waiting.type === 'review') clearVideoAnalyzeSession();
     listener.onComplete(waiting);
   }
   return () => {
@@ -122,12 +123,18 @@ function emitSession(session: VideoAnalyzeSession): void {
   for (const listener of [...listeners]) listener.onSession(session);
 }
 
+/**
+ * The review draft lives only in memory. The stored session (with its handles)
+ * is kept until a screen takes the result, so a process death before that can
+ * still resume and poll the completed handles again.
+ */
 function emitComplete(result: VideoAnalysisResult): void {
   if (listeners.size === 0) {
     pendingResult = result;
     return;
   }
   pendingResult = null;
+  if (result.type === 'review') clearVideoAnalyzeSession();
   for (const listener of [...listeners]) listener.onComplete(result);
 }
 
@@ -270,7 +277,7 @@ function finishOutcome(
     ...(outcome.notice ? { notice: outcome.notice } : {}),
     ...(failedClips.length > 0 ? { failedClips } : {}),
   });
-  clearVideoAnalyzeSession();
+  // Not cleared here: emitComplete clears it once a screen receives the review.
   return outcome.notice ? { type: 'review', reviewId, notice: outcome.notice } : { type: 'review', reviewId };
 }
 

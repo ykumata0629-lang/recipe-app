@@ -399,6 +399,62 @@ describe('startVideoAnalysis', () => {
     stop();
   });
 
+  it('keeps a review that finished in the background resumable across process death', async () => {
+    const requestVideoStart = jest.fn(async () => ({ ok: false as const, code: 'gemini_error', message: 'x' }));
+    const requestVideoStatus = jest.fn(async () => ({
+      ok: true as const,
+      status: 'completed' as const,
+      observations: [observation()],
+    }));
+    const client = { requestVideoStart, requestVideoStatus };
+    // No screen is listening, as when the app is in the background.
+    const first = await startVideoAnalysis({
+      session: session(),
+      token: 'device-token',
+      title: null,
+      mode: 'resume',
+      client,
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(first.type).toBe('review');
+    await flushVideoAnalyzeSessionStore();
+
+    // The OS kills the process: memory (run state, review draft, session cache) is gone.
+    resetVideoAnalysisRunForTests();
+    clearVideoReviewSession();
+    forgetVideoAnalyzeSessionMemoryForTests();
+
+    const hydrated = await hydrateVideoAnalyzeSession();
+    expect(hydrated).not.toBeNull();
+    expect(hydrated != null && isSessionResumable(hydrated, Date.now())).toBe(true);
+    expect(hydrated?.clips[0]).toMatchObject({ handle: HANDLE, status: 'completed' });
+
+    const results: VideoAnalysisResult[] = [];
+    const stop = registerVideoAnalysisListener({
+      onSession: () => undefined,
+      onComplete: (result) => results.push(result),
+    });
+    const resumed = await startVideoAnalysis({
+      session: hydrated as VideoAnalyzeSession,
+      token: 'device-token',
+      title: null,
+      mode: 'resume',
+      client,
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    stop();
+    expect(resumed.type).toBe('review');
+    expect(results.map((result) => result.type)).toEqual(['review']);
+    expect(requestVideoStart).not.toHaveBeenCalled();
+    expect(requestVideoStatus).toHaveBeenCalledTimes(2);
+    // Delivered to a screen: now the stored session is cleared.
+    await flushVideoAnalyzeSessionStore();
+    expect(store.size).toBe(0);
+    clearVideoReviewSession();
+  });
+
   it('resume polls the stored handle and never starts an unstarted clip', async () => {
     const requestVideoStart = jest.fn(async () => ({
       ok: true as const,
@@ -429,6 +485,11 @@ describe('startVideoAnalysis', () => {
     expect(requestVideoStart).not.toHaveBeenCalled();
     expect(requestVideoStatus).toHaveBeenCalledTimes(1);
     expect(result.type).toBe('review');
+    await flushVideoAnalyzeSessionStore();
+    // No screen took the review yet: the stored handles stay for a resume after process death.
+    expect(store.size).toBe(1);
+    const stopTaker = registerVideoAnalysisListener({ onSession: () => undefined, onComplete: () => undefined });
+    stopTaker();
     await flushVideoAnalyzeSessionStore();
     expect(store.size).toBe(0);
   });
@@ -816,6 +877,9 @@ describe('startVideoAnalysis', () => {
       minRoundGapMs: 0,
     });
     expect(resumed.type).toBe('review');
+    expect(readVideoAnalyzeSession()).not.toBeNull();
+    const stopTaker = registerVideoAnalysisListener({ onSession: () => undefined, onComplete: () => undefined });
+    stopTaker();
     expect(readVideoAnalyzeSession()).toBeNull();
   });
 
@@ -966,6 +1030,9 @@ describe('startVideoAnalysis', () => {
     expect(review?.draft.coverage.processed).toEqual([[30, 60]]);
     expect(review?.failedClips).toEqual([{ start: 0, end: 30, reasonJa: CLIP_TIMEOUT_JA }]);
     expect(JSON.stringify(review?.draft).includes('切る')).toBe(true);
+    expect(readVideoAnalyzeSession()).not.toBeNull();
+    const stopTaker = registerVideoAnalysisListener({ onSession: () => undefined, onComplete: () => undefined });
+    stopTaker();
     expect(readVideoAnalyzeSession()).toBeNull();
     clearVideoReviewSession();
   });
