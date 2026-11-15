@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { GEMINI_MODEL_ID } from '../shared-generated/gemini/constants';
 import {
   CLIP_MAX_COUNT,
   CLIP_MIN_SEC,
@@ -16,6 +17,7 @@ import {
   verifyHandle,
   fetchOfficialDuration,
   GEMINI_API_REVISION,
+  GEMINI_MODEL,
   parseYoutubeIsoDuration,
   extractCompletedModelSource,
   planClips,
@@ -98,8 +100,11 @@ describe('startClip', () => {
       expect(headers['x-goog-api-key']).toBe(GEMINI_KEY);
       expect(headers['Api-Revision']).toBe(GEMINI_API_REVISION);
       expect(GEMINI_API_REVISION).toBe('2026-05-20');
-      const body = JSON.parse(String(init?.body)) as { background?: boolean };
+      const body = JSON.parse(String(init?.body)) as { background?: boolean; model?: string };
       expect(body.background).toBe(true);
+      expect(body.model).toBe(GEMINI_MODEL);
+      expect(GEMINI_MODEL).toBe('gemini-4-hydrogen');
+      expect(GEMINI_MODEL).toBe(GEMINI_MODEL_ID);
       return fakeResponse(200, { id: 'interactionOk1' });
     });
 

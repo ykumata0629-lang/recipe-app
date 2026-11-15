@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import http from 'node:http';
 
 import { resetExtractorLimiterForTests } from './handler';
-import { buildChatInput, parseChatBody, parseModelReply, runRecipeChat } from './recipeChat';
+import { buildChatInput, GEMINI_CHAT_MODEL, parseChatBody, parseModelReply, runRecipeChat } from './recipeChat';
 import { createExtractorServer } from './server';
 
 const TOKEN = 'device-token-for-chat-tests';
@@ -128,6 +128,8 @@ describe('runRecipeChat', () => {
     const sent = JSON.parse(String(init.body)) as Record<string, unknown>;
     expect(sent.store).toBe(false);
     expect(sent.background).toBeUndefined();
+    expect(sent.model).toBe(GEMINI_CHAT_MODEL);
+    expect(GEMINI_CHAT_MODEL).toBe('gemini-3.8-flash');
     expect(sent.response_format).toMatchObject({ type: 'text', mime_type: 'application/json' });
     expect((init.headers as Record<string, string>)['x-goog-api-key']).toBe('test-key');
   });

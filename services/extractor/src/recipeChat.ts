@@ -10,8 +10,10 @@ import {
   GEMINI_API_ORIGIN,
   GEMINI_API_REVISION,
   GEMINI_INTERACTIONS_PATH,
-  GEMINI_MODEL,
 } from './videoAnalyze';
+
+/** Chat stays on this model until it is evaluated separately from clip analysis. */
+export const GEMINI_CHAT_MODEL = 'gemini-3.8-flash';
 
 /**
  * One synchronous Interactions call per chat turn, with `store: false` so
@@ -161,7 +163,7 @@ export async function runRecipeChat(input: RecipeChatInput): Promise<RecipeChatR
   }
 
   const body = {
-    model: GEMINI_MODEL,
+    model: GEMINI_CHAT_MODEL,
     store: false,
     system_instruction: CHAT_SYSTEM_INSTRUCTION,
     input: buildChatInput(input.recipe, input.messages),
