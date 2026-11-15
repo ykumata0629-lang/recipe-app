@@ -3,7 +3,7 @@
  * with friendly fraction display. Null quantities stay null (e.g. 「少々」/to taste).
  */
 
-const FRACTIONS: ReadonlyArray<{ value: number; label: string }> = [
+const FRACTIONS: readonly { value: number; label: string }[] = [
   { value: 0, label: '0' },
   { value: 1 / 8, label: '1/8' },
   { value: 1 / 6, label: '1/6' },

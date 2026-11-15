@@ -6,7 +6,7 @@
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "recipeapp",
-    "userInterfaceStyle": "automatic",
+    "userInterfaceStyle": "light",
     "ios": {
       "supportsTablet": true
     },
@@ -45,7 +45,9 @@
       "expo-sqlite",
       "expo-secure-store",
       "expo-sharing",
-      "./plugins/withReleaseSigningGuard"
+      "./plugins/withReleaseSigningGuard",
+      "expo-status-bar",
+      "expo-web-browser"
     ],
     "experiments": {
       "typedRoutes": true

@@ -756,9 +756,7 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
         maxLines: Number.POSITIVE_INFINITY,
         dedupSec: true as unknown as number,
         timeToleranceSec: false as unknown as number,
-        aliasPairs: [[1, 2], ['', '水'], ['小麦粉', '薄力粉'], 'nope'] as unknown as ReadonlyArray<
-          readonly [string, string]
-        >,
+        aliasPairs: [[1, 2], ['', '水'], ['小麦粉', '薄力粉'], 'nope'] as unknown as readonly (readonly [string, string])[],
       },
     } as ReconcileInput);
     expect(out.warnings).toEqual(

@@ -265,6 +265,21 @@ describe('pollClip', () => {
     expect(result).toEqual({ ok: true, status: 'failed', errorCode: 'quota_exhausted' });
   });
 
+  it('treats documented terminal statuses as failed and an unknown status as invalid_response', async () => {
+    const poll = (payload: unknown) =>
+      pollClip({
+        interactionId: 'interactionOk1',
+        start: 0,
+        end: 30,
+        fetchImpl: (async () => fakeResponse(200, payload)) as unknown as typeof fetch,
+        apiKey: GEMINI_KEY,
+      });
+    expect(await poll({ status: 'incomplete' })).toEqual({ ok: true, status: 'failed', errorCode: 'gemini_failed' });
+    expect(await poll({ status: 'requires_action' })).toEqual({ ok: true, status: 'failed', errorCode: 'gemini_failed' });
+    expect(await poll({ status: 'cancelled' })).toEqual({ ok: true, status: 'cancelled' });
+    expect(await poll({ status: 'something_new' })).toEqual({ ok: false, code: 'invalid_response' });
+  });
+
   it('parses completed steps model_output text and ignores user_input and thought', async () => {
     const sentinel = 'RAW_PAYLOAD_SENTINEL_7f3a';
     const fixtureText =

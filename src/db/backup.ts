@@ -14,6 +14,7 @@ import {
 
 import { getDb } from './client';
 import { purgeExpiredYoutubeData } from './recipes';
+import { withWriteTransaction } from './tx';
 
 type Db = Awaited<ReturnType<typeof getDb>>;
 
@@ -332,10 +333,8 @@ export async function restoreBackup(
   now: Date = new Date(),
 ): Promise<RestoreResult> {
   const backup = parseBackup(text);
-  const db = await getDb();
   const result: RestoreResult = { added: 0, skipped: 0, invalid: 0 };
-  await db.execAsync('BEGIN');
-  try {
+  await withWriteTransaction(async (db) => {
     for (const recipe of backup.recipes) {
       const existing = await db.getFirstAsync<{ id: string }>(
         `SELECT id FROM recipes WHERE id = ?`,
@@ -371,11 +370,7 @@ export async function restoreBackup(
       await insertRecipe(db, prepared);
       result.added += 1;
     }
-    await db.execAsync('COMMIT');
-  } catch (error) {
-    await db.execAsync('ROLLBACK');
-    throw error;
-  }
+  });
   await purgeExpiredYoutubeData(now);
   return result;
 }

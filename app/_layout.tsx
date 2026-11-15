@@ -1,7 +1,7 @@
 import { Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
+import { StatusBar } from 'expo-status-bar';
 import { useEffect } from 'react';
-import 'react-native-reanimated';
 
 import { md3 } from '@/constants/theme';
 import { DatabaseProvider } from '@/src/db/DatabaseProvider';
@@ -17,6 +17,8 @@ export default function RootLayout() {
 
   return (
     <DatabaseProvider>
+      {/* Light theme only (app.json userInterfaceStyle: light): dark status bar content. */}
+      <StatusBar style="dark" />
       <Stack
         screenOptions={{
           headerStyle: { backgroundColor: md3.surface },
@@ -41,6 +43,10 @@ export default function RootLayout() {
           options={{ title: '動画の確認', presentation: 'modal' }}
         />
         <Stack.Screen name="+not-found" />
+        {/* Dev-only synthetic review screen: unreachable (even by deep link) in release builds. */}
+        <Stack.Protected guard={__DEV__}>
+          <Stack.Screen name="dev/video-draft" options={{ title: '開発: 動画下書き' }} />
+        </Stack.Protected>
       </Stack>
     </DatabaseProvider>
   );

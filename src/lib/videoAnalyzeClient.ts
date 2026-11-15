@@ -11,7 +11,21 @@ export type VideoAnalyzeFetchOptions = {
   /** Undefined reads EXPO_PUBLIC_EXTRACTOR_URL. Null means not configured. Base, not a full route. */
   endpoint?: string | null;
   timeoutMs?: number;
+  /** Caller cancellation (screen left). Combined with the timeout. */
+  signal?: AbortSignal;
 };
+
+/** Abort `ctrl` when the caller's signal aborts. Returns an unlink function. */
+export function linkAbort(ctrl: AbortController, signal: AbortSignal | undefined): () => void {
+  if (!signal) return () => {};
+  if (signal.aborted) {
+    ctrl.abort();
+    return () => {};
+  }
+  const onAbort = () => ctrl.abort();
+  signal.addEventListener('abort', onAbort);
+  return () => signal.removeEventListener('abort', onAbort);
+}
 
 export type VideoPlanClip = { start: number; end: number };
 
@@ -135,6 +149,7 @@ async function postJson(
   const fetchImpl = options.fetchImpl ?? fetch;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), options.timeoutMs ?? VIDEO_PLAN_TIMEOUT_MS);
+  const unlink = linkAbort(ctrl, options.signal);
   try {
     const res = await fetchImpl(url, {
       method: 'POST',
@@ -148,10 +163,12 @@ async function postJson(
     });
     return await readJsonResponse(res);
   } catch (error) {
+    if (options.signal?.aborted) return bad('aborted', '中止しました');
     if (ctrl.signal.aborted || isAbort(error)) return bad('timeout', '取得がタイムアウトしました');
     return bad('extractor_unreachable', '取り込みサーバーに接続できませんでした');
   } finally {
     clearTimeout(timer);
+    unlink();
   }
 }
 
@@ -294,6 +311,7 @@ export async function requestVideoStatus(
   const fetchImpl = input.fetchImpl ?? fetch;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), input.timeoutMs ?? VIDEO_STATUS_TIMEOUT_MS);
+  const unlink = linkAbort(ctrl, input.signal);
   try {
     const res = await fetchImpl(`${base}/video-analyze/status?${params.toString()}`, {
       method: 'GET',
@@ -330,9 +348,11 @@ export async function requestVideoStatus(
     }
     return { ok: true, status: 'completed', observations };
   } catch (error) {
+    if (input.signal?.aborted) return bad('aborted', '中止しました');
     if (ctrl.signal.aborted || isAbort(error)) return bad('timeout', '取得がタイムアウトしました');
     return bad('extractor_unreachable', '取り込みサーバーに接続できませんでした');
   } finally {
     clearTimeout(timer);
+    unlink();
   }
 }

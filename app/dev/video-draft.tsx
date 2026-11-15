@@ -1,5 +1,5 @@
 import { useRouter } from 'expo-router';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { VideoDraftReview } from '@/src/components/VideoDraftReview';
@@ -17,6 +17,7 @@ export default function VideoDraftDevRoute() {
       </View>
     );
   }
+  // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only in dev
   const demo = require('@/src/dev/fixtures/videoDraftDemo') as typeof import('@/src/dev/fixtures/videoDraftDemo');
   return <VideoDraftDevBody draft={demo.videoDraftDemo()} />;
 }
@@ -32,8 +33,10 @@ function VideoDraftDevBody({ draft }: { draft: ReconcileDraft }) {
   const [simulatedNow, setSimulatedNow] = useState(SIMULATED_NOW);
   const realClockRef = useRef(realClock);
   const simulatedNowRef = useRef(simulatedNow);
-  realClockRef.current = realClock;
-  simulatedNowRef.current = simulatedNow;
+  useEffect(() => {
+    realClockRef.current = realClock;
+    simulatedNowRef.current = simulatedNow;
+  }, [realClock, simulatedNow]);
 
   const readNowMs = () => (realClockRef.current ? Date.now() : simulatedNowRef.current);
 
@@ -128,7 +131,7 @@ const styles = StyleSheet.create({
     color: md3.onSurface,
   },
   clockToggle: { marginTop: 6, marginHorizontal: 16, alignSelf: 'flex-start', paddingVertical: 6 },
-  clockToggleText: { fontSize: 13, color: '#2f6fed', fontWeight: '700' },
+  clockToggleText: { fontSize: 13, color: md3.primary, fontWeight: '700' },
   body: { fontSize: 16, color: md3.onSurface },
   note: { marginTop: 12, color: md3.onSurfaceVariant, fontSize: 14 },
   json: {
@@ -140,7 +143,7 @@ const styles = StyleSheet.create({
   },
   editLink: {
     marginTop: 16,
-    backgroundColor: '#2f6fed',
+    backgroundColor: md3.primary,
     borderRadius: 12,
     paddingVertical: 14,
     alignItems: 'center',

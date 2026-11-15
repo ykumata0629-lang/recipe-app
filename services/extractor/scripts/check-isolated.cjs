@@ -1,7 +1,9 @@
 /**
  * Confirm the extractor typechecks with rootDir set to this service.
- * Parent src/shared is copied first when it exists, then tsc must not
- * pull any file from outside services/extractor.
+ * When parent src/shared exists, shared-generated must already match it
+ * (`sync-shared.cjs --check`, no writes), so CI fails on drift. Pass
+ * `--sync` to copy src/shared first when working locally. Then tsc must
+ * not pull any file from outside services/extractor.
  */
 const fs = require('fs');
 const path = require('path');
@@ -11,11 +13,17 @@ const serviceRoot = path.resolve(__dirname, '..');
 const repoRoot = path.resolve(serviceRoot, '../..');
 const sourceRoot = path.join(repoRoot, 'src/shared');
 
+const syncScript = path.join(__dirname, 'sync-shared.cjs');
 if (fs.existsSync(sourceRoot)) {
-  const sync = spawnSync(process.execPath, [path.join(__dirname, 'sync-shared.cjs')], {
-    stdio: 'inherit',
-  });
-  if (sync.status !== 0) process.exit(sync.status ?? 1);
+  if (process.argv.includes('--sync')) {
+    const sync = spawnSync(process.execPath, [syncScript], { stdio: 'inherit' });
+    if (sync.status !== 0) process.exit(sync.status ?? 1);
+  }
+  const check = spawnSync(process.execPath, [syncScript, '--check'], { stdio: 'inherit' });
+  if (check.status !== 0) {
+    console.error('run: node services/extractor/scripts/sync-shared.cjs (or check-isolated.cjs --sync)');
+    process.exit(check.status ?? 1);
+  }
 }
 
 const tscPath = path.join(repoRoot, 'node_modules/typescript/bin/tsc');

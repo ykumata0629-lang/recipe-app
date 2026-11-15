@@ -19,6 +19,8 @@ const MESSAGES: Record<string, string> = {
   method_not_allowed: 'このメソッドは使えません',
   unsupported_media_type: 'Content-Type は application/json のみです',
   request_too_large: 'リクエストが大きすぎます',
+  request_timeout: 'リクエストの受信がタイムアウトしました',
+  not_found: 'このパスは存在しません',
   gemini_not_configured: '動画解析が未設定です',
   consent_required: '動画解析には、このリクエストでの同意が必要です',
   invalid_duration: '動画の長さが不正です',

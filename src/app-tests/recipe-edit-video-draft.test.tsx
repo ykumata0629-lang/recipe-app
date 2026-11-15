@@ -1,7 +1,11 @@
-import { fireEvent, render, screen } from '@testing-library/react-native';
+import {
+  waitFor, fireEvent, render, screen } from '@testing-library/react-native';
 import { Alert } from 'react-native';
 
 import { clearAllConfirmedVideoDrafts, putConfirmedVideoDraft } from '@/src/lib/videoDraft/confirmedDraftStore';
+
+import RecipeEditScreen from '../../app/recipe/edit';
+import { createRecipe, getRecipe, purgeExpiredYoutubeData, updateRecipe } from '@/src/db/recipes';
 
 const mockParams: { current: { id?: string; draftId?: string; videoDraftId?: string } } = {
   current: {},
@@ -9,7 +13,7 @@ const mockParams: { current: { id?: string; draftId?: string; videoDraftId?: str
 const mockBack = jest.fn();
 const mockPush = jest.fn();
 const mockReplace = jest.fn();
-const mockRouter = { back: mockBack, push: mockPush, replace: mockReplace };
+const mockRouter = { back: mockBack, push: mockPush, replace: mockReplace, canGoBack: () => true };
 const mockNavigation = {
   setOptions: jest.fn(),
   addListener: () => () => {},
@@ -27,9 +31,6 @@ jest.mock('@/src/db/recipes', () => ({
   getRecipe: jest.fn(),
   purgeExpiredYoutubeData: jest.fn(),
 }));
-
-import RecipeEditScreen from '../../app/recipe/edit';
-import { createRecipe, getRecipe, purgeExpiredYoutubeData, updateRecipe } from '@/src/db/recipes';
 
 const createRecipeMock = jest.mocked(createRecipe);
 const updateRecipeMock = jest.mocked(updateRecipe);
@@ -185,6 +186,9 @@ describe('recipe edit video draft mount', () => {
     await fireEvent.press(screen.getByText('保存中…'));
     expect(createRecipeMock).toHaveBeenCalledTimes(1);
     release('created-id');
-    await screen.findByText('保存');
+    await waitFor(() => expect(mockReplace).toHaveBeenCalledWith('/recipe/created-id'));
+    // The lock stays held while the screen closes, so a late tap cannot save again.
+    await fireEvent.press(screen.getByText('保存中…'));
+    expect(createRecipeMock).toHaveBeenCalledTimes(1);
   });
 });

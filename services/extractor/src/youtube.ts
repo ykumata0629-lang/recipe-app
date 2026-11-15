@@ -111,8 +111,9 @@ export async function fetchYoutubeSnippet(options: {
 
   const body = await readBodyLimited(response, options.maxBytes ?? DEFAULT_MAX_BYTES);
   if (!body.ok) {
-    emitEvent(options.log, 'too_large');
-    return failure('too_large');
+    const code = body.code === 'too_large' ? 'too_large' : body.code === 'timeout' ? 'timeout' : 'youtube_api_error';
+    emitEvent(options.log, code);
+    return failure(code);
   }
 
   let parsed: unknown;

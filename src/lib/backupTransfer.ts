@@ -1,5 +1,5 @@
 import * as DocumentPicker from 'expo-document-picker';
-import { File, Paths } from 'expo-file-system';
+import { Directory, File, Paths } from 'expo-file-system';
 import { isAvailableAsync, shareAsync } from 'expo-sharing';
 
 import { exportBackup } from '@/src/db/backup';
@@ -28,6 +28,28 @@ function fileName(now: Date): string {
   return `recipe-app-backup-${stamp}.json`;
 }
 
+const BACKUP_FILE_PATTERN = /^recipe-app-backup-.*\.json$/;
+
+/**
+ * The share target (Drive, Gmail, ...) may read the content URI after
+ * shareAsync resolves, so a shared file is removed on the next export instead.
+ */
+function removeStaleBackups(): void {
+  try {
+    for (const entry of new Directory(Paths.cache).list()) {
+      if (entry instanceof File && BACKUP_FILE_PATTERN.test(entry.name)) {
+        try {
+          entry.delete();
+        } catch {
+          // Best effort. A leftover holds recipes only, never the token.
+        }
+      }
+    }
+  } catch {
+    // Listing the cache is best effort.
+  }
+}
+
 function knownByteSize(value: unknown): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
   return value;
@@ -51,6 +73,7 @@ function fileByteSize(file: File): number | null {
 export async function shareBackup(now: Date = new Date()): Promise<void> {
   const backup = await exportBackup(now);
   const json = serializeBackup(backup);
+  removeStaleBackups();
   const file = new File(Paths.cache, fileName(now));
   try {
     file.create({ overwrite: true });
@@ -71,12 +94,6 @@ export async function shareBackup(now: Date = new Date()): Promise<void> {
   } catch (error) {
     if (error instanceof BackupTransferError) throw error;
     throw new BackupTransferError('バックアップの共有を完了できませんでした。');
-  } finally {
-    try {
-      if (file.exists) file.delete();
-    } catch {
-      // The cache file holds recipes only. Leaving it does not keep the token.
-    }
   }
 }
 

@@ -9,4 +9,13 @@ describe('createRateLimiter', () => {
     expect(limiter.check('5.6.7.8', 20).ok).toBe(true);
     expect(limiter.check('1.2.3.4', 1001).ok).toBe(true);
   });
+
+  it('peeks without recording a hit', () => {
+    const limiter = createRateLimiter({ limit: 1, windowMs: 1000 });
+    expect(limiter.isLimited('k', 0)).toBe(false);
+    expect(limiter.isLimited('k', 0)).toBe(false);
+    expect(limiter.check('k', 0).ok).toBe(true);
+    expect(limiter.isLimited('k', 10)).toBe(true);
+    expect(limiter.isLimited('k', 1001)).toBe(false);
+  });
 });

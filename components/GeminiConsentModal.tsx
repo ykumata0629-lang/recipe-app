@@ -1,6 +1,7 @@
 import { Linking, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { GEMINI_FREE_TIER_CONSENT_JA, GEMINI_TERMS_URL } from '@/src/shared/gemini/constants';
+import { md3 } from '@/constants/theme';
 
 type Props = {
   visible: boolean;
@@ -49,10 +50,10 @@ const styles = StyleSheet.create({
   },
   title: { fontSize: 18, fontWeight: '800', color: '#111' },
   body: { marginTop: 10, fontSize: 14, lineHeight: 21, color: '#333' },
-  link: { marginTop: 10, color: '#2f6fed', fontSize: 14, fontWeight: '600' },
+  link: { marginTop: 10, color: md3.primary, fontSize: 14, fontWeight: '600' },
   primary: {
     marginTop: 18,
-    backgroundColor: '#2f6fed',
+    backgroundColor: md3.primary,
     borderRadius: 10,
     paddingVertical: 12,
     alignItems: 'center',

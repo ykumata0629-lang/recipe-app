@@ -30,14 +30,56 @@ function decodeEntities(value: string): string {
     .replace(/&amp;/g, '&');
 }
 
+/**
+ * Same result as `.replace(/<[^>]+>/g, ' ')`, in linear time. The regex
+ * rescans to the end of the input from every `<` that has no closing `>`.
+ */
+function replaceTagsWithSpace(value: string): string {
+  let out = '';
+  let from = 0;
+  let i = value.indexOf('<');
+  while (i !== -1) {
+    const close = value.indexOf('>', i + 1);
+    // No `>` after this `<` means no later `<` can close either.
+    if (close === -1) break;
+    if (close === i + 1) {
+      i = value.indexOf('<', i + 1);
+      continue;
+    }
+    out += value.slice(from, i) + ' ';
+    from = close + 1;
+    i = value.indexOf('<', from);
+  }
+  return out + value.slice(from);
+}
+
+/**
+ * Same result as `.replace(/[ \t]+\n/g, '\n').replace(/[ \t]{2,}/g, ' ')`,
+ * in linear time. Each maximal run of spaces and tabs is visited once.
+ */
+function collapseHorizontalSpace(value: string): string {
+  let out = '';
+  let i = 0;
+  while (i < value.length) {
+    const ch = value[i];
+    if (ch !== ' ' && ch !== '\t') {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    let end = i + 1;
+    while (end < value.length && (value[end] === ' ' || value[end] === '\t')) end += 1;
+    if (value[end] !== '\n') out += end - i >= 2 ? ' ' : ch;
+    i = end;
+  }
+  return out;
+}
+
 function stripTags(value: string): string {
-  return decodeEntities(value)
+  const withBreaks = decodeEntities(value)
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/p>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/[ \t]{2,}/g, ' ')
-    .trim();
+    .replace(/<\/p>/gi, '\n');
+  return collapseHorizontalSpace(replaceTagsWithSpace(withBreaks)).trim();
 }
 
 function isRecipeType(value: unknown): boolean {

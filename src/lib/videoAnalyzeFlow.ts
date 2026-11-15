@@ -19,6 +19,17 @@ import {
 
 const GIVE_UP_MS = 20 * 60 * 1000;
 
+/** Poll errors that will not recover by waiting: stop the clip instead of polling for 20 minutes. */
+const FATAL_POLL_CODES = new Set(['unauthorized', 'not_configured', 'extractor_not_configured']);
+
+/** Thrown when the caller aborts (screen left). The session keeps its handles for a later resume. */
+export class VideoAnalyzeAbortedError extends Error {
+  constructor() {
+    super('video analysis aborted');
+    this.name = 'VideoAnalyzeAbortedError';
+  }
+}
+
 export type ClipTerminalStatus = 'completed' | 'failed' | 'cancelled' | 'timeout' | 'start_failed';
 
 export type ClipRunResult = {
@@ -38,12 +49,14 @@ export type VideoAnalyzeCaller = {
     youtubeConsent?: boolean;
     geminiConsent?: boolean;
     token: string | null;
+    signal?: AbortSignal;
   }) => Promise<VideoStartResult>;
   requestVideoStatus: (input: {
     handle: string;
     start: number;
     end: number;
     token: string | null;
+    signal?: AbortSignal;
   }) => Promise<VideoStatusResult>;
 };
 
@@ -150,7 +163,11 @@ export async function runClipsSequentially(input: {
   onSession: (session: VideoAnalyzeSession) => void;
   pollIntervalMs?: number;
   giveUpMs?: number;
+  signal?: AbortSignal;
 }): Promise<{ session: VideoAnalyzeSession; clips: ClipRunResult[] }> {
+  const checkAborted = () => {
+    if (input.signal?.aborted) throw new VideoAnalyzeAbortedError();
+  };
   let session = input.session;
   const results: ClipRunResult[] = [];
   const interval = input.pollIntervalMs ?? POLL_INTERVAL_MS;
@@ -165,6 +182,7 @@ export async function runClipsSequentially(input: {
       status: 'unpolled' as const,
     };
 
+    checkAborted();
     if (!clip.handle) {
       const started = await input.client.requestVideoStart({
         videoId: session.videoId,
@@ -173,8 +191,11 @@ export async function runClipsSequentially(input: {
         youtubeConsent: input.youtubeConsent,
         geminiConsent: input.geminiConsent,
         token: input.token,
+        signal: input.signal,
       });
       if (!started.ok) {
+        // An aborted start is not a failed clip: leave it unstarted for resume.
+        checkAborted();
         clip = { ...clip, handle: null, status: 'failed' };
         session = withClip(session, clip);
         input.onSession(session);
@@ -190,7 +211,10 @@ export async function runClipsSequentially(input: {
       }
       clip = { start: window.start, end: window.end, handle: started.handle, status: 'unpolled' };
       session = withClip(session, clip);
+      // Persist the handle before honoring cancellation, so a resume polls it
+      // instead of starting a second Gemini interaction.
       input.onSession(session);
+      checkAborted();
     }
 
     const handle = clip.handle;
@@ -204,7 +228,23 @@ export async function runClipsSequentially(input: {
         start: window.start,
         end: window.end,
         token: input.token,
+        signal: input.signal,
       });
+      checkAborted();
+      if (!polled.ok && FATAL_POLL_CODES.has(polled.code)) {
+        clip = { ...clip, handle, status: 'failed' };
+        session = withClip(session, clip);
+        input.onSession(session);
+        terminal = {
+          start: window.start,
+          end: window.end,
+          handle,
+          status: 'failed',
+          observations: [],
+          errorCode: polled.code,
+        };
+        break;
+      }
       if (polled.ok && polled.status === 'completed') {
         clip = { ...clip, handle, status: 'completed' };
         session = withClip(session, clip);
@@ -253,6 +293,7 @@ export async function runClipsSequentially(input: {
         break;
       }
       await input.sleep(interval);
+      checkAborted();
     }
     results.push(terminal);
   }

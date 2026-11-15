@@ -333,8 +333,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 10,
     fontSize: 16,
-    backgroundColor: '#fafafa',
     color: md3.onSurface,
+    backgroundColor: md3.surfaceContainerLowest,
   },
   stepInput: { minHeight: 72, textAlignVertical: 'top' },
   chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 10 },
@@ -359,7 +359,7 @@ const styles = StyleSheet.create({
   reasonLine: { color: '#6a4b00', fontSize: 13, lineHeight: 20 },
   primary: {
     marginTop: 16,
-    backgroundColor: '#2f6fed',
+    backgroundColor: md3.primary,
     borderRadius: 12,
     paddingVertical: 14,
     alignItems: 'center',

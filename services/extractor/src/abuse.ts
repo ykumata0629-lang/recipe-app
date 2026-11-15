@@ -15,6 +15,14 @@ export function createRateLimiter(options: { limit: number; windowMs: number }) 
     reset(): void {
       hits.clear();
     },
+    /** True when the key is at the limit. Does not record a hit. */
+    isLimited(key: string, now: number): boolean {
+      const windowStart = now - options.windowMs;
+      const recent = (hits.get(key) ?? []).filter((at) => at > windowStart);
+      if (recent.length === 0) hits.delete(key);
+      else hits.set(key, recent);
+      return recent.length >= options.limit;
+    },
     check(key: string, now: number): RateLimitResult {
       const windowStart = now - options.windowMs;
       const recent = (hits.get(key) ?? []).filter((at) => at > windowStart);

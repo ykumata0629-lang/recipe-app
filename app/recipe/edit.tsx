@@ -2,6 +2,7 @@ import { useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
+  KeyboardAvoidingView,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -13,9 +14,11 @@ import {
 import {
   createRecipe,
   getRecipe,
-  purgeExpiredYoutubeData,
   updateRecipe,
 } from '@/src/db/recipes';
+import { md3 } from '@/constants/theme';
+import { goBackOrHome } from '@/src/lib/navigation';
+import { useKeyboardOffset } from '@/src/lib/useKeyboardOffset';
 import type { IngredientInput, StepInput, YoutubeApiColumns } from '@/src/db/types';
 import { originAfterEdit } from '@/src/lib/fieldOrigin';
 import { clearImportSession, readImportSession } from '@/src/lib/importDraftStore';
@@ -129,6 +132,7 @@ export default function RecipeEditScreen() {
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [videoGuard, setVideoGuard] = useState<VideoEditGuard | null>(null);
   const saveLock = useRef(false);
+  const keyboardOffset = useKeyboardOffset();
 
   useEffect(() => {
     navigation.setOptions({
@@ -139,7 +143,7 @@ export default function RecipeEditScreen() {
   useEffect(() => {
     if (routeError == null) return;
     Alert.alert('エラー', routeError === 'ambiguous_params' ? ROUTE_AMBIGUOUS : ROUTE_MALFORMED);
-    router.back();
+    goBackOrHome(router);
   }, [routeError, router]);
 
   useEffect(() => {
@@ -182,21 +186,16 @@ export default function RecipeEditScreen() {
   }, []);
 
   useEffect(() => {
-    if (routeError != null) {
-      setLoaded(true);
-      return;
-    }
+    if (routeError != null) return;
     let cancelled = false;
     (async () => {
-      await purgeExpiredYoutubeData(new Date());
-      if (cancelled) return;
       let recipe: Awaited<ReturnType<typeof getRecipe>> = null;
       if (id) {
         recipe = await getRecipe(id);
         if (cancelled) return;
         if (!recipe) {
           Alert.alert('エラー', 'レシピが見つかりません');
-          router.back();
+          goBackOrHome(router);
           return;
         }
       }
@@ -442,32 +441,39 @@ export default function RecipeEditScreen() {
       if (draftId) clearImportSession(draftId);
       if (isEdit && id) {
         await updateRecipe(id, payload);
-        router.back();
+        goBackOrHome(router);
       } else {
         const created = await createRecipe(payload);
         router.replace(`/recipe/${created}`);
       }
     } catch (error) {
-      Alert.alert('保存エラー', error instanceof Error ? error.message : String(error));
-    } finally {
+      // The lock stays held after a successful save: the screen is closing and a
+      // second tap during the transition must not create a duplicate.
       saveLock.current = false;
       setSaving(false);
+      Alert.alert('保存エラー', error instanceof Error ? error.message : String(error));
     }
   };
 
-  if (!loaded) {
+  if (!loaded && routeError == null) {
     return (
       <View style={styles.centered}>
-        <Text>読み込み中…</Text>
+        <Text style={{ color: md3.onSurface }}>読み込み中…</Text>
       </View>
     );
   }
 
   return (
+    <KeyboardAvoidingView
+      style={styles.flex}
+      behavior="padding"
+      keyboardVerticalOffset={keyboardOffset}
+    >
     <ScrollView
       style={styles.container}
       contentContainerStyle={styles.content}
       keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="interactive"
     >
       {importNotice ? <Text style={styles.notice}>{importNotice}</Text> : null}
       {imageUri ? <Text style={styles.hint}>登録済みの画像を保持します。</Text> : null}
@@ -528,7 +534,7 @@ export default function RecipeEditScreen() {
       />
 
       <Text style={styles.label}>材料</Text>
-      {ingredients.map((ing) => (
+      {ingredients.map((ing, ingIndex) => (
         <View key={ing.key} style={styles.ingBlock}>
           <View style={styles.ingRow}>
             <TextInput
@@ -563,6 +569,10 @@ export default function RecipeEditScreen() {
                 rows.length <= 1 ? rows : rows.filter((row) => row.key !== ing.key),
               )
             }
+            accessibilityRole="button"
+            accessibilityLabel={`材料${ingIndex + 1}の行を削除`}
+            hitSlop={12}
+            style={styles.removeBtn}
           >
             <Text style={styles.removeLink}>行を削除</Text>
           </Pressable>
@@ -571,6 +581,7 @@ export default function RecipeEditScreen() {
       <Pressable
         style={styles.addRow}
         onPress={() => setIngredients((rows) => [...rows, blankIngredient()])}
+        accessibilityRole="button"
       >
         <Text style={styles.addRowText}>＋ 材料を追加</Text>
       </Pressable>
@@ -596,12 +607,20 @@ export default function RecipeEditScreen() {
                 rows.length <= 1 ? rows : rows.filter((row) => row.key !== step.key),
               )
             }
+            accessibilityRole="button"
+            accessibilityLabel={`手順${idx + 1}を削除`}
+            hitSlop={12}
+            style={styles.removeBtn}
           >
             <Text style={styles.removeLink}>削除</Text>
           </Pressable>
         </View>
       ))}
-      <Pressable style={styles.addRow} onPress={() => setSteps((rows) => [...rows, blankStep()])}>
+      <Pressable
+        style={styles.addRow}
+        onPress={() => setSteps((rows) => [...rows, blankStep()])}
+        accessibilityRole="button"
+      >
         <Text style={styles.addRowText}>＋ 手順を追加</Text>
       </Pressable>
 
@@ -629,6 +648,8 @@ export default function RecipeEditScreen() {
         style={[styles.saveBtn, saving && { opacity: 0.6 }]}
         onPress={() => void onSave()}
         disabled={saving}
+        accessibilityRole="button"
+        accessibilityState={{ disabled: saving, busy: saving }}
       >
         <Text style={styles.saveBtnText}>{saving ? '保存中…' : '保存'}</Text>
       </Pressable>
@@ -637,35 +658,39 @@ export default function RecipeEditScreen() {
         onPress={() => {
           if (draftId) clearImportSession(draftId);
           if (videoDraftId) clearConfirmedVideoDraft(videoDraftId);
-          router.back();
+          goBackOrHome(router);
         }}
+        accessibilityRole="button"
       >
         <Text style={styles.cancelText}>キャンセル</Text>
       </Pressable>
     </ScrollView>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#fff' },
+  flex: { flex: 1 },
+  container: { flex: 1, backgroundColor: md3.surface },
   content: { padding: 16, paddingBottom: 48 },
-  centered: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  centered: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: md3.surface },
   label: {
     fontSize: 13,
     fontWeight: '700',
-    color: '#555',
+    color: md3.onSurfaceVariant,
     marginTop: 14,
     marginBottom: 6,
   },
-  hint: { fontSize: 12, color: '#777', marginBottom: 6 },
+  hint: { fontSize: 12, color: md3.onSurfaceVariant, marginBottom: 6 },
   input: {
     borderWidth: 1,
-    borderColor: '#ddd',
+    borderColor: md3.outlineVariant,
     borderRadius: 10,
     paddingHorizontal: 12,
     paddingVertical: 10,
     fontSize: 16,
-    backgroundColor: '#fafafa',
+    color: md3.onSurface,
+    backgroundColor: md3.surfaceContainerLowest,
   },
   multiline: { minHeight: 72, textAlignVertical: 'top' },
   notice: {
@@ -681,20 +706,21 @@ const styles = StyleSheet.create({
   qty: { width: 64 },
   unit: { width: 64 },
   name: { flex: 1 },
-  removeLink: { color: '#b00020', fontSize: 12, marginTop: 4 },
-  addRow: { paddingVertical: 8 },
-  addRowText: { color: '#2f6fed', fontWeight: '600' },
+  removeLink: { color: md3.error, fontSize: 13 },
+  removeBtn: { alignSelf: 'flex-start', minHeight: 32, justifyContent: 'center' },
+  addRow: { minHeight: 44, justifyContent: 'center' },
+  addRowText: { color: md3.primary, fontWeight: '600' },
   stepBlock: { marginBottom: 8 },
-  stepLabel: { fontWeight: '700', marginBottom: 4, color: '#333' },
+  stepLabel: { fontWeight: '700', marginBottom: 4, color: md3.onSurface },
   stepInput: { marginBottom: 2 },
   saveBtn: {
     marginTop: 24,
-    backgroundColor: '#2f6fed',
+    backgroundColor: md3.primary,
     borderRadius: 12,
     paddingVertical: 14,
     alignItems: 'center',
   },
-  saveBtnText: { color: '#fff', fontSize: 16, fontWeight: '700' },
-  cancelBtn: { marginTop: 12, alignItems: 'center', paddingVertical: 10 },
-  cancelText: { color: '#666', fontWeight: '600' },
+  saveBtnText: { color: md3.onPrimary, fontSize: 16, fontWeight: '700' },
+  cancelBtn: { marginTop: 12, alignItems: 'center', justifyContent: 'center', minHeight: 44 },
+  cancelText: { color: md3.onSurfaceVariant, fontWeight: '600' },
 });

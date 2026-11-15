@@ -125,6 +125,15 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_recipes_api_source ON recipes(api_source);
     `,
   },
+  {
+    version: 7,
+    // listTags looks up recipe_tags by tag_id; the list sorts live rows by updated_at.
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_recipe_tags_tag ON recipe_tags(tag_id);
+      CREATE INDEX IF NOT EXISTS idx_recipes_live_updated
+        ON recipes(updated_at DESC) WHERE deleted_at IS NULL;
+    `,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

@@ -120,4 +120,39 @@ describe('parseJsonLdRecipe', () => {
     expect(parseJsonLdRecipes(html)).toEqual([]);
     expect(Date.now() - started).toBeLessThan(500);
   });
+
+  it('strips tags and spaces from 200k-char hostile fields in linear time', () => {
+    const hostile = [
+      '<'.repeat(200_000),
+      ' '.repeat(200_000) + 'x',
+      '\t '.repeat(100_000) + 'x',
+      '<a'.repeat(100_000),
+      '<br'.repeat(66_000),
+    ];
+    for (const field of hostile) {
+      const recipe = JSON.stringify({
+        '@type': 'Recipe',
+        name: `T${field}`,
+        description: field,
+        recipeIngredient: [field],
+        recipeInstructions: field,
+      });
+      const html = `<script type="application/ld+json">${recipe}</script>`;
+      const started = Date.now();
+      parseJsonLdRecipes(html);
+      expect(Date.now() - started).toBeLessThan(200);
+    }
+  });
+
+  it('keeps tag and whitespace stripping output unchanged', () => {
+    const recipe = JSON.stringify({
+      '@type': 'Recipe',
+      name: '<b>Miso</b>  \t soup <> x',
+      recipeIngredient: ['<span>1 cup</span>   rice  '],
+      recipeInstructions: 'Wash<br/>rice   \nCook<p>well</p>done <<i>x</i>',
+    });
+    const parsed = parseJsonLdRecipe(`<script type="application/ld+json">${recipe}</script>`);
+    expect(parsed?.title).toBe('Miso soup <> x');
+    expect(parsed?.steps.map((step) => step.text)).toEqual(['Wash', 'rice', 'Cook well', 'done x']);
+  });
 });

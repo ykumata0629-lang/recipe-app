@@ -125,6 +125,8 @@ export function isPublicIPv4(n: number): boolean {
   if (a === 172 && b >= 16 && b <= 31) return false;
   if (a === 192 && b === 168) return false;
   if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
+  // 6to4 relay anycast 192.88.99.0/24 (deprecated, RFC 7526).
+  if (a === 192 && b === 88 && c === 99) return false;
   if (a === 198 && (b === 18 || b === 19)) return false;
   if (a === 198 && b === 51 && c === 100) return false;
   if (a === 203 && b === 0 && c === 113) return false;
@@ -145,6 +147,12 @@ function isPublicIPv6(groups: number[]): boolean {
   if ((groups[0] & 0xffc0) === 0xfec0) return false;
   if ((groups[0] & 0xff00) === 0xff00) return false;
   if (groups[0] === 0x2001 && groups[1] === 0x0db8) return false;
+  // Documentation 3fff::/20 (RFC 9637).
+  if (groups[0] === 0x3fff && (groups[1] & 0xf000) === 0) return false;
+  // SRv6 SIDs 5f00::/16 (RFC 9602).
+  if (groups[0] === 0x5f00) return false;
+  // Benchmarking 2001:2::/48 (RFC 5180).
+  if (groups[0] === 0x2001 && groups[1] === 0x0002 && groups[2] === 0) return false;
   // IPv4-mapped ::ffff:0:0/96. The embedded address is checked as IPv4.
   const v4Mapped = groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
   if (v4Mapped) return isPublicIPv4(embeddedIPv4(groups[6], groups[7]));
