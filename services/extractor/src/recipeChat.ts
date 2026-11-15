@@ -10,8 +10,16 @@ import {
   GEMINI_API_ORIGIN,
   GEMINI_API_REVISION,
   GEMINI_INTERACTIONS_PATH,
-  GEMINI_MODEL,
 } from './videoAnalyze';
+
+/** Same model as clip analysis. Kept separate so a later change can split them again. */
+export const GEMINI_CHAT_MODEL = 'gemini-4-hydrogen';
+/**
+ * Interactions API field: generation_config.thinking_level (revision 2026-05-20).
+ * Hydrogen defaults to high (~41 s on the nikujaga scale request). low is for
+ * fast chat and finished the same request in ~22 s with a valid proposal.
+ */
+export const CHAT_THINKING_LEVEL = 'low';
 
 /**
  * One synchronous Interactions call per chat turn, with `store: false` so
@@ -19,8 +27,11 @@ import {
  * every request; nothing is kept here.
  */
 
-/** Below the Vercel maxDuration (30 s) so the function can still answer. */
-export const CHAT_GEMINI_TIMEOUT_MS = 25_000;
+/**
+ * Below the recipe-chat maxDuration (35 s) so the function can still answer.
+ * Leaves headroom under the app's 35 s client timeout; no APK change needed.
+ */
+export const CHAT_GEMINI_TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_BYTES = 512 * 1024;
 
 export const CHAT_SYSTEM_INSTRUCTION = [
@@ -161,11 +172,12 @@ export async function runRecipeChat(input: RecipeChatInput): Promise<RecipeChatR
   }
 
   const body = {
-    model: GEMINI_MODEL,
+    model: GEMINI_CHAT_MODEL,
     store: false,
     system_instruction: CHAT_SYSTEM_INSTRUCTION,
     input: buildChatInput(input.recipe, input.messages),
     response_format: { type: 'text', mime_type: 'application/json', schema: CHAT_RESPONSE_SCHEMA },
+    generation_config: { thinking_level: CHAT_THINKING_LEVEL },
   };
 
   let response: Response;

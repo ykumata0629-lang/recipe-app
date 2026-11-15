@@ -1,7 +1,19 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
-    "api/**/*.ts": {
+    "api/extract.ts": {
+      "maxDuration": 30
+    },
+    "api/recipe-chat.ts": {
+      "maxDuration": 35
+    },
+    "api/video-analyze/plan.ts": {
+      "maxDuration": 30
+    },
+    "api/video-analyze/start.ts": {
+      "maxDuration": 30
+    },
+    "api/video-analyze/status.ts": {
       "maxDuration": 30
     }
   }

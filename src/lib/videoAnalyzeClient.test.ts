@@ -21,7 +21,7 @@ function jsonResponse(status: number, body: unknown): Response {
 
 describe('gemini consent constants', () => {
   it('names the model, poll interval, one-day session, and a Japanese consent line with the terms URL', () => {
-    expect(GEMINI_MODEL_ID).toBe('gemini-3.8-flash');
+    expect(GEMINI_MODEL_ID).toBe('gemini-4-hydrogen');
     expect(POLL_INTERVAL_MS).toBe(8000);
     expect(SESSION_TTL_MS).toBe(24 * 60 * 60 * 1000);
     expect(GEMINI_TERMS_URL).toBe('https://ai.google.dev/gemini-api/terms');

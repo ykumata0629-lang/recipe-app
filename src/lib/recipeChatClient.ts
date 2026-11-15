@@ -7,7 +7,7 @@ import {
 
 import { extractorUrlBase, linkAbort } from './videoAnalyzeClient';
 
-/** Above the server's 25 s Gemini deadline so its own error reply arrives first. */
+/** Above the server's 30 s Gemini deadline so its own error reply arrives first. */
 export const RECIPE_CHAT_TIMEOUT_MS = 35_000;
 
 export type RecipeChatResult =

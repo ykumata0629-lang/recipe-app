@@ -33,7 +33,8 @@ import { fetchWithTimeout, isTimeoutError, readBodyLimited, type FetchLike } fro
 export const GEMINI_API_ORIGIN = 'https://generativelanguage.googleapis.com';
 export const GEMINI_INTERACTIONS_PATH = '/v1beta/interactions';
 export const GEMINI_API_REVISION = '2026-05-20';
-export const GEMINI_MODEL = 'gemini-3.8-flash';
+/** Clip analysis only. Recipe chat uses GEMINI_CHAT_MODEL. */
+export const GEMINI_MODEL = 'gemini-4-hydrogen';
 export const CLIP_WINDOW_SEC = 180;
 export const CLIP_OVERLAP_SEC = 10;
 export const CLIP_MIN_SEC = 5;
