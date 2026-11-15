@@ -95,7 +95,7 @@ describe('recipe chat screen', () => {
       params: { chatDraftId: expect.any(String) },
     });
     const draftId = mockReplace.mock.calls[0]?.[0].params.chatDraftId as string;
-    expect(readChatDraft(draftId)).toEqual({ id: draftId, recipeId: 'recipe-1', proposal: PROPOSAL });
+    expect(readChatDraft(draftId)).toEqual({ id: draftId, recipeId: 'recipe-1', proposal: PROPOSAL, fromYoutube: false });
   });
 
   it('builds a follow-up on the latest proposal and sends the history', async () => {
@@ -137,6 +137,26 @@ describe('recipe chat screen', () => {
     await fireEvent.press(screen.getByLabelText('送信'));
     await waitFor(() => expect(chatMock).toHaveBeenCalledTimes(2));
     expect(chatMock.mock.calls[1]?.[0].messages).toEqual([{ role: 'user', text: '甘くして' }]);
+  });
+
+  it('sends once on a double tap while the token is still loading', async () => {
+    tokenMock.mockClear();
+    let releaseToken: (value: string) => void = () => {};
+    tokenMock.mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          releaseToken = resolve;
+        }),
+    );
+    chatMock.mockResolvedValue({ ok: true, reply: 'はい', proposal: null });
+    await render(<RecipeChatScreen />);
+    await fireEvent.press(await screen.findByText('4人分にして'));
+    await fireEvent.press(await screen.findByText('同意して送信'));
+    await fireEvent.press(screen.getByText('塩分を控えめにして'));
+    releaseToken('tok');
+    await screen.findByText('はい');
+    expect(chatMock).toHaveBeenCalledTimes(1);
+    expect(tokenMock).toHaveBeenCalledTimes(1);
   });
 
   it('does not send when no token is saved', async () => {

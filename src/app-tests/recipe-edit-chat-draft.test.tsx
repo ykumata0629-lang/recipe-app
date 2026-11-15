@@ -81,7 +81,7 @@ describe('recipe edit with an AI chat draft', () => {
   it('fills the proposal over the saved recipe and, after confirming, saves a YouTube recipe as the user own', async () => {
     getRecipeMock.mockResolvedValue(detail({}));
     const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
-    mockParams.current = { chatDraftId: putChatDraft({ recipeId: 'recipe-1', proposal: PROPOSAL }) };
+    mockParams.current = { chatDraftId: putChatDraft({ recipeId: 'recipe-1', proposal: PROPOSAL, fromYoutube: true }) };
     await render(<RecipeEditScreen />);
     await screen.findByDisplayValue('肉じゃが（4人分）');
     expect(screen.getByDisplayValue('弱火で煮る')).toBeTruthy();
@@ -116,7 +116,7 @@ describe('recipe edit with an AI chat draft', () => {
   it('does not save a YouTube recipe when the confirmation is cancelled', async () => {
     getRecipeMock.mockResolvedValue(detail({}));
     const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
-    mockParams.current = { chatDraftId: putChatDraft({ recipeId: 'recipe-1', proposal: PROPOSAL }) };
+    mockParams.current = { chatDraftId: putChatDraft({ recipeId: 'recipe-1', proposal: PROPOSAL, fromYoutube: true }) };
     await render(<RecipeEditScreen />);
     await screen.findByDisplayValue('肉じゃが（4人分）');
     await fireEvent.press(screen.getByText('保存'));
@@ -138,13 +138,47 @@ describe('recipe edit with an AI chat draft', () => {
       }),
     );
     const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
-    mockParams.current = { chatDraftId: putChatDraft({ recipeId: 'recipe-1', proposal: PROPOSAL }) };
+    mockParams.current = { chatDraftId: putChatDraft({ recipeId: 'recipe-1', proposal: PROPOSAL, fromYoutube: false }) };
     await render(<RecipeEditScreen />);
     await screen.findByDisplayValue('肉じゃが（4人分）');
     await fireEvent.press(screen.getByText('保存'));
     await waitFor(() => expect(updateRecipeMock).toHaveBeenCalledTimes(1));
     expect(alert).not.toHaveBeenCalled();
     expect(updateRecipeMock.mock.calls[0]?.[1]).toMatchObject({ api: null, servings: 4 });
+  });
+
+  it('still asks before saving when the YouTube data expired and was purged after the chat opened', async () => {
+    // getRecipe purges on read, so the row comes back as a manual placeholder.
+    getRecipeMock.mockResolvedValue(
+      detail({
+        title: 'YouTubeレシピ（再取得が必要）',
+        api_source: null,
+        api_video_id: null,
+        api_channel_title: null,
+        api_fetched_at: null,
+        api_expires_at: null,
+        servings_origin: null,
+        minutes_origin: null,
+        ingredients: [],
+        steps: [],
+      }),
+    );
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    mockParams.current = { chatDraftId: putChatDraft({ recipeId: 'recipe-1', proposal: PROPOSAL, fromYoutube: true }) };
+    await render(<RecipeEditScreen />);
+    await screen.findByDisplayValue('肉じゃが（4人分）');
+    expect(screen.getByText(/30日で自動削除されません/)).toBeTruthy();
+    await fireEvent.press(screen.getByText('保存'));
+    expect(updateRecipeMock).not.toHaveBeenCalled();
+    expect(alert).toHaveBeenCalledWith('自分のレシピとして保存', expect.any(String), expect.any(Array));
+    const buttons = alert.mock.calls[0]?.[2] as AlertButton[];
+    buttons.find((button) => button.text === '保存する')?.onPress?.();
+    await waitFor(() => expect(updateRecipeMock).toHaveBeenCalledTimes(1));
+    expect(updateRecipeMock.mock.calls[0]?.[1]).toMatchObject({
+      api: null,
+      servings_origin: 'user',
+      minutes_origin: 'user',
+    });
   });
 
   it('closes when the chat draft is gone', async () => {

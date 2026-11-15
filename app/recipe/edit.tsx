@@ -358,7 +358,9 @@ export default function RecipeEditScreen() {
           );
           setSteps(toStepRows(next.steps.map((step) => ({ text: step }))));
           setImportNotice(
-            recipe.api_source === 'youtube' ? `${CHAT_NOTICE}\n${CHAT_YOUTUBE_NOTICE}` : CHAT_NOTICE,
+            recipe.api_source === 'youtube' || chatDraft.fromYoutube
+              ? `${CHAT_NOTICE}\n${CHAT_YOUTUBE_NOTICE}`
+              : CHAT_NOTICE,
           );
         }
       }
@@ -460,7 +462,8 @@ export default function RecipeEditScreen() {
       .filter(Boolean);
     // A chat-edited YouTube recipe becomes the user's own (their choice):
     // provenance is cleared and every field is user-supplied, so no purge.
-    const chatTakesOwnership = parsedRoute.kind === 'chat_draft' && api != null;
+    const chatTakesOwnership =
+      parsedRoute.kind === 'chat_draft' && (api != null || chatDraft?.fromYoutube === true);
     if (chatTakesOwnership && !ownershipConfirmed) return;
     const ownedOrigin = (hasValue: boolean): FieldOrigin => (hasValue ? 'user' : null);
     const basePayload = {
@@ -718,7 +721,11 @@ export default function RecipeEditScreen() {
       <Pressable
         style={[styles.saveBtn, saving && { opacity: 0.6 }]}
         onPress={() => {
-          if (parsedRoute.ok && parsedRoute.kind === 'chat_draft' && api != null) {
+          if (
+            parsedRoute.ok &&
+            parsedRoute.kind === 'chat_draft' &&
+            (api != null || chatDraft?.fromYoutube === true)
+          ) {
             Alert.alert('自分のレシピとして保存', CHAT_YOUTUBE_CONFIRM, [
               { text: 'キャンセル', style: 'cancel' },
               { text: '保存する', onPress: () => void onSave(true) },

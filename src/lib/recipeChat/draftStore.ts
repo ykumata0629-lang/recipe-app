@@ -8,6 +8,11 @@ export type ChatDraft = {
   id: string;
   recipeId: string;
   proposal: ChatRecipe;
+  /**
+   * The recipe held YouTube API data when the chat opened. The editor asks
+   * before saving even if that data expired (and was purged) in the meantime.
+   */
+  fromYoutube: boolean;
 };
 
 const drafts = new Map<string, ChatDraft>();

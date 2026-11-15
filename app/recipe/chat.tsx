@@ -72,6 +72,8 @@ export default function RecipeChatScreen() {
   const keyboardOffset = useKeyboardOffset();
   const [base, setBase] = useState<ChatRecipe | null>(null);
   const [tooLarge, setTooLarge] = useState(false);
+  // Kept from load: the editor still asks before saving even if the YouTube data expires meanwhile.
+  const [fromYoutube, setFromYoutube] = useState(false);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -104,6 +106,7 @@ export default function RecipeChatScreen() {
         }
         const chat = toChatRecipe(recipe);
         setBase(chat);
+        setFromYoutube(recipe.api_source === 'youtube');
         setTooLarge(!fitsChatLimits(chat));
       })
       .catch((error: unknown) => {
@@ -134,15 +137,22 @@ export default function RecipeChatScreen() {
       setConsentOpen(true);
       return;
     }
-    const token = await getExtractorToken();
+    // Lock before the first await so a double tap cannot send twice.
+    sendLock.current = true;
+    let token: string | null = null;
+    try {
+      token = await getExtractorToken();
+    } catch {
+      token = null;
+    }
     if (!token) {
+      sendLock.current = false;
       Alert.alert(
         'トークンが未入力です',
         'AIとの相談には取り込みトークンが必要です。一覧の「URLから取り込む」で入力してください。',
       );
       return;
     }
-    sendLock.current = true;
     setSending(true);
     const userEntry: Entry = { key: nextKey(), role: 'user', text: trimmed };
     const next = [...entries, userEntry];
@@ -184,7 +194,7 @@ export default function RecipeChatScreen() {
 
   const apply = (proposal: ChatRecipe) => {
     if (typeof id !== 'string') return;
-    const chatDraftId = putChatDraft({ recipeId: id, proposal });
+    const chatDraftId = putChatDraft({ recipeId: id, proposal, fromYoutube });
     router.replace({ pathname: '/recipe/edit', params: { chatDraftId } });
   };
 
