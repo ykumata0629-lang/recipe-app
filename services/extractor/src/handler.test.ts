@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto';
 import http from 'node:http';
 
-import { resetExtractorLimiterForTests } from './handler';
+import { resetExtractorLimiterForTests, setBodyReadTimeoutForTests } from './handler';
 import { createExtractorServer } from './server';
 import { issueHandle, resetVideoAnalyzeCapsForTests } from './videoAnalyze';
 
 const TOKEN = 'device-token-for-tests';
 const TOKEN_HASH = createHash('sha256').update(TOKEN, 'utf8').digest('hex');
+const OTHER_TOKEN = 'second-device-token-for-tests';
+const OTHER_TOKEN_HASH = createHash('sha256').update(OTHER_TOKEN, 'utf8').digest('hex');
 
 function listen(server: http.Server): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -808,5 +810,129 @@ describe('extractor HTTP handler', () => {
     expect(res.body.includes('test-signature-not-real')).toBe(false);
     expect(res.body.includes('model_output')).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns 404 not_found for an unknown route', async () => {
+    enable();
+    const res = await request({ port, method: 'GET', path: '/nope' });
+    expect(res.status).toBe(404);
+    expect(res.cacheControl).toBe('no-store');
+    expect(JSON.parse(res.body)).toMatchObject({ ok: false, code: 'not_found' });
+  });
+
+  it('limits failed auth per address and then refuses even a valid token', async () => {
+    enable();
+    const body = JSON.stringify({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', durationSec: 60, youtubeConsent: true, geminiConsent: true });
+    const bad = { 'content-type': 'application/json', authorization: 'Bearer wrong-token' };
+    for (let i = 0; i < 20; i += 1) {
+      const res = await request({ port, method: 'POST', path: '/video-analyze/plan', headers: bad, body });
+      expect(res.status).toBe(401);
+    }
+    const limited = await request({ port, method: 'POST', path: '/video-analyze/plan', headers: bad, body });
+    expect(limited.status).toBe(429);
+    const valid = await request({ port, method: 'POST', path: '/video-analyze/plan', headers: authHeaders(), body });
+    expect(valid.status).toBe(429);
+    expect(JSON.parse(valid.body)).toMatchObject({ ok: false, code: 'rate_limited' });
+  });
+
+  it('keys the request limiter on the token hash, not the socket address', async () => {
+    process.env.EXTRACTOR_ENABLED = '1';
+    process.env.EXTRACTOR_TOKEN_SHA256_LIST = `${TOKEN_HASH},${OTHER_TOKEN_HASH}`;
+    const body = JSON.stringify({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', durationSec: 60, youtubeConsent: true, geminiConsent: true });
+    for (let i = 0; i < 30; i += 1) {
+      const res = await request({ port, method: 'POST', path: '/video-analyze/plan', headers: authHeaders(), body });
+      expect(res.status).toBe(200);
+    }
+    const capped = await request({ port, method: 'POST', path: '/video-analyze/plan', headers: authHeaders(), body });
+    expect(capped.status).toBe(429);
+    const other = await request({
+      port,
+      method: 'POST',
+      path: '/video-analyze/plan',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${OTHER_TOKEN}` },
+      body,
+    });
+    expect(other.status).toBe(200);
+  });
+
+  it('gives status polls their own larger limit, separate from start and plan', async () => {
+    enable();
+    process.env.RECIPE_GEMINI_API_KEY = 'test-gemini-key';
+    jest.spyOn(global, 'fetch').mockImplementation(async () => geminiJson(200, { status: 'in_progress' }));
+    const body = JSON.stringify({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', durationSec: 60, youtubeConsent: true, geminiConsent: true });
+    for (let i = 0; i < 30; i += 1) {
+      await request({ port, method: 'POST', path: '/video-analyze/plan', headers: authHeaders(), body });
+    }
+    const handle = issueHandle({
+      token: TOKEN,
+      videoId: 'dQw4w9WgXcQ',
+      start: 0,
+      end: 30,
+      interactionId: 'interactionPending1',
+      apiKey: 'test-gemini-key',
+      issuedAtMs: Date.now(),
+    });
+    if (!handle) throw new Error('handle');
+    for (let i = 0; i < 100; i += 1) {
+      const res = await request({
+        port,
+        method: 'GET',
+        path: `/video-analyze/status?handle=${encodeURIComponent(handle)}`,
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(res.status).toBe(200);
+    }
+  });
+
+  it('shares one Gemini call between concurrent identical starts', async () => {
+    enable();
+    process.env.RECIPE_GEMINI_API_KEY = 'test-gemini-key';
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const fetchMock = jest.spyOn(global, 'fetch').mockImplementation(async () => {
+      await gate;
+      return geminiJson(200, { id: 'interactionOk1' });
+    });
+    const body = JSON.stringify({ videoId: 'dQw4w9WgXcQ', start: 0, end: 30, youtubeConsent: true, geminiConsent: true });
+    const first = request({ port, method: 'POST', path: '/video-analyze/start', headers: authHeaders(), body });
+    const second = request({ port, method: 'POST', path: '/video-analyze/start', headers: authHeaders(), body });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    expect(JSON.parse(b.body).handle).toBe(JSON.parse(a.body).handle);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns 408 when the request body does not arrive before the deadline', async () => {
+    enable();
+    setBodyReadTimeoutForTests(100);
+    try {
+      const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            method: 'POST',
+            path: '/extract',
+            headers: { ...authHeaders(), 'content-length': '100' },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+          },
+        );
+        req.on('error', reject);
+        req.write('{"url":');
+      });
+      expect(result.status).toBe(408);
+      expect(JSON.parse(result.body)).toMatchObject({ ok: false, code: 'request_timeout' });
+    } finally {
+      setBodyReadTimeoutForTests();
+    }
   });
 });

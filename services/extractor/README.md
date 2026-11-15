@@ -11,7 +11,9 @@
 - `EXTRACTOR_ENABLED` が文字列の `1`
 - `EXTRACTOR_TOKEN_SHA256_LIST` が、受け付けるトークンの SHA-256 十六進（64文字）をカンマ区切りにしたもの
 
-リクエストは `Authorization: Bearer <トークン>` が必要です。トークンそのものは環境変数に置きません。比較は SHA-256 の定数時間比較です。トークンが無い、または一致しないときは **401** です。
+リクエストは `Authorization: Bearer <トークン>` が必要です。トークンそのものは環境変数に置きません。比較は SHA-256 の定数時間比較です。トークンが無い、または一致しないときは **401** です。同じ接続元アドレスから 10 分間に 20 回失敗すると、その後はトークンを比べずに **429** を返します。
+
+トークンは **32 文字以上のランダムな文字列**にしてください（例: `openssl rand -base64 32`）。ソルトの無い SHA-256 なので、短いトークンや推測できるトークンはハッシュから総当たりで戻せます。サーバーは設定されたハッシュから元のトークンの長さや強さを確かめられません。
 
 アプリのバンドルにトークンはありません。利用者が取り込み画面で入力し、その端末の SQLite にだけ保存します。空のときはアプリは通信しません。
 
@@ -56,7 +58,8 @@ EXTRACTOR_ENABLED=1 EXTRACTOR_TOKEN_SHA256_LIST=<64桁のhex> YOUTUBE_API_KEY=..
 アプリ側の `EXPO_PUBLIC_EXTRACTOR_URL`（例: `http://192.168.1.10:8787`）は接続先であって秘密ではありません。
 
 - `POST /extract` … `Content-Type: application/json`、本文は 4KB まで。本文は `{ "url": "https://..." }`。YouTube Data API を使うときは、その URL 自体が動画 URL であり、かつ `youtubeConsent` が真偽値の `true` である必要があります（例: `{ "url": "https://www.youtube.com/watch?v=...", "youtubeConsent": true }`）。文字列の `"true"` は同意になりません。同意が無い動画 URL は API を呼ばず `youtube_consent_required` です。一般 URL の取得が YouTube へ転送されたときは API を呼ばず `{ "ok": false, "code": "redirected_to_youtube", "videoUrl": "https://www.youtube.com/watch?v=..." }` を返します。同意があっても、元の URL が動画 URL でなければ API は呼びません。アプリはそこで同意を取り、同意したときだけ動画 URL で送り直します。
-- それ以外のメソッドは 405、JSON 以外は 415、大きすぎる本文は 413
+- それ以外のメソッドは 405、JSON 以外は 415、大きすぎる本文は 413、本文が 5 秒以内に届かないときは 408 `request_timeout`
+- 未知のパスは 404 `not_found`
 - `GET /health` … `{ "ok": true }` だけ。キーやトークンの有無は返しません
 - すべての応答に `Cache-Control: no-store`
 
@@ -66,7 +69,13 @@ EXTRACTOR_ENABLED=1 EXTRACTOR_TOKEN_SHA256_LIST=<64桁のhex> YOUTUBE_API_KEY=..
 
 ## レート制限
 
-IP ごとの制限はプロセス内の Map です。**インスタンスごとのベストエフォートであり、全体の制限ではありません。** 再起動や別のサーバーレス実体では共有されません。ユーザー単位で残る制限にするには外部ストア（例: Vercel Marketplace の Upstash Redis 無料プラン）が要ります。そのストアは作っておらず、接続もしていません。
+- `extract`、`plan`、`start` … 認証済みトークン（一致した SHA-256）ごとに 10 分 30 回
+- `status` … 同じくトークンごとに別枠で 10 分 600 回（8 秒ごとのポーリングを 8 区間同時に行っても足りる量）
+- 認証の失敗 … 接続元アドレスごとに 10 分 20 回。認証前なのでアドレスしか鍵が無い
+
+Vercel の背後では接続元が Vercel のプロキシになるため、認証後の制限はアドレスではなくトークンで数えます。
+
+どの制限もプロセス内の Map です。**インスタンスごとのベストエフォートであり、全体の制限ではありません。** 再起動や別のサーバーレス実体では共有されません。ユーザー単位で残る制限にするには外部ストア（例: Vercel Marketplace の Upstash Redis 無料プラン）が要ります。そのストアは作っておらず、接続もしていません。
 
 ## YouTube データの扱い
 
@@ -86,7 +95,8 @@ JSON-LD の Recipe だけを採用します。接続前に `dns.lookup`（`all: 
 - `localhost`、`.local`、`.internal`、`googleapis.com`
 - URL 内の認証情報
 - 80 と 443 以外のポート
-- リダイレクトは手動で最大 3 回。4 回目は拒否。毎回 URL と DNS を検査し直す
+- リダイレクトは手動で最大 3 回。4 回目は拒否。毎回 URL と DNS を検査し直す。https から http へのリダイレクトは拒否
+- 接続先は検査済みアドレスのうち最初の IPv4、無ければ最初の IPv6。ホストが IP リテラルのときは TLS の servername（SNI）を送らない
 - 全ホップ合計の期限は 10 秒。DNS、接続、ヘッダ、本文、展開、リダイレクトを一つの絶対タイマーで打ち切ります。1バイトずつ届いても期限は延びません。切れたときはリクエスト、応答、zlib を破棄します。
 - Content-Type は `text/html`、`application/xhtml+xml`、`application/json`、`application/ld+json` のみ
 - 圧縮前と展開後のどちらも 2MiB まで。gzip / deflate / br は zlib で途中打ち切り
@@ -100,7 +110,8 @@ JSON-LD の Recipe だけを採用します。接続前に `dns.lookup`（`all: 
 
 - Root Directory: `services/extractor`
 - Framework Preset: Other
-- Node.js Version: 22.x（ローカルの確認は Node 24 でも可）
+- Node.js Version: 22.x（`package.json` の `engines.node`。ローカルの確認は Node 24 でも可）
+- `vercel.json`: `api/**/*.ts` の `maxDuration` を 30 秒にするだけ
 - Install Command: 空でよい（`dependencies` は空）
 - Build Command: 空でよい。共有コードは `shared-generated/` としてこのディレクトリの中に入れる
 - Include Files: 追加なし。`shared-generated` は Root Directory の内側にある
@@ -112,11 +123,13 @@ Vercel の Root Directory を `services/extractor` にすると、親の `src/sh
 node services/extractor/scripts/sync-shared.cjs
 node services/extractor/scripts/sync-shared.cjs --check
 node services/extractor/scripts/check-isolated.cjs
+# コピーと検査を一度に行うとき（ローカル用）
+node services/extractor/scripts/check-isolated.cjs --sync
 ```
 
 `--check` は `src/shared` と `shared-generated` を比べるだけで、書き込みません。足りない、余分、または古いファイルがあると終了コード 1 です。
 
-`check-isolated` は親があればコピーし、`tsconfig.isolated.json`（`rootDir` はこのサービス）で `tsc --noEmit` します。サービス配下以外のファイルがコンパイルに入っていたら失敗します。環境変数 `EXTRACTOR_ENABLED`、`EXTRACTOR_TOKEN_SHA256_LIST`、必要なときだけ `YOUTUBE_API_KEY` と `RECIPE_GEMINI_API_KEY` は Vercel のプロジェクト設定に置きます。リポジトリには置きません。この変更ではデプロイせず、それらの環境変数も設定しません。耐久のある回数制限は主張しません。
+`check-isolated` は親があれば `sync-shared.cjs --check` で差分が無いことを確かめ（書き込みはしない。CI で古いコピーを検出するため）、`--sync` を付けたときだけ先にコピーします。そのあと `tsconfig.isolated.json`（`rootDir` はこのサービス）で `tsc --noEmit` します。サービス配下以外のファイルがコンパイルに入っていたら失敗します。環境変数 `EXTRACTOR_ENABLED`、`EXTRACTOR_TOKEN_SHA256_LIST`、必要なときだけ `YOUTUBE_API_KEY` と `RECIPE_GEMINI_API_KEY` は Vercel のプロジェクト設定に置きます。リポジトリには置きません。この変更ではデプロイせず、それらの環境変数も設定しません。耐久のある回数制限は主張しません。
 
 ## チェック
 

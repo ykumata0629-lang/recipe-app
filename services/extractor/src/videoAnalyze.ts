@@ -153,7 +153,7 @@ export function refundStartCap(tokenHash: string, nowMs: number): void {
   }
 }
 
-function idempotencyKey(tokenHash: string, videoId: string, start: number, end: number): string {
+export function idempotencyKey(tokenHash: string, videoId: string, start: number, end: number): string {
   return `${tokenHash}|${videoId}|${start}|${end}`;
 }
 
@@ -445,9 +445,9 @@ function interactionIdFromPayload(payload: unknown): string | null {
 
 async function readGeminiPayload(
   response: Response,
-): Promise<{ ok: true; status: number; payload: unknown } | { ok: false; code: 'gemini_error' }> {
+): Promise<{ ok: true; status: number; payload: unknown } | { ok: false; code: 'gemini_error' | 'timeout' }> {
   const body = await readBodyLimited(response, MAX_RESPONSE_BYTES);
-  if (!body.ok) return { ok: false, code: 'gemini_error' };
+  if (!body.ok) return { ok: false, code: body.code === 'timeout' ? 'timeout' : 'gemini_error' };
   try {
     return { ok: true, status: response.status, payload: JSON.parse(body.text) as unknown };
   } catch {
@@ -520,9 +520,21 @@ export async function startClip(input: StartClipInput): Promise<StartClipResult>
   return { ok: true, interactionId };
 }
 
+/**
+ * Interactions API `status` (documented values: in_progress, requires_action,
+ * completed, failed, cancelled, incomplete).
+ * - `incomplete` is terminal: polling again will not finish it.
+ * - `requires_action` waits for client input (tool results). This service
+ *   sends no tools and never answers, so it is terminal here too.
+ * Both become `failed` so the client stops polling with a 200 instead of a 502.
+ * queued/running/pending/processing are older aliases kept as in_progress.
+ * Any other value stays null (invalid_response, 502). It is not guessed to be
+ * in progress, because an unknown terminal state would then be polled until
+ * the handle expires.
+ */
 function mapRemoteStatus(value: unknown): 'in_progress' | 'completed' | 'failed' | 'cancelled' | null {
   if (value === 'completed') return 'completed';
-  if (value === 'failed') return 'failed';
+  if (value === 'failed' || value === 'incomplete' || value === 'requires_action') return 'failed';
   if (value === 'cancelled' || value === 'canceled') return 'cancelled';
   if (
     value === 'in_progress' ||

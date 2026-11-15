@@ -2,7 +2,7 @@ import http from 'node:http';
 import zlib from 'node:zlib';
 
 import { addressesArePublic, assessUrl, ipLiteralRisk, parseIPv4 } from './ssrf';
-import { safeFetch, type SafeFetchTestHooks } from './safeFetch';
+import { preferredAddress, redirectTarget, safeFetch, tlsServername, type SafeFetchTestHooks } from './safeFetch';
 
 function listen(server: http.Server): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -335,5 +335,37 @@ describe('safeFetch pinning', () => {
     } finally {
       await close(server);
     }
+  });
+});
+
+describe('safeFetch helpers', () => {
+  it('prefers the first IPv4 address and falls back to IPv6', () => {
+    expect(preferredAddress(['2606:4700::1', '93.184.216.34', '93.184.216.35'])).toBe('93.184.216.34');
+    expect(preferredAddress(['2606:4700::1', '2606:4700::2'])).toBe('2606:4700::1');
+    expect(preferredAddress(['not-an-ip'])).toBeNull();
+    expect(preferredAddress([])).toBeNull();
+  });
+
+  it('omits the TLS servername for IP literals', () => {
+    expect(tlsServername('example.com')).toBe('example.com');
+    expect(tlsServername('93.184.216.34')).toBeUndefined();
+    expect(tlsServername('[2606:4700::1]')).toBeUndefined();
+    expect(tlsServername(new URL('https://[2606:4700::1]/').hostname)).toBeUndefined();
+  });
+
+  it('rejects an https to http redirect and allows the rest', () => {
+    const secure = new URL('https://example.com/a');
+    expect(redirectTarget('http://example.com/b', secure)).toEqual({ ok: false, code: 'ssrf_blocked' });
+    expect(redirectTarget('//example.com/b', secure)).toEqual({ ok: true, href: 'https://example.com/b' });
+    expect(redirectTarget('/b', secure)).toEqual({ ok: true, href: 'https://example.com/b' });
+    expect(redirectTarget('https://example.org/', new URL('http://example.com/'))).toEqual({
+      ok: true,
+      href: 'https://example.org/',
+    });
+    expect(redirectTarget('http://example.org/', new URL('http://example.com/'))).toEqual({
+      ok: true,
+      href: 'http://example.org/',
+    });
+    expect(redirectTarget('http://[::1', secure)).toEqual({ ok: false, code: 'invalid_url' });
   });
 });

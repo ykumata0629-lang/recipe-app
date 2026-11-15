@@ -183,9 +183,41 @@ async function choosePin(
   }
   if (deadline.expired) return failure('timeout');
   if (!addressesPermitted(addresses, options.testHooks)) return failure('ssrf_blocked');
-  const address = addresses[0];
-  if (!address || isIP(address) === 0) return failure('ssrf_blocked');
+  const address = preferredAddress(addresses);
+  if (!address) return failure('ssrf_blocked');
   return { ok: true, address, family: isIP(address) === 6 ? 6 : 4 };
+}
+
+/**
+ * Every candidate is already checked. Prefer the first IPv4 address, since
+ * many serverless hosts have no IPv6 route; fall back to the first IPv6.
+ */
+export function preferredAddress(addresses: readonly string[]): string | null {
+  const v4 = addresses.find((address) => isIP(address) === 4);
+  if (v4) return v4;
+  const v6 = addresses.find((address) => isIP(address) === 6);
+  return v6 ?? null;
+}
+
+/** SNI must not carry an IP address (RFC 6066). Returns undefined for an IP literal. */
+export function tlsServername(hostname: string): string | undefined {
+  if (!hostname || isIP(normalizeIp(hostname)) !== 0) return undefined;
+  return hostname;
+}
+
+/** Resolve a Location header. An https hop never follows a redirect to plain http. */
+export function redirectTarget(
+  location: string,
+  from: URL,
+): { ok: true; href: string } | { ok: false; code: 'invalid_url' | 'ssrf_blocked' } {
+  let next: URL;
+  try {
+    next = new URL(location, from);
+  } catch {
+    return { ok: false, code: 'invalid_url' };
+  }
+  if (from.protocol === 'https:' && next.protocol !== 'https:') return { ok: false, code: 'ssrf_blocked' };
+  return { ok: true, href: next.toString() };
 }
 
 function normalizeIp(hostname: string): string {
@@ -254,7 +286,8 @@ function requestPinned(
       lookup: pinnedLookup(url, pin, family, hooks) as http.RequestOptions['lookup'],
     };
     if (url.protocol === 'https:') {
-      (requestOptions as https.RequestOptions).servername = url.hostname;
+      const servername = tlsServername(url.hostname);
+      if (servername) (requestOptions as https.RequestOptions).servername = servername;
     }
     request = lib.request(requestOptions, (res) => {
         if (settled) {
@@ -423,11 +456,9 @@ export async function safeFetch(rawUrl: string, options: SafeFetchOptions): Prom
         response.destroy();
         if (!location || followed >= maxRedirects) return failure('fetch_failed');
         followed += 1;
-        try {
-          current = new URL(location, url).toString();
-        } catch {
-          return failure('invalid_url');
-        }
+        const next = redirectTarget(location, url);
+        if (!next.ok) return failure(next.code);
+        current = next.href;
         continue;
       }
 
