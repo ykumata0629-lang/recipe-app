@@ -12,8 +12,8 @@ import {
   GEMINI_INTERACTIONS_PATH,
 } from './videoAnalyze';
 
-/** Chat stays on this model until it is evaluated separately from clip analysis. */
-export const GEMINI_CHAT_MODEL = 'gemini-3.8-flash';
+/** Same model as clip analysis. Kept separate so a later change can split them again. */
+export const GEMINI_CHAT_MODEL = 'gemini-4-hydrogen';
 
 /**
  * One synchronous Interactions call per chat turn, with `store: false` so

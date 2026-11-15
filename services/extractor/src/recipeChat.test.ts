@@ -129,7 +129,7 @@ describe('runRecipeChat', () => {
     expect(sent.store).toBe(false);
     expect(sent.background).toBeUndefined();
     expect(sent.model).toBe(GEMINI_CHAT_MODEL);
-    expect(GEMINI_CHAT_MODEL).toBe('gemini-3.8-flash');
+    expect(GEMINI_CHAT_MODEL).toBe('gemini-4-hydrogen');
     expect(sent.response_format).toMatchObject({ type: 'text', mime_type: 'application/json' });
     expect((init.headers as Record<string, string>)['x-goog-api-key']).toBe('test-key');
   });
