@@ -13,6 +13,7 @@ import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type S
 
 import { md3 } from '@/constants/theme';
 import {
+  applyableSummaryCardCount,
   canConfirm,
   descriptionAmountPending,
   draftFingerprint,
@@ -420,7 +421,7 @@ export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel, notice, fa
   const gate = canConfirm(state, now);
   const pendingDraftWarnings = state.warnings.filter(draftWarningNeedsAck);
   const draftWarningsAcked = isDraftWarningsAcknowledged(state);
-  const summaryCardCount = gate.reasons.filter((reason) => reason.code === 'from_summary_card').length;
+  const summaryCardCount = applyableSummaryCardCount(state);
   const showCoverageOutside = !state.coverage.complete;
   const showFreshnessOutside = freshnessBlocks(gate.reasons);
   const coverageInDetails = !showCoverageOutside;

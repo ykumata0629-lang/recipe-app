@@ -543,6 +543,24 @@ function unresolvedReason(row: MaterialReviewRow): RowConfirmReasonCode | null {
 }
 
 /**
+ * The summary_card candidate that bulk-apply may copy, or null to skip.
+ * Skips any reason other than from_summary_card, zero or several card
+ * candidates, and a null card amount that would erase a visible amount.
+ */
+export function summaryCardAmountToApply(row: MaterialReviewRow): AmountCandidate | null {
+  if (unresolvedReason(row) !== 'from_summary_card') return null;
+  const cards = row.candidates.filter((candidate) => candidate.provenance === 'summary_card');
+  if (cards.length !== 1) return null;
+  const only = cards[0]!;
+  if (only.amountText == null && row.amountText != null) return null;
+  return only;
+}
+
+export function applyableSummaryCardCount(state: ReviewState): number {
+  return state.materials.reduce((count, row) => count + (summaryCardAmountToApply(row) ? 1 : 0), 0);
+}
+
+/**
  * Copy the single summary_card candidate onto each unresolved from_summary_card row.
  * Rows with zero or several summary_card candidates are skipped, and so is every other reason.
  * Acknowledging a card-only row still does not resolve it. No eligible row returns the same state.
@@ -550,9 +568,7 @@ function unresolvedReason(row: MaterialReviewRow): RowConfirmReasonCode | null {
 function applySummaryCardAmounts(state: ReviewState): ReviewState {
   let changed = false;
   const materials = state.materials.map((row) => {
-    if (unresolvedReason(row) !== 'from_summary_card') return row;
-    const cards = row.candidates.filter((candidate) => candidate.provenance === 'summary_card');
-    const only = cards.length === 1 ? cards[0] : undefined;
+    const only = summaryCardAmountToApply(row);
     if (!only) return row;
     changed = true;
     return withChosenCandidate(row, only);

@@ -445,6 +445,24 @@ describe('VideoDraftReview confirm summary', () => {
     expect(screen.getAllByText('概要欄 不明')).toHaveLength(1);
   });
 
+  it('hides the bulk action when fewer than two rows can actually be applied', async () => {
+    const draft = cardDraft([{ name: '醤油', amount: '大さじ1' }]);
+    draft.materials.push({
+      name: '砂糖',
+      group: null,
+      candidates: [
+        { amountText: '大さじ1', source: 'video', provenance: 'summary_card' },
+        { amountText: '大さじ2', source: 'video', provenance: 'summary_card' },
+      ],
+      selectedAmountText: null,
+      status: 'video_only',
+      flags: ['from_summary_card'],
+    });
+    await render(<VideoDraftReview draft={draft} nowMs={() => NOW} onConfirm={jest.fn()} onCancel={jest.fn()} />);
+    expect(screen.getByText('あと2件確認')).toBeTruthy();
+    expect(screen.queryByText('材料表の分量をまとめて使う')).toBeNull();
+  });
+
   it('keeps incomplete coverage, notices, warnings, and failed clips visible', async () => {
     const draft = settledDraft();
     draft.coverage = { processed: [[0, 10]], failed: [], unprocessed: [[10, 40]], complete: false };

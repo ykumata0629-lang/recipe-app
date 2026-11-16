@@ -1,6 +1,7 @@
 import type { ReconcileDraft } from '@/src/shared/reconcile/types';
 
 import {
+  applyableSummaryCardCount,
   canConfirm,
   draftFingerprint,
   initReviewState,
@@ -614,6 +615,58 @@ describe('架空 reviewState', () => {
       }),
     );
     expect(reviewReducer(ambiguous, { type: 'applySummaryCardAmounts' })).toBe(ambiguous);
+  });
+  it('does not let a null summary_card amount erase a visible amount', () => {
+    const draft = baseDraft({
+      materials: [
+        {
+          name: '架空醤油',
+          group: null,
+          candidates: [
+            { amountText: '大さじ1', source: 'video', provenance: 'in_process' },
+            { amountText: null, source: 'video', provenance: 'summary_card' },
+          ],
+          selectedAmountText: '大さじ1',
+          status: 'video_only',
+          flags: ['from_summary_card'],
+        },
+        cardOnly('架空塩', '少々'),
+      ],
+    });
+    const state = initReviewState(draft);
+    expect(state.materials[0]).toMatchObject({ amountText: '大さじ1', amountTouched: false });
+    expect(applyableSummaryCardCount(state)).toBe(1);
+    const applied = reviewReducer(state, { type: 'applySummaryCardAmounts' });
+    expect(applied.materials[0]).toBe(state.materials[0]);
+    expect(applied.materials[0]).toMatchObject({ amountText: '大さじ1', amountTouched: false });
+    expect(applied.materials[1]).toMatchObject({ amountText: '少々', amountTouched: true });
+    expect(canConfirm(applied, NOW).reasons).toContainEqual({
+      code: 'from_summary_card',
+      rowId: materialId(state, 0),
+    });
+  });
+
+  it('counts only rows that bulk apply will actually change', () => {
+    const draft = baseDraft({
+      materials: [
+        cardOnly('架空砂糖', '小さじ１'),
+        {
+          name: '架空二枚',
+          group: null,
+          candidates: [
+            { amountText: '大さじ1', source: 'video', provenance: 'summary_card' },
+            { amountText: '大さじ2', source: 'video', provenance: 'summary_card' },
+          ],
+          selectedAmountText: null,
+          status: 'video_only',
+          flags: ['from_summary_card'],
+        },
+        cardOnly('架空塩', '一つまみ'),
+      ],
+    });
+    const state = initReviewState(draft);
+    expect(canConfirm(state, NOW).reasons.filter((reason) => reason.code === 'from_summary_card')).toHaveLength(3);
+    expect(applyableSummaryCardCount(state)).toBe(2);
   });
 });
 
