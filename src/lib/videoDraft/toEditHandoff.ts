@@ -7,6 +7,7 @@
  */
 import {
   canConfirm,
+  formatConfirmReason,
   provenanceForSave,
   sourceFreshness,
   toRecipeDraftInput,
@@ -58,7 +59,7 @@ export function buildConfirmedSession(
   opts: BuildConfirmedSessionOptions,
 ): BuildConfirmedSessionResult {
   const gate = canConfirm(state, nowMs);
-  const reasons = [...gate.reasons];
+  const reasons = gate.reasons.map(formatConfirmReason);
   if (videoProvenanceRefused(state, nowMs) && !reasons.includes('video_source_expired_or_unknown')) {
     reasons.push('video_source_expired_or_unknown');
   }

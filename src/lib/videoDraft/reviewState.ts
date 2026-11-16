@@ -498,7 +498,30 @@ function materialUsesDescription(row: MaterialReviewRow): boolean {
   return row.candidates.some((candidate) => candidate.source === 'description');
 }
 
-function unresolvedReason(row: MaterialReviewRow): string | null {
+export type RowConfirmReasonCode =
+  | 'from_summary_card'
+  | 'alias_candidate'
+  | 'quantity_conflict'
+  | 'quantity_missing'
+  | 'description_only';
+
+export type ConfirmReasonCode =
+  | RowConfirmReasonCode
+  | 'coverage_incomplete'
+  | 'draft_warnings'
+  | 'video_source_expired_or_unknown'
+  | 'description_source_expired_or_unknown';
+
+/** Blocking confirm reason. Row ids may contain colons (stable JSON fingerprints). */
+export type ConfirmReason =
+  | { code: Exclude<ConfirmReasonCode, RowConfirmReasonCode> }
+  | { code: RowConfirmReasonCode; rowId: string };
+
+export function formatConfirmReason(reason: ConfirmReason): string {
+  return 'rowId' in reason ? `${reason.code}:${reason.rowId}` : reason.code;
+}
+
+function unresolvedReason(row: MaterialReviewRow): RowConfirmReasonCode | null {
   if (row.removed) return null;
   if (isCardOnly(row) && !row.amountTouched) return 'from_summary_card';
   if (row.status === 'alias_candidate' && !row.acknowledged) return 'alias_candidate';
@@ -511,15 +534,15 @@ function unresolvedReason(row: MaterialReviewRow): string | null {
   return null;
 }
 
-export function canConfirm(state: ReviewState, nowMs: number): { ok: boolean; reasons: string[] } {
-  const reasons: string[] = [];
-  if (!state.coverage.complete && !state.acknowledgedIncomplete) reasons.push('coverage_incomplete');
+export function canConfirm(state: ReviewState, nowMs: number): { ok: boolean; reasons: ConfirmReason[] } {
+  const reasons: ConfirmReason[] = [];
+  if (!state.coverage.complete && !state.acknowledgedIncomplete) reasons.push({ code: 'coverage_incomplete' });
   if (state.warnings.some(draftWarningNeedsAck) && !isDraftWarningsAcknowledged(state)) {
-    reasons.push('draft_warnings');
+    reasons.push({ code: 'draft_warnings' });
   }
   for (const row of state.materials) {
-    const reason = unresolvedReason(row);
-    if (reason) reasons.push(`${reason}:${row.id}`);
+    const code = unresolvedReason(row);
+    if (code) reasons.push({ code, rowId: row.id });
   }
   const fresh = sourceFreshness(state.provenance, nowMs);
   const activeMaterials = state.materials.filter((row) => !row.removed);
@@ -527,8 +550,10 @@ export function canConfirm(state: ReviewState, nowMs: number): { ok: boolean; re
   const videoContent =
     activeSteps.length > 0 || activeMaterials.some(materialUsesVideo);
   const descriptionContent = activeMaterials.some(materialUsesDescription);
-  if (videoContent && fresh.video !== 'fresh') reasons.push('video_source_expired_or_unknown');
-  if (descriptionContent && fresh.description !== 'fresh') reasons.push('description_source_expired_or_unknown');
+  if (videoContent && fresh.video !== 'fresh') reasons.push({ code: 'video_source_expired_or_unknown' });
+  if (descriptionContent && fresh.description !== 'fresh') {
+    reasons.push({ code: 'description_source_expired_or_unknown' });
+  }
   return { ok: reasons.length === 0, reasons };
 }
 
@@ -556,7 +581,7 @@ function visibleAmount(row: MaterialReviewRow): string {
 export function toRecipeDraftInput(state: ReviewState, nowMs: number): RecipeDraftInput {
   const gate = canConfirm(state, nowMs);
   if (!gate.ok) {
-    throw new Error(`confirm_blocked:${gate.reasons.join(',')}`);
+    throw new Error(`confirm_blocked:${gate.reasons.map(formatConfirmReason).join(',')}`);
   }
   const ingredients: ParsedIngredient[] = [];
   for (const row of state.materials) {

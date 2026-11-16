@@ -96,7 +96,7 @@ describe('架空 reviewState', () => {
     const state = initReviewState(draft);
     expect(state.materials[0].amountText).toBeNull();
     expect(canConfirm(state, NOW).ok).toBe(false);
-    expect(canConfirm(state, NOW).reasons).toContain(`from_summary_card:${materialId(state)}`);
+    expect(canConfirm(state, NOW).reasons).toContainEqual({ code: 'from_summary_card', rowId: materialId(state) });
 
     const acked = reviewReducer(state, { type: 'acknowledgeRow', rowId: materialId(state) });
     expect(canConfirm(acked, NOW).ok).toBe(false);
@@ -108,7 +108,7 @@ describe('架空 reviewState', () => {
 
   it('blocks a quantity conflict until it is resolved', () => {
     const state = initReviewState(baseDraft());
-    expect(canConfirm(state, NOW).reasons).toContain(`quantity_conflict:${materialId(state)}`);
+    expect(canConfirm(state, NOW).reasons).toContainEqual({ code: 'quantity_conflict', rowId: materialId(state) });
     const resolved = reviewReducer(state, { type: 'chooseCandidate', rowId: materialId(state), candidateIndex: 1 });
     expect(resolved.materials[0].amountText).toBe('大さじ2');
     expect(canConfirm(resolved, NOW).ok).toBe(true);
@@ -129,9 +129,9 @@ describe('架空 reviewState', () => {
       ],
     });
     const state = initReviewState(draft);
-    expect(canConfirm(state, NOW).reasons).toContain(`alias_candidate:${materialId(state)}`);
+    expect(canConfirm(state, NOW).reasons).toContainEqual({ code: 'alias_candidate', rowId: materialId(state) });
     const touched = reviewReducer(state, { type: 'editAmount', rowId: materialId(state), amountText: '2本' });
-    expect(canConfirm(touched, NOW).reasons).toContain(`alias_candidate:${materialId(state)}`);
+    expect(canConfirm(touched, NOW).reasons).toContainEqual({ code: 'alias_candidate', rowId: materialId(state) });
     const acked = reviewReducer(state, { type: 'acknowledgeRow', rowId: materialId(state) });
     expect(canConfirm(acked, NOW).ok).toBe(true);
   });
@@ -151,7 +151,7 @@ describe('架空 reviewState', () => {
       coverage: { processed: [[0, 10]], failed: [], unprocessed: [[10, 40]], complete: false },
     });
     const state = initReviewState(draft);
-    expect(canConfirm(state, NOW).reasons).toContain('coverage_incomplete');
+    expect(canConfirm(state, NOW).reasons).toContainEqual({ code: 'coverage_incomplete' });
     const acked = reviewReducer(state, { type: 'acknowledgeIncomplete' });
     expect(canConfirm(acked, NOW).ok).toBe(true);
   });
@@ -376,7 +376,7 @@ describe('架空 reviewState', () => {
     });
     const state = initReviewState(draft);
     expect(state.materials[0].amountText).toBeNull();
-    expect(canConfirm(state, NOW).reasons).toContain(`description_only:${materialId(state)}`);
+    expect(canConfirm(state, NOW).reasons).toContainEqual({ code: 'description_only', rowId: materialId(state) });
 
     const unknown = reviewReducer(state, { type: 'acknowledgeRow', rowId: materialId(state) });
     expect(unknown.materials[0].amountText).toBeNull();
@@ -415,7 +415,7 @@ describe('架空 reviewState', () => {
       warnings: ['input_truncated', 'invalid_observation', 'made_up_warning'],
     });
     const state = initReviewState(draft);
-    expect(canConfirm(state, NOW).reasons).toContain('draft_warnings');
+    expect(canConfirm(state, NOW).reasons).toContainEqual({ code: 'draft_warnings' });
     expect(() => toRecipeDraftInput(state, NOW)).toThrow(/draft_warnings/);
 
     const acked = reviewReducer(state, { type: 'acknowledgeDraftWarnings' });
@@ -427,7 +427,7 @@ describe('架空 reviewState', () => {
       baseDraft({ materials: [settled], warnings: ['invalid_meta', 'expiry_before_retrieved'] }),
     );
     expect(changed.acknowledgedDraftWarnings).toBeNull();
-    expect(canConfirm(changed, NOW).reasons).toContain('draft_warnings');
+    expect(canConfirm(changed, NOW).reasons).toContainEqual({ code: 'draft_warnings' });
 
     const again = reviewReducer(changed, { type: 'acknowledgeDraftWarnings' });
     expect(again.acknowledgedDraftWarnings).toEqual(['invalid_meta', 'expiry_before_retrieved']);
@@ -439,6 +439,27 @@ describe('架空 reviewState', () => {
     expect(canConfirm(same, NOW).ok).toBe(true);
 
     const coverage = initReviewState(baseDraft({ materials: [settled], warnings: ['invalid_coverage'] }));
-    expect(canConfirm(coverage, NOW).reasons).toContain('draft_warnings');
+    expect(canConfirm(coverage, NOW).reasons).toContainEqual({ code: 'draft_warnings' });
+  });
+
+  it('keeps a JSON-like material id intact on a from_summary_card reason', () => {
+    const draft = baseDraft({
+      materials: [
+        {
+          name: '架空砂糖',
+          group: null,
+          candidates: [{ amountText: '小さじ1', source: 'video', provenance: 'summary_card' }],
+          selectedAmountText: null,
+          status: 'video_only',
+          aliasOf: ['さとう'],
+          flags: ['from_summary_card'],
+        },
+      ],
+    });
+    const state = initReviewState(draft);
+    const rowId = materialId(state);
+    expect(rowId).toContain(':');
+    expect(rowId).toContain('"aliasOf"');
+    expect(canConfirm(state, NOW).reasons).toEqual([{ code: 'from_summary_card', rowId }]);
   });
 });

@@ -1,10 +1,11 @@
 import { fireEvent, render, screen } from '@testing-library/react-native';
 
 import { buildReconcileInput, coverageFromClipResults } from '@/src/lib/videoAnalyzeFlow';
+import { initReviewState } from '@/src/lib/videoDraft/reviewState';
 import { reconcileDraft } from '@/src/shared/reconcile/reconcile';
 import type { ReconcileDraft } from '@/src/shared/reconcile/types';
 
-import { VideoDraftReview } from './VideoDraftReview';
+import { reasonLabel, VideoDraftReview } from './VideoDraftReview';
 
 const NOW = Date.parse('2026-06-01T00:00:00.000Z');
 
@@ -156,5 +157,61 @@ describe('VideoDraftReview draft identity', () => {
     expect(screen.getByText('未完了')).toBeTruthy();
     expect(screen.getByText(`0:40–1:00（${reason}）`)).toBeTruthy();
     expect(screen.getByText(`1:00–1:20（${reason}）`)).toBeTruthy();
+  });
+
+  it('shows the ingredient name for a card-only reason whose row id contains colons', async () => {
+    const draft: ReconcileDraft = {
+      materials: [
+        {
+          name: '醤油',
+          group: null,
+          candidates: [{ amountText: '大さじ1', source: 'video', provenance: 'summary_card' }],
+          selectedAmountText: null,
+          status: 'video_only',
+          aliasOf: ['しょうゆ'],
+          flags: ['from_summary_card'],
+        },
+        {
+          name: '砂糖',
+          group: null,
+          candidates: [{ amountText: '大さじ2', source: 'video', provenance: 'summary_card' }],
+          selectedAmountText: null,
+          status: 'video_only',
+          aliasOf: ['さとう'],
+          flags: ['from_summary_card'],
+        },
+      ],
+      steps: [
+        {
+          text: '混ぜる',
+          absSec: 10,
+          timeLabel: '目安',
+          clipId: 'clip-a',
+          provenance: 'in_process',
+          sources: [{ clipId: 'clip-a', absSec: 10, provenance: 'in_process' }],
+          flags: [],
+        },
+      ],
+      coverage: { processed: [[0, 20]], failed: [], unprocessed: [], complete: true },
+      warnings: [],
+      provenance: {
+        video: { retrievedAt: '2026-05-01T00:00:00.000Z', expiresAt: '2026-07-01T00:00:00.000Z' },
+      },
+    };
+    const state = initReviewState(draft);
+    expect(state.materials[0]?.id).toContain(':');
+    expect(state.materials[0]?.id).toContain('"aliasOf"');
+    expect(reasonLabel({ code: 'from_summary_card', rowId: state.materials[0]!.id }, state)).toBe(
+      '醤油: 材料カード由来の分量を選んでください',
+    );
+    expect(reasonLabel({ code: 'from_summary_card', rowId: 'missing-row' }, state)).toBe(
+      'この材料: 材料カード由来の分量を選んでください',
+    );
+
+    await render(<VideoDraftReview draft={draft} nowMs={() => NOW} onConfirm={jest.fn()} onCancel={jest.fn()} />);
+    expect(screen.getByText('醤油: 材料カード由来の分量を選んでください')).toBeTruthy();
+    expect(screen.getByText('砂糖: 材料カード由来の分量を選んでください')).toBeTruthy();
+    expect(screen.queryByText(/\{"aliasOf"/)).toBeNull();
+    expect(screen.getByText('この内容で確認する')).toBeDisabled();
   });
 });
