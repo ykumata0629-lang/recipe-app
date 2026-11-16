@@ -179,6 +179,7 @@ export type ReviewAction =
   | { type: 'acknowledgeIncomplete' }
   | { type: 'acknowledgeRow'; rowId: string }
   | { type: 'acknowledgeDraftWarnings' }
+  | { type: 'applySummaryCardAmounts' }
   | { type: 'syncDraft'; draft: ReconcileDraft };
 
 /** Draft warnings that are informational and do not block confirm. */
@@ -371,18 +372,23 @@ function patchMaterial(
   return changed ? { ...state, materials } : state;
 }
 
+/** Same field update as choosing that candidate. Copies the candidate amount only. */
+function withChosenCandidate(row: MaterialReviewRow, candidate: AmountCandidate): MaterialReviewRow {
+  return {
+    ...row,
+    amountText: candidate.amountText,
+    chosenSource: candidate.source,
+    amountTouched: true,
+  };
+}
+
 export function reviewReducer(state: ReviewState, action: ReviewAction): ReviewState {
   switch (action.type) {
     case 'chooseCandidate':
       return patchMaterial(state, action.rowId, (row) => {
         const candidate = row.candidates[action.candidateIndex];
         if (!candidate) return row;
-        return {
-          ...row,
-          amountText: candidate.amountText,
-          chosenSource: candidate.source,
-          amountTouched: true,
-        };
+        return withChosenCandidate(row, candidate);
       });
     case 'editName':
       return patchMaterial(state, action.rowId, (row) => ({ ...row, name: action.name }));
@@ -423,6 +429,8 @@ export function reviewReducer(state: ReviewState, action: ReviewAction): ReviewS
       return patchMaterial(state, action.rowId, (row) => ({ ...row, acknowledged: true }));
     case 'acknowledgeDraftWarnings':
       return { ...state, acknowledgedDraftWarnings: [...state.warnings] };
+    case 'applySummaryCardAmounts':
+      return applySummaryCardAmounts(state);
     case 'syncDraft':
       if (state.draftFingerprint === draftFingerprint(action.draft)) return state;
       return mergeKeepingEdits(state, action.draft);
@@ -532,6 +540,40 @@ function unresolvedReason(row: MaterialReviewRow): RowConfirmReasonCode | null {
     return 'from_summary_card';
   }
   return null;
+}
+
+/**
+ * The summary_card candidate that bulk-apply may copy, or null to skip.
+ * Skips any reason other than from_summary_card, zero or several card
+ * candidates, and a null card amount that would erase a visible amount.
+ */
+export function summaryCardAmountToApply(row: MaterialReviewRow): AmountCandidate | null {
+  if (unresolvedReason(row) !== 'from_summary_card') return null;
+  const cards = row.candidates.filter((candidate) => candidate.provenance === 'summary_card');
+  if (cards.length !== 1) return null;
+  const only = cards[0]!;
+  if (only.amountText == null && row.amountText != null) return null;
+  return only;
+}
+
+export function applyableSummaryCardCount(state: ReviewState): number {
+  return state.materials.reduce((count, row) => count + (summaryCardAmountToApply(row) ? 1 : 0), 0);
+}
+
+/**
+ * Copy the single summary_card candidate onto each unresolved from_summary_card row.
+ * Rows with zero or several summary_card candidates are skipped, and so is every other reason.
+ * Acknowledging a card-only row still does not resolve it. No eligible row returns the same state.
+ */
+function applySummaryCardAmounts(state: ReviewState): ReviewState {
+  let changed = false;
+  const materials = state.materials.map((row) => {
+    const only = summaryCardAmountToApply(row);
+    if (!only) return row;
+    changed = true;
+    return withChosenCandidate(row, only);
+  });
+  return changed ? { ...state, materials } : state;
 }
 
 export function canConfirm(state: ReviewState, nowMs: number): { ok: boolean; reasons: ConfirmReason[] } {
