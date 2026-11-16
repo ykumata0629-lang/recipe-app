@@ -462,4 +462,168 @@ describe('架空 reviewState', () => {
     expect(rowId).toContain('"aliasOf"');
     expect(canConfirm(state, NOW).reasons).toEqual([{ code: 'from_summary_card', rowId }]);
   });
+
+  it('applies each single summary_card amount and drops those confirm blockers', () => {
+    const draft = baseDraft({
+      materials: [cardOnly('架空砂糖', '小さじ１'), cardOnly('架空塩', '大さじ２')],
+    });
+    const state = initReviewState(draft);
+    const acked = reviewReducer(state, { type: 'acknowledgeRow', rowId: materialId(state, 0) });
+    expect(canConfirm(acked, NOW).reasons.filter((reason) => reason.code === 'from_summary_card')).toHaveLength(2);
+    expect(canConfirm(acked, NOW).ok).toBe(false);
+
+    const applied = reviewReducer(acked, { type: 'applySummaryCardAmounts' });
+    expect(applied.materials[0]).toMatchObject({
+      amountText: '小さじ１',
+      chosenSource: 'video',
+      amountTouched: true,
+      acknowledged: true,
+    });
+    expect(applied.materials[1]).toMatchObject({
+      amountText: '大さじ２',
+      chosenSource: 'video',
+      amountTouched: true,
+    });
+    expect(applied.steps).toBe(acked.steps);
+    expect(applied.coverage).toBe(acked.coverage);
+    expect(applied.warnings).toBe(acked.warnings);
+    expect(applied.draftFingerprint).toBe(acked.draftFingerprint);
+    expect(canConfirm(applied, NOW).reasons.some((reason) => reason.code === 'from_summary_card')).toBe(false);
+    expect(canConfirm(applied, NOW).ok).toBe(true);
+    expect(reviewReducer(applied, { type: 'applySummaryCardAmounts' })).toBe(applied);
+  });
+
+  it('skips ambiguous, empty, chosen, and non-card rows and does not invent amounts', () => {
+    const draft = baseDraft({
+      materials: [
+        {
+          name: '架空砂糖',
+          group: null,
+          candidates: [
+            { amountText: 'カップ1', source: 'video', provenance: 'in_process' },
+            { amountText: '小さじ１', source: 'video', provenance: 'summary_card' },
+          ],
+          selectedAmountText: null,
+          status: 'video_only',
+          flags: ['from_summary_card'],
+        },
+        {
+          name: '架空二枚',
+          group: null,
+          candidates: [
+            { amountText: '大さじ1', source: 'video', provenance: 'summary_card' },
+            { amountText: '大さじ2', source: 'video', provenance: 'summary_card' },
+          ],
+          selectedAmountText: null,
+          status: 'video_only',
+          flags: ['from_summary_card'],
+        },
+        {
+          name: '架空味噌',
+          group: null,
+          candidates: [{ amountText: '一つまみ', source: 'video', provenance: 'in_process' }],
+          selectedAmountText: null,
+          status: 'video_only',
+          flags: ['from_summary_card'],
+        },
+        {
+          name: '架空塩',
+          group: null,
+          candidates: [
+            { amountText: '5g', source: 'video', provenance: 'in_process' },
+            { amountText: '10g', source: 'description' },
+          ],
+          selectedAmountText: null,
+          status: 'quantity_conflict',
+          flags: ['from_summary_card'],
+        },
+        cardOnly('架空胡椒', '適量'),
+      ],
+    });
+    const state = initReviewState(draft);
+    const pepperId = state.materials.find((row) => row.name === '架空胡椒')!.id;
+    const edited = reviewReducer(state, { type: 'editAmount', rowId: pepperId, amountText: '好きなだけ' });
+    const applied = reviewReducer(edited, { type: 'applySummaryCardAmounts' });
+
+    const sugar = applied.materials.find((row) => row.name === '架空砂糖')!;
+    const ambiguous = applied.materials.find((row) => row.name === '架空二枚')!;
+    const miso = applied.materials.find((row) => row.name === '架空味噌')!;
+    const salt = applied.materials.find((row) => row.name === '架空塩')!;
+    const pepper = applied.materials.find((row) => row.name === '架空胡椒')!;
+
+    expect(sugar).toMatchObject({ amountText: '小さじ１', chosenSource: 'video', amountTouched: true });
+    expect(sugar.amountText).not.toBe('カップ1');
+    expect(ambiguous).toBe(edited.materials.find((row) => row.name === '架空二枚'));
+    expect(ambiguous.amountText).toBeNull();
+    expect(ambiguous.amountTouched).toBe(false);
+    expect(miso).toBe(edited.materials.find((row) => row.name === '架空味噌'));
+    expect(miso.amountText).toBeNull();
+    expect(salt).toBe(edited.materials.find((row) => row.name === '架空塩'));
+    expect(salt).toMatchObject({ amountText: null, amountTouched: false, chosenSource: null });
+    expect(pepper).toBe(edited.materials.find((row) => row.name === '架空胡椒'));
+    expect(pepper).toMatchObject({ amountText: '好きなだけ', chosenSource: 'user', amountTouched: true });
+
+    const amounts = applied.materials.map((row) => row.amountText);
+    expect(amounts).toEqual(['小さじ１', null, null, null, '好きなだけ']);
+    expect(amounts).not.toContain('カップ1');
+    expect(amounts).not.toContain('大さじ1');
+    expect(amounts).not.toContain('大さじ2');
+    expect(amounts).not.toContain('一つまみ');
+    expect(amounts).not.toContain('5g');
+    expect(amounts).not.toContain('10g');
+    expect(amounts).not.toContain('適量');
+
+    const reasons = canConfirm(applied, NOW).reasons;
+    expect(reasons).toContainEqual({ code: 'from_summary_card', rowId: ambiguous.id });
+    expect(reasons).toContainEqual({ code: 'from_summary_card', rowId: miso.id });
+    expect(reasons).toContainEqual({ code: 'quantity_conflict', rowId: salt.id });
+    expect(reasons).not.toContainEqual({ code: 'from_summary_card', rowId: sugar.id });
+    expect(reasons).not.toContainEqual({ code: 'from_summary_card', rowId: pepper.id });
+    expect(reviewReducer(applied, { type: 'applySummaryCardAmounts' })).toBe(applied);
+  });
+
+  it('copies a null summary_card amount instead of inventing one', () => {
+    const draft = baseDraft({
+      materials: [cardOnly('架空水', null)],
+    });
+    const state = initReviewState(draft);
+    const applied = reviewReducer(state, { type: 'applySummaryCardAmounts' });
+    expect(applied.materials[0]).toMatchObject({ amountText: null, chosenSource: 'video', amountTouched: true });
+    expect(canConfirm(applied, NOW).reasons.some((reason) => reason.code === 'from_summary_card')).toBe(false);
+    expect(canConfirm(applied, NOW).ok).toBe(true);
+  });
+
+  it('returns the same state when no summary-card row can be applied', () => {
+    const state = initReviewState(baseDraft());
+    expect(reviewReducer(state, { type: 'applySummaryCardAmounts' })).toBe(state);
+    const ambiguous = initReviewState(
+      baseDraft({
+        materials: [
+          {
+            name: '架空二枚',
+            group: null,
+            candidates: [
+              { amountText: '大さじ1', source: 'video', provenance: 'summary_card' },
+              { amountText: '大さじ2', source: 'video', provenance: 'summary_card' },
+            ],
+            selectedAmountText: null,
+            status: 'video_only',
+            flags: ['from_summary_card'],
+          },
+        ],
+      }),
+    );
+    expect(reviewReducer(ambiguous, { type: 'applySummaryCardAmounts' })).toBe(ambiguous);
+  });
 });
+
+function cardOnly(name: string, amountText: string | null) {
+  return {
+    name,
+    group: null,
+    candidates: [{ amountText, source: 'video' as const, provenance: 'summary_card' as const }],
+    selectedAmountText: null,
+    status: 'video_only' as const,
+    flags: ['from_summary_card'],
+  };
+}

@@ -1,11 +1,12 @@
-import { fireEvent, render, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { Alert, StyleSheet } from 'react-native';
 
 import { buildReconcileInput, coverageFromClipResults } from '@/src/lib/videoAnalyzeFlow';
 import { initReviewState } from '@/src/lib/videoDraft/reviewState';
 import { reconcileDraft } from '@/src/shared/reconcile/reconcile';
 import type { ReconcileDraft } from '@/src/shared/reconcile/types';
 
-import { reasonLabel, VideoDraftReview } from './VideoDraftReview';
+import { advanceConfirmCycle, clampConfirmCycleIndex, reasonLabel, VideoDraftReview } from './VideoDraftReview';
 
 const NOW = Date.parse('2026-06-01T00:00:00.000Z');
 
@@ -202,16 +203,271 @@ describe('VideoDraftReview draft identity', () => {
     expect(state.materials[0]?.id).toContain(':');
     expect(state.materials[0]?.id).toContain('"aliasOf"');
     expect(reasonLabel({ code: 'from_summary_card', rowId: state.materials[0]!.id }, state)).toBe(
-      '醤油: 材料カード由来の分量を選んでください',
+      '醤油: 材料表由来の分量を選んでください',
     );
     expect(reasonLabel({ code: 'from_summary_card', rowId: 'missing-row' }, state)).toBe(
-      'この材料: 材料カード由来の分量を選んでください',
+      'この材料: 材料表由来の分量を選んでください',
     );
 
     await render(<VideoDraftReview draft={draft} nowMs={() => NOW} onConfirm={jest.fn()} onCancel={jest.fn()} />);
-    expect(screen.getByText('醤油: 材料カード由来の分量を選んでください')).toBeTruthy();
-    expect(screen.getByText('砂糖: 材料カード由来の分量を選んでください')).toBeTruthy();
+    expect(screen.getByText('醤油: 材料表由来の分量を選んでください')).toBeTruthy();
+    expect(screen.getByText('砂糖: 材料表由来の分量を選んでください')).toBeTruthy();
+    expect(screen.getAllByText('材料表の分量を選んでください')).toHaveLength(2);
+    expect(screen.getByText('大さじ1 · 材料表')).toBeTruthy();
+    expect(screen.getByText('大さじ2 · 材料表')).toBeTruthy();
+    expect(screen.queryByText(/材料カード/)).toBeNull();
     expect(screen.queryByText(/\{"aliasOf"/)).toBeNull();
     expect(screen.getByText('この内容で確認する')).toBeDisabled();
+  });
+});
+
+function cardDraft(rows: { name: string; amount: string }[]): ReconcileDraft {
+  const draft = draftWith(rows[0]?.name ?? '塩');
+  draft.materials = rows.map((row) => ({
+    name: row.name,
+    group: null,
+    candidates: [{ amountText: row.amount, source: 'video' as const, provenance: 'summary_card' as const }],
+    selectedAmountText: null,
+    status: 'video_only' as const,
+    flags: ['from_summary_card'],
+  }));
+  draft.provenance = {
+    video: { retrievedAt: '2026-05-01T00:00:00.000Z', expiresAt: '2026-07-01T00:00:00.000Z' },
+  };
+  return draft;
+}
+
+function settledDraft(): ReconcileDraft {
+  const draft = draftWith('塩');
+  draft.materials[0] = {
+    name: '塩',
+    group: null,
+    candidates: [{ amountText: '一つまみ', source: 'video', provenance: 'in_process', absSec: 4 }],
+    selectedAmountText: '一つまみ',
+    status: 'matched',
+    flags: [],
+  };
+  return draft;
+}
+
+function alertButtons(): { text: string; style?: string; onPress?: () => void }[] {
+  const call = (Alert.alert as jest.Mock).mock.calls.at(-1);
+  return (call?.[2] as { text: string; style?: string; onPress?: () => void }[] | undefined) ?? [];
+}
+
+describe('VideoDraftReview confirm summary', () => {
+  it('keeps the summary tap cursor inside the reason list', () => {
+    expect(clampConfirmCycleIndex(0, 3)).toBe(0);
+    expect(clampConfirmCycleIndex(2, 3)).toBe(2);
+    expect(clampConfirmCycleIndex(3, 3)).toBe(0);
+    expect(clampConfirmCycleIndex(4, 3)).toBe(1);
+    expect(clampConfirmCycleIndex(-1, 3)).toBe(0);
+    expect(clampConfirmCycleIndex(2, 0)).toBe(0);
+    expect(advanceConfirmCycle(0, 3)).toEqual({ current: 0, next: 1 });
+    expect(advanceConfirmCycle(2, 3)).toEqual({ current: 2, next: 0 });
+    expect(advanceConfirmCycle(2, 2)).toEqual({ current: 0, next: 1 });
+    expect(advanceConfirmCycle(1, 4)).toEqual({ current: 1, next: 2 });
+    expect(advanceConfirmCycle(0, 0)).toEqual({ current: 0, next: 0 });
+  });
+
+  it('shows あとN件確認 while blockers remain and 確認できました when they are gone', async () => {
+    const onConfirm = jest.fn();
+    const onCancel = jest.fn();
+    const view = await render(
+      <VideoDraftReview draft={draftWith('塩')} nowMs={() => NOW} onConfirm={onConfirm} onCancel={onCancel} />,
+    );
+    expect(screen.getByText('あと1件確認')).toBeTruthy();
+    expect(screen.getByText('塩: 分量の食い違いを選ぶか確認してください')).toBeTruthy();
+    expect(screen.getByText('分量の食い違いを選ぶか確認してください')).toBeTruthy();
+    const card = screen.getByText('分量の食い違いを選ぶか確認してください').parent;
+    expect(StyleSheet.flatten(card?.props.style)).toMatchObject({
+      borderColor: '#C45C26',
+      backgroundColor: '#fff6e8',
+    });
+    await fireEvent.press(screen.getByText('あと1件確認'));
+    expect(screen.getByText('あと1件確認')).toBeTruthy();
+
+    await view.rerender(
+      <VideoDraftReview draft={settledDraft()} nowMs={() => NOW} onConfirm={onConfirm} onCancel={onCancel} />,
+    );
+    expect(screen.getByText('確認できました')).toBeTruthy();
+    expect(screen.getByText('この内容で確認する')).not.toBeDisabled();
+  });
+
+  it('shows the bulk summary-card action only for two or more unresolved rows', async () => {
+    const button = '材料表の分量をまとめて使う';
+    const onConfirm = jest.fn();
+    const onCancel = jest.fn();
+    const view = await render(
+      <VideoDraftReview draft={settledDraft()} nowMs={() => NOW} onConfirm={onConfirm} onCancel={onCancel} />,
+    );
+    expect(screen.queryByText(button)).toBeNull();
+
+    await view.rerender(
+      <VideoDraftReview draft={draftWith('塩')} nowMs={() => NOW} onConfirm={onConfirm} onCancel={onCancel} />,
+    );
+    expect(screen.queryByText(button)).toBeNull();
+
+    await view.rerender(
+      <VideoDraftReview
+        draft={cardDraft([{ name: '醤油', amount: '大さじ1' }])}
+        nowMs={() => NOW}
+        onConfirm={onConfirm}
+        onCancel={onCancel}
+      />,
+    );
+    expect(screen.queryByText(button)).toBeNull();
+    expect(screen.getByText('あと1件確認')).toBeTruthy();
+
+    await view.rerender(
+      <VideoDraftReview
+        draft={cardDraft([
+          { name: '醤油', amount: '大さじ1' },
+          { name: '砂糖', amount: '大さじ2' },
+        ])}
+        nowMs={() => NOW}
+        onConfirm={onConfirm}
+        onCancel={onCancel}
+      />,
+    );
+    expect(screen.getByText(button)).toBeTruthy();
+    expect(screen.getByText('あと2件確認')).toBeTruthy();
+  });
+
+  it('leaves amounts unchanged when the bulk alert is cancelled', async () => {
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    try {
+      await render(
+        <VideoDraftReview
+          draft={cardDraft([
+            { name: '醤油', amount: '大さじ1' },
+            { name: '砂糖', amount: '大さじ2' },
+          ])}
+          nowMs={() => NOW}
+          onConfirm={jest.fn()}
+          onCancel={jest.fn()}
+        />,
+      );
+      await fireEvent.press(screen.getByText('材料表の分量をまとめて使う'));
+      expect(alert).toHaveBeenCalledWith(
+        '材料表の分量をまとめて使う',
+        '材料表に載っていた分量を 2 件分、まとめて使いますか？',
+        expect.any(Array),
+      );
+      const buttons = alertButtons();
+      expect(buttons.map((button) => button.text)).toEqual(['キャンセル', '使う']);
+      expect(buttons[0]).toMatchObject({ style: 'cancel' });
+      expect(screen.queryByDisplayValue('大さじ1')).toBeNull();
+      expect(screen.queryByDisplayValue('大さじ2')).toBeNull();
+      expect(screen.getByText('あと2件確認')).toBeTruthy();
+      expect(screen.getByText('この内容で確認する')).toBeDisabled();
+    } finally {
+      alert.mockRestore();
+    }
+  });
+
+  it('applies summary-card amounts after the alert is confirmed', async () => {
+    const onConfirm = jest.fn();
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    try {
+      await render(
+        <VideoDraftReview
+          draft={cardDraft([
+            { name: '醤油', amount: '大さじ1' },
+            { name: '砂糖', amount: '大さじ2' },
+          ])}
+          nowMs={() => NOW}
+          onConfirm={onConfirm}
+          onCancel={jest.fn()}
+        />,
+      );
+      await fireEvent.press(screen.getByText('材料表の分量をまとめて使う'));
+      const use = alertButtons().find((button) => button.text === '使う');
+      expect(use?.onPress).toEqual(expect.any(Function));
+      await act(async () => {
+        use?.onPress?.();
+      });
+      expect(screen.getByDisplayValue('大さじ1')).toBeTruthy();
+      expect(screen.getByDisplayValue('大さじ2')).toBeTruthy();
+      expect(screen.getByText('確認できました')).toBeTruthy();
+      expect(screen.queryByText('材料表の分量をまとめて使う')).toBeNull();
+      expect(screen.queryByText('材料表の分量を選んでください')).toBeNull();
+      const confirm = screen.getByText('この内容で確認する');
+      expect(confirm).not.toBeDisabled();
+      await fireEvent.press(confirm);
+      expect(onConfirm).toHaveBeenCalledTimes(1);
+    } finally {
+      alert.mockRestore();
+    }
+  });
+
+  it('keeps low-signal fields collapsed until 詳しい情報 is opened', async () => {
+    await render(<VideoDraftReview draft={draftWith('塩')} nowMs={() => NOW} onConfirm={jest.fn()} onCancel={jest.fn()} />);
+    expect(screen.queryByText('動画 有効')).toBeNull();
+    expect(screen.queryByText('概要欄 有効')).toBeNull();
+    expect(screen.queryByText('出典の新しさ')).toBeNull();
+    expect(screen.queryByText('処理済み 0:00–0:20')).toBeNull();
+    expect(screen.getByText('分量の食い違いを選ぶか確認してください')).toBeTruthy();
+
+    await fireEvent.press(screen.getByText('詳しい情報'));
+    expect(screen.getByText('出典の新しさ')).toBeTruthy();
+    expect(screen.getByText('動画 有効')).toBeTruthy();
+    expect(screen.getByText('概要欄 有効')).toBeTruthy();
+    expect(screen.getByText('処理済み 0:00–0:20')).toBeTruthy();
+
+    await fireEvent.press(screen.getByText('詳しい情報'));
+    expect(screen.queryByText('動画 有効')).toBeNull();
+    expect(screen.queryByText('処理済み 0:00–0:20')).toBeNull();
+  });
+
+  it('shows source freshness without a tap when it blocks confirm', async () => {
+    const expired = settledDraft();
+    expired.provenance.video = { retrievedAt: '2026-05-01T00:00:00.000Z', expiresAt: '2026-05-15T00:00:00.000Z' };
+    await render(<VideoDraftReview draft={expired} nowMs={() => NOW} onConfirm={jest.fn()} onCancel={jest.fn()} />);
+    expect(screen.getByText('動画 期限切れ')).toBeTruthy();
+    expect(screen.getByText('出典の新しさ')).toBeTruthy();
+    expect(screen.getByText('あと1件確認')).toBeTruthy();
+    expect(screen.queryByText('処理済み 0:00–0:20')).toBeNull();
+    expect(screen.getByText('この内容で確認する')).toBeDisabled();
+  });
+
+  it('shows unknown description freshness when it blocks confirm', async () => {
+    const unknownDescription = settledDraft();
+    unknownDescription.materials[0]!.candidates.push({ amountText: '小さじ1', source: 'description' });
+    unknownDescription.provenance = {
+      video: { retrievedAt: '2026-05-01T00:00:00.000Z', expiresAt: '2026-07-01T00:00:00.000Z' },
+    };
+    await render(
+      <VideoDraftReview draft={unknownDescription} nowMs={() => NOW} onConfirm={jest.fn()} onCancel={jest.fn()} />,
+    );
+    expect(screen.getByText('概要欄 不明')).toBeTruthy();
+    expect(screen.queryByText('詳しい情報')).toBeTruthy();
+    expect(screen.getAllByText('概要欄 不明')).toHaveLength(1);
+  });
+
+  it('keeps incomplete coverage, notices, warnings, and failed clips visible', async () => {
+    const draft = settledDraft();
+    draft.coverage = { processed: [[0, 10]], failed: [], unprocessed: [[10, 40]], complete: false };
+    draft.warnings = ['input_truncated'];
+    await render(
+      <VideoDraftReview
+        draft={draft}
+        nowMs={() => NOW}
+        onConfirm={jest.fn()}
+        onCancel={jest.fn()}
+        notice="一部の区間を開始できませんでした"
+        failedClips={[{ start: 10, end: 40, reasonJa: 'Gemini 側で解析が失敗しました' }]}
+      />,
+    );
+    expect(screen.getByText('一部の区間を開始できませんでした')).toBeTruthy();
+    expect(screen.getByText('未完了')).toBeTruthy();
+    expect(screen.getByText('未完了を確認した')).toBeTruthy();
+    expect(screen.getByText('処理済み 0:00–0:10')).toBeTruthy();
+    expect(screen.getByText('0:10–0:40（Gemini 側で解析が失敗しました）')).toBeTruthy();
+    expect(screen.getByText('下書きの警告')).toBeTruthy();
+    expect(screen.getByText('入力が途中で切れています')).toBeTruthy();
+    expect(screen.getByText('警告を確認した')).toBeTruthy();
+    expect(screen.queryByText('動画 有効')).toBeNull();
+    expect(screen.getByText('あと2件確認')).toBeTruthy();
   });
 });
