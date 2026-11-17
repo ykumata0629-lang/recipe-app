@@ -602,17 +602,29 @@ async function handleVideoStatus(req: IncomingMessage, res: ServerResponse, hash
 }
 
 /**
- * One chat turn. Logs only the event, status, error code, counts, and time:
- * never the recipe, the messages, or the reply.
+ * One chat turn. Logs only the event, status, error code, counts, time,
+ * which model answered, and whether the fallback was started: never the
+ * recipe, the messages, or the reply.
  */
 async function handleRecipeChat(res: ServerResponse, body: Record<string, unknown>): Promise<void> {
   const startedAt = Date.now();
-  const reply = (status: number, payload: unknown, turns?: number, proposal?: boolean) => {
+  const reply = (
+    status: number,
+    payload: unknown,
+    extra?: {
+      turns?: number;
+      proposal?: boolean;
+      model?: 'primary' | 'fallback';
+      fallbackTried?: boolean;
+    },
+  ) => {
     const line: Record<string, string | number | boolean> = { event: 'recipe_chat', status };
     const code = failureCode(payload);
     if (code && /^[a-z0-9_]+$/.test(code)) line.error = code;
-    if (typeof turns === 'number') line.turns = turns;
-    if (typeof proposal === 'boolean') line.proposal = proposal;
+    if (typeof extra?.turns === 'number') line.turns = extra.turns;
+    if (typeof extra?.proposal === 'boolean') line.proposal = extra.proposal;
+    if (extra?.model === 'primary' || extra?.model === 'fallback') line.model = extra.model;
+    if (typeof extra?.fallbackTried === 'boolean') line.fallback = extra.fallbackTried;
     line.durationMs = Date.now() - startedAt;
     console.log(JSON.stringify(line));
     send(res, status, payload);
@@ -635,14 +647,21 @@ async function handleRecipeChat(res: ServerResponse, body: Record<string, unknow
   });
   if (!result.ok) {
     const status = result.code === 'quota_exhausted' ? 429 : result.code === 'timeout' ? 504 : 502;
-    reply(status, failure(result.code === 'invalid_response' ? 'gemini_error' : result.code), input.messages.length);
+    reply(status, failure(result.code === 'invalid_response' ? 'gemini_error' : result.code), {
+      turns: input.messages.length,
+      fallbackTried: result.fallbackTried,
+    });
     return;
   }
   reply(
     200,
     { ok: true, reply: result.reply, proposal: result.proposal },
-    input.messages.length,
-    result.proposal != null,
+    {
+      turns: input.messages.length,
+      proposal: result.proposal != null,
+      model: result.model,
+      fallbackTried: result.fallbackTried,
+    },
   );
 }
 
