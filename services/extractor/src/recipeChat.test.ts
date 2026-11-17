@@ -4,6 +4,8 @@ import http from 'node:http';
 import { resetExtractorLimiterForTests } from './handler';
 import {
   buildChatInput,
+  CHAT_FALLBACK_AFTER_MS,
+  CHAT_GEMINI_TIMEOUT_MS,
   CHAT_THINKING_LEVEL,
   GEMINI_CHAT_FALLBACK_MODEL,
   GEMINI_CHAT_MODEL,
@@ -75,7 +77,7 @@ function wait(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function hang(signal?: AbortSignal): Promise<never> {
+function hang(signal?: AbortSignal | null): Promise<never> {
   return new Promise((_, reject) => {
     const onAbort = () => reject(abortError());
     if (!signal) return;
@@ -97,6 +99,12 @@ function requestModel(init?: RequestInit): string {
 }
 
 const HEDGE = { fallbackAfterMs: 50, deadlineMs: 400, minFallbackRemainingMs: 20 };
+
+function useChatFakeTimers(): void {
+  jest.useFakeTimers({
+    doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate', 'hrtime', 'performance'],
+  });
+}
 
 describe('parseChatBody', () => {
   it('requires a boolean true consent', () => {
@@ -169,6 +177,14 @@ describe('parseModelReply', () => {
 });
 
 describe('runRecipeChat', () => {
+  beforeEach(() => {
+    useChatFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
   it('sends a stateless structured request and returns the validated proposal', async () => {
     const proposal = { ...RECIPE, servings: 4, ingredients: [{ name: 'じゃがいも', quantity: 4, unit: '個', note: null }] };
     const fetchImpl = jest.fn(async () => geminiResponse(200, completed({ reply: '4人分にしました', recipe: proposal })));
@@ -195,6 +211,8 @@ describe('runRecipeChat', () => {
     expect(sent.model).toBe(GEMINI_CHAT_MODEL);
     expect(GEMINI_CHAT_MODEL).toBe('gemini-4-hydrogen');
     expect(GEMINI_CHAT_FALLBACK_MODEL).toBe('gemini-3.5-flash-lite');
+    expect(CHAT_FALLBACK_AFTER_MS).toBe(12_000);
+    expect(CHAT_GEMINI_TIMEOUT_MS).toBe(30_000);
     expect(sent.generation_config).toEqual({ thinking_level: CHAT_THINKING_LEVEL });
     expect(CHAT_THINKING_LEVEL).toBe('low');
     expect(sent.response_format).toMatchObject({ type: 'text', mime_type: 'application/json' });
@@ -212,6 +230,8 @@ describe('runRecipeChat', () => {
     });
     expect(result).toEqual({ ok: true, reply: '速い', proposal: null, model: 'primary', fallbackTried: false });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(HEDGE.fallbackAfterMs);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
     const [, fastInit] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
     expect(requestModel(fastInit)).toBe(GEMINI_CHAT_MODEL);
   });
@@ -219,6 +239,7 @@ describe('runRecipeChat', () => {
   it('uses the fallback when the primary is slow, and aborts the primary fetch', async () => {
     let primarySignal: AbortSignal | undefined;
     let primaryAbortedInFlight = false;
+    const started = Date.now();
     const fetchImpl = jest.fn(async (_url, init) => {
       const model = requestModel(init);
       if (model === GEMINI_CHAT_MODEL) {
@@ -233,13 +254,15 @@ describe('runRecipeChat', () => {
       }
       return geminiResponse(200, completed({ reply: 'フォールバック', recipe: null }));
     });
-    const result = await runRecipeChat({
+    const pending = runRecipeChat({
       recipe: RECIPE,
       messages: [{ role: 'user', text: 'a' }],
       fetchImpl,
       apiKey: 'k',
       ...HEDGE,
     });
+    await jest.advanceTimersByTimeAsync(HEDGE.fallbackAfterMs);
+    const result = await pending;
     expect(result).toEqual({
       ok: true,
       reply: 'フォールバック',
@@ -247,6 +270,7 @@ describe('runRecipeChat', () => {
       model: 'fallback',
       fallbackTried: true,
     });
+    expect(Date.now() - started).toBe(HEDGE.fallbackAfterMs);
     expect(primaryAbortedInFlight).toBe(true);
     expect(primarySignal?.aborted).toBe(true);
   });
@@ -254,6 +278,7 @@ describe('runRecipeChat', () => {
   it('keeps a late primary win and aborts the in-flight fallback', async () => {
     let fallbackSignal: AbortSignal | undefined;
     let fallbackAbortedInFlight = false;
+    const started = Date.now();
     const fetchImpl = jest.fn(async (_url, init) => {
       const model = requestModel(init);
       if (model === GEMINI_CHAT_MODEL) {
@@ -269,13 +294,15 @@ describe('runRecipeChat', () => {
       }
       return geminiResponse(200, completed({ reply: 'フォールバック', recipe: null }));
     });
-    const result = await runRecipeChat({
+    const pending = runRecipeChat({
       recipe: RECIPE,
       messages: [{ role: 'user', text: 'a' }],
       fetchImpl,
       apiKey: 'k',
       ...HEDGE,
     });
+    await jest.advanceTimersByTimeAsync(80);
+    const result = await pending;
     expect(result).toEqual({
       ok: true,
       reply: '主系が勝った',
@@ -283,17 +310,16 @@ describe('runRecipeChat', () => {
       model: 'primary',
       fallbackTried: true,
     });
+    expect(Date.now() - started).toBe(80);
     expect(fallbackAbortedInFlight).toBe(true);
     expect(fallbackSignal?.aborted).toBe(true);
   });
 
   it('starts the fallback immediately when the primary returns 503', async () => {
     const started = Date.now();
-    let fallbackAt = Number.NaN;
     const fetchImpl = jest.fn(async (_url, init) => {
       const model = requestModel(init);
       if (model === GEMINI_CHAT_MODEL) return geminiResponse(503, { error: { status: 'UNAVAILABLE' } });
-      fallbackAt = Date.now() - started;
       return geminiResponse(200, completed({ reply: '即フォールバック', recipe: null }));
     });
     const result = await runRecipeChat({
@@ -306,7 +332,39 @@ describe('runRecipeChat', () => {
       minFallbackRemainingMs: 20,
     });
     expect(result).toMatchObject({ ok: true, reply: '即フォールバック', model: 'fallback', fallbackTried: true });
-    expect(fallbackAt).toBeLessThan(80);
+    expect(Date.now()).toBe(started);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it('clears the hedge timer when the fallback starts early', async () => {
+    let releaseFallback: (value: Response) => void = () => undefined;
+    const fallbackGate = new Promise<Response>((resolve) => {
+      releaseFallback = resolve;
+    });
+    const fetchImpl = jest.fn((_url: string, init?: RequestInit) => {
+      if (requestModel(init) === GEMINI_CHAT_MODEL) {
+        return Promise.resolve(geminiResponse(503, { error: { status: 'UNAVAILABLE' } }));
+      }
+      return fallbackGate;
+    });
+    const pending = runRecipeChat({
+      recipe: RECIPE,
+      messages: [{ role: 'user', text: 'a' }],
+      fetchImpl,
+      apiKey: 'k',
+      fallbackAfterMs: 80,
+      deadlineMs: 400,
+      minFallbackRemainingMs: 20,
+    });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    const armed = jest.getTimerCount();
+    expect(armed).toBeGreaterThan(0);
+    await jest.advanceTimersByTimeAsync(80);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(jest.getTimerCount()).toBe(armed);
+    releaseFallback(geminiResponse(200, completed({ reply: '即', recipe: null })));
+    await expect(pending).resolves.toMatchObject({ ok: true, model: 'fallback', fallbackTried: true });
   });
 
   it('returns quota_exhausted when both attempts are 429', async () => {
@@ -346,41 +404,316 @@ describe('runRecipeChat', () => {
   });
 
   it('times out once at the overall deadline when both hang', async () => {
-    const fetchImpl = jest.fn((_url, init) => hang(init?.signal));
+    const setTimeoutSpy = jest.spyOn(global, 'setTimeout');
+    try {
+    const fallbackAfterMs = 40;
+    const deadlineMs = 200;
     const started = Date.now();
-    const result = await runRecipeChat({
+    let fallbackSignal: AbortSignal | undefined;
+    let fallbackAbortedAt: number | undefined;
+    const fetchImpl = jest.fn((_url: string, init?: RequestInit) => {
+      if (requestModel(init) === GEMINI_CHAT_FALLBACK_MODEL && init?.signal) {
+        fallbackSignal = init.signal;
+        init.signal.addEventListener('abort', () => {
+          fallbackAbortedAt = Date.now();
+        });
+      }
+      return hang(init?.signal);
+    });
+    let settled = false;
+    const pending = runRecipeChat({
       recipe: RECIPE,
       messages: [{ role: 'user', text: 'a' }],
       fetchImpl,
       apiKey: 'k',
-      fallbackAfterMs: 40,
-      deadlineMs: 200,
+      fallbackAfterMs,
+      deadlineMs,
       minFallbackRemainingMs: 20,
+    }).then((result) => {
+      settled = true;
+      return result;
     });
-    const elapsed = Date.now() - started;
-    expect(result).toEqual({ ok: false, code: 'timeout', fallbackTried: true });
-    expect(elapsed).toBeGreaterThanOrEqual(180);
-    expect(elapsed).toBeLessThan(400);
+
+    await jest.advanceTimersByTimeAsync(fallbackAfterMs - 1);
+    const timersBeforeFallback = setTimeoutSpy.mock.calls.length;
+    await jest.advanceTimersByTimeAsync(1);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
+    // The fallback fetch must be armed with the time still left, not a fresh
+    // full deadline. A fresh deadline would schedule `deadlineMs` again and
+    // would still be pending at `deadlineMs` if that fetch ignored abort.
+    expect(setTimeoutSpy.mock.calls.slice(timersBeforeFallback).map((call) => Number(call[1]))).toEqual([
+      deadlineMs - fallbackAfterMs,
+    ]);
+
+    await jest.advanceTimersByTimeAsync(deadlineMs - fallbackAfterMs - 1);
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(Date.now() - started).toBe(deadlineMs - 1);
+
+    await jest.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toEqual({ ok: false, code: 'timeout', fallbackTried: true });
+    expect(Date.now() - started).toBe(deadlineMs);
+    expect(fallbackSignal?.aborted).toBe(true);
+    expect(fallbackAbortedAt).toBeLessThanOrEqual(started + deadlineMs);
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
   });
 
-  it('returns timeout when the primary reply is invalid JSON and the fallback hangs', async () => {
-    const fetchImpl = jest.fn(async (_url, init) => {
+  it('finishes at the deadline when fetch ignores abort', async () => {
+    const fallbackAfterMs = 40;
+    const deadlineMs = 200;
+    const started = Date.now();
+    const fetchImpl = jest.fn(() => new Promise<Response>(() => undefined));
+    let settled = false;
+    const pending = runRecipeChat({
+      recipe: RECIPE,
+      messages: [{ role: 'user', text: 'a' }],
+      fetchImpl,
+      apiKey: 'k',
+      fallbackAfterMs,
+      deadlineMs,
+      minFallbackRemainingMs: 20,
+    }).then((result) => {
+      settled = true;
+      return result;
+    });
+    await jest.advanceTimersByTimeAsync(deadlineMs - 1);
+    expect(settled).toBe(false);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toEqual({ ok: false, code: 'timeout', fallbackTried: true });
+    expect(Date.now() - started).toBe(deadlineMs);
+    // A fallback given a fresh full deadline would still have its fetch timer armed.
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('returns timeout when the primary reply is invalid and the fallback hangs', async () => {
+    const deadlineMs = 200;
+    const started = Date.now();
+    let settled = false;
+    const fetchImpl = jest.fn(async (_url: string, init?: RequestInit) => {
       if (requestModel(init) === GEMINI_CHAT_MODEL) {
         return geminiResponse(200, { status: 'completed', steps: [] });
       }
       return hang(init?.signal);
     });
-    const result = await runRecipeChat({
+    const pending = runRecipeChat({
       recipe: RECIPE,
       messages: [{ role: 'user', text: 'a' }],
       fetchImpl,
       apiKey: 'k',
       fallbackAfterMs: 50,
-      deadlineMs: 200,
+      deadlineMs,
+      minFallbackRemainingMs: 20,
+    }).then((result) => {
+      settled = true;
+      return result;
+    });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(deadlineMs - 1);
+    expect(settled).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toEqual({ ok: false, code: 'timeout', fallbackTried: true });
+    expect(Date.now() - started).toBe(deadlineMs);
+  });
+
+  it('returns quota_exhausted when the primary is 429 and the fallback times out', async () => {
+    const deadlineMs = 200;
+    const fetchImpl = jest.fn(async (_url: string, init?: RequestInit) => {
+      if (requestModel(init) === GEMINI_CHAT_MODEL) {
+        return geminiResponse(429, { error: { status: 'RESOURCE_EXHAUSTED' } });
+      }
+      return hang(init?.signal);
+    });
+    let settled = false;
+    const pending = runRecipeChat({
+      recipe: RECIPE,
+      messages: [{ role: 'user', text: 'a' }],
+      fetchImpl,
+      apiKey: 'k',
+      fallbackAfterMs: 50,
+      deadlineMs,
+      minFallbackRemainingMs: 20,
+    }).then((result) => {
+      settled = true;
+      return result;
+    });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(deadlineMs - 1);
+    expect(settled).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toEqual({ ok: false, code: 'quota_exhausted', fallbackTried: true });
+  });
+
+  it('returns quota_exhausted when the primary times out and the fallback is 429', async () => {
+    const fallbackAfterMs = 40;
+    const deadlineMs = 200;
+    const fetchImpl = jest.fn(async (_url: string, init?: RequestInit) => {
+      if (requestModel(init) === GEMINI_CHAT_MODEL) return hang(init?.signal);
+      return geminiResponse(429, { error: { status: 'RESOURCE_EXHAUSTED' } });
+    });
+    let settled = false;
+    const pending = runRecipeChat({
+      recipe: RECIPE,
+      messages: [{ role: 'user', text: 'a' }],
+      fetchImpl,
+      apiKey: 'k',
+      fallbackAfterMs,
+      deadlineMs,
+      minFallbackRemainingMs: 20,
+    }).then((result) => {
+      settled = true;
+      return result;
+    });
+    await jest.advanceTimersByTimeAsync(fallbackAfterMs);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(settled).toBe(false);
+    await jest.advanceTimersByTimeAsync(deadlineMs - fallbackAfterMs);
+    await expect(pending).resolves.toEqual({ ok: false, code: 'quota_exhausted', fallbackTried: true });
+  });
+
+  it('returns quota_exhausted when the primary is a gemini error and the fallback is 429', async () => {
+    const fetchImpl = jest.fn(async (_url: string, init?: RequestInit) => {
+      if (requestModel(init) === GEMINI_CHAT_MODEL) return geminiResponse(500, { error: { status: 'INTERNAL' } });
+      return geminiResponse(429, { error: { status: 'RESOURCE_EXHAUSTED' } });
+    });
+    const result = await runRecipeChat({
+      recipe: RECIPE,
+      messages: [{ role: 'user', text: 'a' }],
+      fetchImpl,
+      apiKey: 'k',
+      ...HEDGE,
+    });
+    expect(result).toEqual({ ok: false, code: 'quota_exhausted', fallbackTried: true });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses a valid fallback when the primary response is invalid', async () => {
+    const fetchImpl = jest.fn(async (_url: string, init?: RequestInit) => {
+      if (requestModel(init) === GEMINI_CHAT_MODEL) {
+        return geminiResponse(200, { status: 'completed', steps: [] });
+      }
+      return geminiResponse(200, completed({ reply: '直せました', recipe: null }));
+    });
+    const result = await runRecipeChat({
+      recipe: RECIPE,
+      messages: [{ role: 'user', text: 'a' }],
+      fetchImpl,
+      apiKey: 'k',
+      ...HEDGE,
+    });
+    expect(result).toEqual({
+      ok: true,
+      reply: '直せました',
+      proposal: null,
+      model: 'fallback',
+      fallbackTried: true,
+    });
+  });
+
+  it('returns invalid_response when both attempts are invalid', async () => {
+    const fetchImpl = jest.fn(async () => geminiResponse(200, { status: 'completed', steps: [] }));
+    const result = await runRecipeChat({
+      recipe: RECIPE,
+      messages: [{ role: 'user', text: 'a' }],
+      fetchImpl,
+      apiKey: 'k',
+      ...HEDGE,
+    });
+    expect(result).toEqual({ ok: false, code: 'invalid_response', fallbackTried: true });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels an in-progress body read when that attempt loses', async () => {
+    let readerCancelled = false;
+    let markPull: () => void = () => undefined;
+    const pulled = new Promise<void>((resolve) => {
+      markPull = resolve;
+    });
+    const fetchImpl = jest.fn(async (_url: string, init?: RequestInit) => {
+      if (requestModel(init) === GEMINI_CHAT_MODEL) {
+        // A raw body, not `new Response(stream)`: that constructor can pull the
+        // source itself, which is not the read this race is meant to stop.
+        const stream = new ReadableStream<Uint8Array>({
+          pull() {
+            markPull();
+            return new Promise(() => undefined);
+          },
+          cancel() {
+            readerCancelled = true;
+          },
+        });
+        return {
+          status: 200,
+          headers: { get: () => null },
+          body: stream,
+          text: () => new Promise<string>(() => undefined),
+        } as unknown as Response;
+      }
+      return geminiResponse(200, completed({ reply: 'フォールバック', recipe: null }));
+    });
+    const pending = runRecipeChat({
+      recipe: RECIPE,
+      messages: [{ role: 'user', text: 'a' }],
+      fetchImpl,
+      apiKey: 'k',
+      fallbackAfterMs: 50,
+      deadlineMs: 400,
       minFallbackRemainingMs: 20,
     });
-    expect(result).toEqual({ ok: false, code: 'timeout', fallbackTried: true });
+    await pulled;
+    expect(readerCancelled).toBe(false);
+    await jest.advanceTimersByTimeAsync(50);
+    await expect(pending).resolves.toEqual({
+      ok: true,
+      reply: 'フォールバック',
+      proposal: null,
+      model: 'fallback',
+      fallbackTried: true,
+    });
+    expect(readerCancelled).toBe(true);
+  });
+
+  it('does not read the body when the attempt is already cancelled', async () => {
+    let pulled = false;
+    const fetchImpl = jest.fn(async (_url: string, init?: RequestInit) => {
+      if (requestModel(init) === GEMINI_CHAT_MODEL) {
+        await wait(80);
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulled = true;
+            controller.enqueue(new TextEncoder().encode('{}'));
+            controller.close();
+          },
+        }, { highWaterMark: 0 }); // no eager pull: only a real read pulls
+        return {
+          status: 200,
+          headers: { get: () => null },
+          body: stream,
+          text: async () => {
+            pulled = true;
+            return '{}';
+          },
+        } as unknown as Response;
+      }
+      return geminiResponse(200, completed({ reply: 'lite', recipe: null }));
+    });
+    const pending = runRecipeChat({
+      recipe: RECIPE,
+      messages: [{ role: 'user', text: 'a' }],
+      fetchImpl,
+      apiKey: 'k',
+      fallbackAfterMs: 20,
+      deadlineMs: 400,
+      minFallbackRemainingMs: 10,
+    });
+    await jest.advanceTimersByTimeAsync(20);
+    await expect(pending).resolves.toMatchObject({ ok: true, model: 'fallback', reply: 'lite' });
+    await jest.advanceTimersByTimeAsync(80);
+    expect(pulled).toBe(false);
   });
 
   it('returns the primary gemini_error when both attempts are 502', async () => {
@@ -520,6 +853,7 @@ describe('POST /recipe-chat', () => {
       else process.env[name] = value;
     }
     jest.restoreAllMocks();
+    jest.useRealTimers();
   });
 
   const body = { geminiConsent: true, recipe: RECIPE, messages: [{ role: 'user', text: '減塩にして' }] };
@@ -596,9 +930,52 @@ describe('POST /recipe-chat', () => {
   });
 
   it('maps a Gemini failure to 502 gemini_error', async () => {
-    jest.spyOn(global, 'fetch').mockImplementation(async () => geminiResponse(500, { error: { status: 'INTERNAL' } }));
+    const fetchMock = jest
+      .spyOn(global, 'fetch')
+      .mockImplementation(async () => geminiResponse(500, { error: { status: 'INTERNAL' } }));
     const res = await post(port, '/recipe-chat', body);
     expect(res.status).toBe(502);
-    expect(JSON.parse(res.body)).toMatchObject({ code: 'gemini_error' });
+    expect(JSON.parse(res.body)).toMatchObject({ ok: false, code: 'gemini_error' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const models = fetchMock.mock.calls.map((call) => requestModel(call[1]));
+    expect(models).toEqual([GEMINI_CHAT_MODEL, GEMINI_CHAT_FALLBACK_MODEL]);
+  });
+
+  it('returns 429 quota_exhausted when both models are rate limited', async () => {
+    jest.spyOn(global, 'fetch').mockImplementation(async () => geminiResponse(429, { error: { status: 'RESOURCE_EXHAUSTED' } }));
+    const res = await post(port, '/api/recipe-chat', body);
+    expect(res.status).toBe(429);
+    expect(JSON.parse(res.body)).toEqual({
+      ok: false,
+      code: 'quota_exhausted',
+      message: '動画解析の利用枠に達しました',
+    });
+  });
+
+  it('returns 504 timeout when both hedged calls hang', async () => {
+    useChatFakeTimers();
+    let markStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const fetchMock = jest.spyOn(global, 'fetch').mockImplementation((_url, init) => {
+      markStarted();
+      return hang(init?.signal);
+    });
+    const pending = post(port, '/api/recipe-chat', body);
+    await started;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(CHAT_FALLBACK_AFTER_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const models = fetchMock.mock.calls.map((call) => requestModel(call[1]));
+    expect(models).toEqual([GEMINI_CHAT_MODEL, GEMINI_CHAT_FALLBACK_MODEL]);
+    await jest.advanceTimersByTimeAsync(CHAT_GEMINI_TIMEOUT_MS - CHAT_FALLBACK_AFTER_MS);
+    const res = await pending;
+    expect(res.status).toBe(504);
+    expect(JSON.parse(res.body)).toEqual({
+      ok: false,
+      code: 'timeout',
+      message: '取得がタイムアウトしました',
+    });
   });
 });

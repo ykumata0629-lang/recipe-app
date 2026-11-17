@@ -35,7 +35,10 @@ export const GEMINI_CHAT_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 /**
  * Start the fallback in parallel if the primary has not produced a valid
  * reply by this time. If the primary fails earlier, the fallback starts at
- * once. The installed Android app aborts at 35 s (RECIPE_CHAT_TIMEOUT_MS in
+ * once. A Hydrogen answer slower than 12 s also triggers a flash-lite call.
+ * That second billed call is an accepted cost; flash-lite has its own
+ * free-tier quota.
+ * The installed Android app aborts at 35 s (RECIPE_CHAT_TIMEOUT_MS in
  * the APK); that client deadline cannot change without a new APK, so the
  * server must still answer within CHAT_GEMINI_TIMEOUT_MS.
  */
@@ -43,9 +46,11 @@ export const CHAT_FALLBACK_AFTER_MS = 12_000;
 
 /**
  * One overall deadline for both attempts, measured from the start of
- * runRecipeChat. Below the recipe-chat maxDuration (35 s) and the app's 35 s
- * client timeout. The fallback only gets the remaining time; it is not
- * started if less than ~1 s remains. vercel.json is unchanged.
+ * runRecipeChat (the Gemini step, after the request body is read). Below the
+ * recipe-chat maxDuration (35 s) and the app's 35 s client timeout. The
+ * fallback only gets the remaining time; it is not started if less than ~1 s
+ * remains. One timer at this deadline aborts both attempts if a fetch ignores
+ * abort. vercel.json is unchanged.
  */
 export const CHAT_GEMINI_TIMEOUT_MS = 30_000;
 
@@ -230,13 +235,12 @@ function withCancelSignal(fetchImpl: FetchLike, cancel: AbortSignal): FetchLike 
   };
 }
 
+/** Quota on either attempt wins; otherwise timeout if either timed out; otherwise the primary code. */
 function combineFailures(
   primary: AttemptResult & { ok: false },
   fallback: AttemptResult & { ok: false },
-  fallbackTried: boolean,
 ): RecipeChatResult {
-  if (!fallbackTried) return { ok: false, code: primary.code, fallbackTried: false };
-  if (primary.code === 'quota_exhausted' && fallback.code === 'quota_exhausted') {
+  if (primary.code === 'quota_exhausted' || fallback.code === 'quota_exhausted') {
     return { ok: false, code: 'quota_exhausted', fallbackTried: true };
   }
   if (primary.code === 'timeout' || fallback.code === 'timeout') {
@@ -288,16 +292,18 @@ async function attemptChat(opts: {
     else opts.cancel.addEventListener('abort', abortBody, { once: true });
 
     try {
+      // Already lost. readBodyLimited returns without reading when cancel is
+      // aborted, and still releases the fetch deadline.
       if (opts.cancel.aborted) {
-        await readBodyLimited(response, MAX_RESPONSE_BYTES);
+        await readBodyLimited(response, MAX_RESPONSE_BYTES, opts.cancel);
         return { ok: false, code: 'timeout' };
       }
       if (response.status >= 300 && response.status < 400) {
-        await readBodyLimited(response, MAX_RESPONSE_BYTES);
-        return { ok: false, code: 'gemini_error' };
+        await readBodyLimited(response, MAX_RESPONSE_BYTES, opts.cancel);
+        return { ok: false, code: opts.cancel.aborted ? 'timeout' : 'gemini_error' };
       }
 
-      const read = await readBodyLimited(response, MAX_RESPONSE_BYTES);
+      const read = await readBodyLimited(response, MAX_RESPONSE_BYTES, opts.cancel);
       if (opts.cancel.aborted) return { ok: false, code: 'timeout' };
       if (!read.ok) return { ok: false, code: read.code === 'timeout' ? 'timeout' : 'gemini_error' };
       if (response.status < 200 || response.status >= 300) {
@@ -345,11 +351,18 @@ export async function runRecipeChat(input: RecipeChatInput): Promise<RecipeChatR
   let fallbackStarted = false;
   let settled = false;
   let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 
   const clearHedge = () => {
     if (hedgeTimer !== undefined) {
       clearTimeout(hedgeTimer);
       hedgeTimer = undefined;
+    }
+  };
+  const clearDeadline = () => {
+    if (deadlineTimer !== undefined) {
+      clearTimeout(deadlineTimer);
+      deadlineTimer = undefined;
     }
   };
 
@@ -362,6 +375,7 @@ export async function runRecipeChat(input: RecipeChatInput): Promise<RecipeChatR
         if (settled) return;
         settled = true;
         clearHedge();
+        clearDeadline();
         if (value.ok) {
           if (value.model === 'primary') fallbackCancel.abort();
           else primaryCancel.abort();
@@ -394,6 +408,8 @@ export async function runRecipeChat(input: RecipeChatInput): Promise<RecipeChatR
           });
           return;
         }
+        // A primary 429 still starts the fallback. Gemini free-tier rate
+        // limits are per model, so flash-lite may still have quota.
         if (primaryResult && !primaryResult.ok) {
           startFallback();
           if (!fallbackStarted) {
@@ -402,8 +418,43 @@ export async function runRecipeChat(input: RecipeChatInput): Promise<RecipeChatR
           }
         }
         if (primaryResult && fallbackResult && !primaryResult.ok && !fallbackResult.ok) {
-          finish(combineFailures(primaryResult, fallbackResult, fallbackStarted));
+          finish(combineFailures(primaryResult, fallbackResult));
         }
+      }
+
+      function onOverallDeadline() {
+        if (settled) return;
+        primaryCancel.abort();
+        fallbackCancel.abort();
+        if (settled) return;
+        const primary: AttemptResult = primaryResult ?? { ok: false, code: 'timeout' };
+        if (primary.ok) {
+          finish({
+            ok: true,
+            reply: primary.reply,
+            proposal: primary.proposal,
+            model: 'primary',
+            fallbackTried: fallbackStarted,
+          });
+          return;
+        }
+        if (!fallbackStarted) {
+          finish({ ok: false, code: primary.code, fallbackTried: false });
+          return;
+        }
+        const fallback: AttemptResult = fallbackResult ?? { ok: false, code: 'timeout' };
+        if (fallback.ok) {
+          finish({
+            ok: true,
+            reply: fallback.reply,
+            proposal: fallback.proposal,
+            model: 'fallback',
+            fallbackTried: true,
+          });
+          return;
+        }
+        // A leg that never settled counts as timeout. Quota already in hand still wins.
+        finish(combineFailures(primary, fallback));
       }
 
       function startFallback() {
@@ -411,6 +462,7 @@ export async function runRecipeChat(input: RecipeChatInput): Promise<RecipeChatR
         const left = remainingMs();
         if (left < minFallbackRemainingMs) return;
         fallbackStarted = true;
+        clearHedge();
         const fallbackPromise = attemptChat({
           kind: 'fallback',
           fetchImpl: input.fetchImpl,
@@ -459,9 +511,17 @@ export async function runRecipeChat(input: RecipeChatInput): Promise<RecipeChatR
         startFallback();
       }, fallbackAfterMs);
       hedgeTimer.unref?.();
+
+      const deadlineDelay = Math.max(0, startedAt + deadlineMs - Date.now());
+      deadlineTimer = setTimeout(() => {
+        deadlineTimer = undefined;
+        onOverallDeadline();
+      }, deadlineDelay);
+      deadlineTimer.unref?.();
     });
   } finally {
     clearHedge();
+    clearDeadline();
     if (!settled) {
       primaryCancel.abort();
       fallbackCancel.abort();
