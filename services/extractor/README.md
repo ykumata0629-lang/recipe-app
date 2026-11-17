@@ -73,10 +73,11 @@ EXTRACTOR_ENABLED=1 EXTRACTOR_TOKEN_SHA256_LIST=<64桁のhex> YOUTUBE_API_KEY=..
 
 - 本文は `{ "geminiConsent": true, "recipe": {...}, "messages": [{ "role": "user" | "assistant", "text": "..." }] }` です。`geminiConsent` が真偽値の `true` でないときは Gemini を呼ばず **403** `consent_required` です。
 - `recipe` はタイトル・説明・人数（不明なら null）・調理時間・材料・手順だけです。メモ・タグ・画像・出典 URL は受け取りません。形と上限は `src/shared/chat/recipeChat.ts`（材料 60、手順 40、会話 20 件など）で、超えると **400** `invalid_recipe` / `invalid_messages` です。この経路だけ本文の上限を 256 KiB にしています。
-- Gemini Interactions を **同期・`store: false`** で1回呼びます（`background` なし）。Google 側に interaction を残しません。会話はアプリが毎回すべて送り、サーバーは何も保存しません。
-- 構造化出力（`response_format` の JSON schema）で `{ reply, recipe | null }` を受け、サーバーで同じ上限で検査してから `{ "ok": true, "reply": "...", "proposal": {...} | null }` を返します。形の崩れた提案は捨て、返事だけ返します。
-- ログは `event`・`status`・エラーコード・会話の件数・提案の有無・所要時間だけです。レシピ、会話、返事は出しません。
-- キーは動画解析と同じ `RECIPE_GEMINI_API_KEY` です。未設定なら **503** `gemini_not_configured` です。Gemini 側のタイムアウトは 30 秒です（`api/recipe-chat.ts` の `maxDuration` 35 秒以内。思考レベルは `low`）。
+- Gemini Interactions を **同期・`store: false`** で呼びます（`background` なし）。Google 側に interaction を残しません。会話はアプリが毎回すべて送り、サーバーは何も保存しません。
+- 主系は `gemini-4-hydrogen`（`thinking_level: low`。`minimal` は API が 400 を返すので使いません）。Hydrogen は Google 側の待ち行列で 30 秒を超えることがあり、インストール済みアプリの打ち切りは 35 秒（APK 固定）です。30 秒は Gemini を呼び始めた時点（リクエスト本文を読み終えたあと）から測り、その期限内に応答します。主系が 12 秒以内に妥当な返事を返さない（またはそれより前に失敗する）ときは、`gemini-3.5-flash-lite`（`generation_config` なし、同じ `store:false` / schema / 入力）を並行で打ち、先に妥当な返事を返した方を採用して他方を中止します。全体期限は Gemini 開始から 30 秒のままです（`CHAT_GEMINI_TIMEOUT_MS`。フォールバックは残時間だけ。残が約 1 秒未満なら打ちません。`api/recipe-chat.ts` の `maxDuration` 35 秒以内。`vercel.json` は変えません）。
+- 構造化出力（`response_format` の JSON schema）で `{ reply, recipe | null }` を受け、サーバーで同じ上限で検査してから `{ "ok": true, "reply": "...", "proposal": {...} | null }` を返します。形の崩れた提案は捨て、返事だけ返します。HTTP の成功・失敗の形は従来どおりです。
+- ログは `event`・`status`・エラーコード・会話の件数・提案の有無・所要時間・成功時の `model`（`primary` / `fallback`）・フォールバックを始めたか（`fallback`）だけです。レシピ、会話、返事、キーは出しません。
+- キーは動画解析と同じ `RECIPE_GEMINI_API_KEY` です。未設定なら **503** `gemini_not_configured` です。
 
 ## レート制限
 

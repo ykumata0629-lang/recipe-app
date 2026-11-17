@@ -110,19 +110,31 @@ async function readStreamLimited(
 
 /**
  * Read at most maxBytes of the body. A stream body is read chunk by chunk and
- * cancelled as soon as the limit is passed. The fetchWithTimeout deadline
- * stays active until the read ends.
+ * cancelled as soon as the limit is passed, through the reader. The
+ * fetchWithTimeout deadline stays active until the read ends. `cancel`, when
+ * passed, is raced with that deadline; an already-aborted cancel returns
+ * timeout without reading. Callers that omit it keep the deadline-only behavior.
  */
-export async function readBodyLimited(res: BodySource, maxBytes: number): Promise<BodyLimitedResult> {
+export async function readBodyLimited(
+  res: BodySource,
+  maxBytes: number,
+  cancel?: AbortSignal,
+): Promise<BodyLimitedResult> {
   const pending = bodyDeadlines.get(res);
-  const aborted = abortPromise(pending?.signal);
+  const deadline = pending?.signal;
+  const signal = deadline && cancel ? AbortSignal.any([deadline, cancel]) : (cancel ?? deadline);
+  const aborted = abortPromise(signal);
   try {
+    if (cancel?.aborted) {
+      if (res.body) void res.body.cancel().catch(() => undefined);
+      return { ok: false, code: 'timeout' };
+    }
     const advertised = Number(res.headers.get('content-length') ?? '');
     if (Number.isFinite(advertised) && advertised > maxBytes) {
       if (res.body) void res.body.cancel().catch(() => undefined);
       return { ok: false, code: 'too_large' };
     }
-    if (pending?.signal.aborted) return { ok: false, code: 'timeout' };
+    if (signal?.aborted) return { ok: false, code: 'timeout' };
     if (res.body) return await readStreamLimited(res.body, maxBytes, aborted.promise);
     let text: string;
     try {
