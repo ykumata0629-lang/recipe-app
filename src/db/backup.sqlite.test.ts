@@ -1,7 +1,7 @@
 /**
  * @jest-environment node
  */
-import type { GeminiVideoApiColumns } from '@/src/shared/youtube/geminiProvenance';
+import type { GeminiImageApiColumns, GeminiVideoApiColumns } from '@/src/shared/youtube/geminiProvenance';
 import { buildYoutubeProvenance, provenanceToApiColumns } from '@/src/shared/youtube/provenance';
 import {
   BACKUP_LIMITS,
@@ -456,6 +456,48 @@ describe('recipe backup round-trip', () => {
     expect(text).toContain('雑誌グラタン');
     expect(text).toContain('大さじ1〜2');
     expect(text).not.toContain('gemini-image-model');
+    expect(text).not.toContain('"api_source"');
+    expect(text).not.toContain('gemini_image');
+  });
+
+  it('exports a created gemini_image recipe as user content without API columns', async () => {
+    const api: GeminiImageApiColumns = {
+      api_source: 'gemini_image',
+      api_video_id: 'imgBatch001',
+      api_model_id: 'magazine-reader-model',
+      api_fetched_at: '2026-01-01T00:00:00.000Z',
+      api_expires_at: null,
+    };
+    const id = await createRecipe({
+      title: '雑誌ハンバーグ',
+      description: '見開き',
+      servings: 2,
+      servings_unknown: true,
+      source_url: null,
+      image_uri: null,
+      notes: '写真メモ',
+      ingredients: [{ name: '合挽き肉', quantity: null, unit: null, note: '200g' }],
+      steps: [{ text: '焼く' }],
+      tags: ['雑誌'],
+      api,
+    });
+    const reopened = await getRecipe(id);
+    expect(reopened?.api_source).toBe('gemini_image');
+    expect(reopened?.api_channel_title).toBe('magazine-reader-model');
+    expect(reopened?.api_expires_at).toBeNull();
+    expect(reopened?.image_uri).toBeNull();
+    const file = await exportBackup(NOW);
+    const exported = file.recipes.find((recipe) => recipe.id === id);
+    expect(exported?.needsRefetch).toBe(false);
+    expect(exported?.title).toBe('雑誌ハンバーグ');
+    expect(exported?.description).toBe('見開き');
+    expect(exported?.ingredients.map((item) => item.note)).toEqual(['200g']);
+    expect(exported?.steps.map((step) => step.text)).toEqual(['焼く']);
+    const text = serializeBackup(file);
+    expect(text).toContain('雑誌ハンバーグ');
+    expect(text).toContain('200g');
+    expect(text).not.toContain('magazine-reader-model');
+    expect(text).not.toContain('imgBatch001');
     expect(text).not.toContain('"api_source"');
     expect(text).not.toContain('gemini_image');
   });

@@ -42,6 +42,14 @@
           "backgroundColor": "#ffffff"
         }
       ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "レシピの写真を選ぶために写真へのアクセスを使います",
+          "cameraPermission": false,
+          "microphonePermission": false
+        }
+      ],
       "expo-sqlite",
       "expo-secure-store",
       "expo-sharing",

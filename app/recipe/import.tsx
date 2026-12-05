@@ -14,16 +14,20 @@ import {
 import { GeminiConsentModal } from '@/components/GeminiConsentModal';
 import { YoutubeConsentModal } from '@/components/YoutubeConsentModal';
 import {
+  clearGeminiImageConsent,
   clearYoutubeConsent,
   consentChoiceAfter,
   getExtractorToken,
+  getGeminiImageConsent,
   getRecipe,
   getYoutubeConsent,
   setExtractorToken,
   setYoutubeConsent,
+  type GeminiImageConsent,
   type YoutubeConsent,
 } from '@/src/db';
 import { requestExtraction } from '@/src/lib/extractorClient';
+import { revokeImageAnalysisConsent } from '@/src/lib/imageAnalyzeRun';
 import { putImportSession } from '@/src/lib/importDraftStore';
 import {
   ExtractorTokenSaveError,
@@ -95,6 +99,7 @@ export default function ImportScreen() {
   const [pendingUrl, setPendingUrl] = useState<string | null>(null);
   const [consentPurpose, setConsentPurpose] = useState<'extract' | 'analyze'>('extract');
   const [storedConsent, setStoredConsent] = useState<YoutubeConsent | null>(null);
+  const [imageConsent, setImageConsent] = useState<GeminiImageConsent | null>(null);
   const [heldDraft, setHeldDraft] = useState<ExtractedDraft | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
   const [analyzeSession, setAnalyzeSession] = useState<VideoAnalyzeSession | null>(null);
@@ -140,6 +145,9 @@ export default function ImportScreen() {
     });
     void getYoutubeConsent().then((value) => {
       if (!cancelled) setStoredConsent(value);
+    });
+    void getGeminiImageConsent().then((value) => {
+      if (!cancelled) setImageConsent(value);
     });
     return () => {
       cancelled = true;
@@ -518,12 +526,31 @@ export default function ImportScreen() {
           </Text>
         )}
 
+        {imageConsent === 'granted' ? (
+          <Pressable
+            onPress={() => {
+              revokeImageAnalysisConsent();
+              void clearGeminiImageConsent().then(() => setImageConsent(null));
+            }}
+          >
+            <Text style={styles.hint}>写真の解析の同意を取り消す（次回、もう一度確認します）</Text>
+          </Pressable>
+        ) : null}
+
         <Pressable
           style={[styles.primary, busy && styles.disabled]}
           disabled={busy}
           onPress={() => void run(url)}
         >
           <Text style={styles.primaryText}>{busy ? '取得中…' : 'このURLを取り込む'}</Text>
+        </Pressable>
+
+        <Pressable
+          style={[styles.secondary, busy && styles.disabled]}
+          disabled={busy}
+          onPress={() => router.push('/recipe/image-import')}
+        >
+          <Text style={styles.secondaryText}>写真から取り込む</Text>
         </Pressable>
 
         {offerAnalysis || canResume || analysisRunning || progress ? (

@@ -30,6 +30,11 @@ describe('parseEditRouteParams', () => {
       kind: 'chat_draft',
       chatDraftId: 'c1',
     });
+    expect(parseEditRouteParams({ imageDraftId: 'p1' })).toEqual({
+      ok: true,
+      kind: 'image_draft',
+      imageDraftId: 'p1',
+    });
     expect(parseEditRouteParams({ id: 'recipe-1', chatDraftId: 'c1' })).toEqual({
       ok: false,
       reason: 'ambiguous_params',

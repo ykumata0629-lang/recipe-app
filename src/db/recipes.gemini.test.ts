@@ -3,7 +3,7 @@
  */
 import { buildYoutubeProvenance, provenanceToApiColumns } from '@/src/shared/youtube/provenance';
 import { EXPIRED_YOUTUBE_TITLE } from '@/src/shared/youtube/constants';
-import type { GeminiVideoApiColumns } from '@/src/shared/youtube/geminiProvenance';
+import type { GeminiImageApiColumns, GeminiVideoApiColumns } from '@/src/shared/youtube/geminiProvenance';
 
 import { getDb } from './client';
 import {
@@ -97,6 +97,17 @@ async function migrate(db: Adapter): Promise<void> {
       await db.execAsync(`PRAGMA user_version = ${migration.version}`);
     });
   }
+}
+
+function imageApi(overrides: Partial<GeminiImageApiColumns> = {}): GeminiImageApiColumns {
+  return {
+    api_source: 'gemini_image',
+    api_video_id: 'imgBatch001',
+    api_model_id: 'magazine-model-id',
+    api_fetched_at: '2026-01-01T00:00:00.000Z',
+    api_expires_at: null,
+    ...overrides,
+  };
 }
 
 function geminiApi(overrides: Partial<GeminiVideoApiColumns> = {}): GeminiVideoApiColumns {
@@ -201,7 +212,7 @@ describe('sqlite gemini_video recipes', () => {
     const youtubeId = await createRecipe(baseInput({ title: 'YT', api: youtube }));
     await expect(
       updateRecipe(youtubeId, baseInput({ title: 'switched', api: geminiApi() })),
-    ).rejects.toThrow(/切り替えできません/);
+    ).rejects.toThrow(/写真取り込み/);
     const youtubeRow = await getRecipe(youtubeId);
     expect(youtubeRow?.title).toBe('YT');
     expect(youtubeRow?.api_source).toBe('youtube');
@@ -210,7 +221,7 @@ describe('sqlite gemini_video recipes', () => {
     const geminiId = await createRecipe(baseInput({ title: 'Gem', api: geminiApi() }));
     await expect(
       updateRecipe(geminiId, baseInput({ title: 'switched', api: youtube })),
-    ).rejects.toThrow(/切り替えできません/);
+    ).rejects.toThrow(/写真取り込み/);
     const geminiRow = await getRecipe(geminiId);
     expect(geminiRow?.title).toBe('Gem');
     expect(geminiRow?.api_source).toBe('gemini_video');
@@ -407,5 +418,81 @@ describe('sqlite gemini_video recipes', () => {
     const still = await getRecipe('img-edit');
     expect(still?.title).toBe('新しいタイトル');
     expect(still?.api_source).toBe('gemini_image');
+  });
+
+  it('creates, reopens, updates, and does not purge a valid gemini_image recipe', async () => {
+    await migrate(adapter);
+    const id = await createRecipe(
+      baseInput({
+        title: '雑誌スープ',
+        source_url: null,
+        image_uri: null,
+        image_origin: 'user',
+        api: imageApi(),
+        ingredients: [{ name: '塩', quantity: null, unit: null, note: '少々' }],
+      }),
+    );
+    const created = await getRecipe(id);
+    expect(created?.api_source).toBe('gemini_image');
+    expect(created?.api_video_id).toBe('imgBatch001');
+    expect(created?.api_channel_title).toBe('magazine-model-id');
+    expect(created?.api_fetched_at).toBe('2026-01-01T00:00:00.000Z');
+    expect(created?.api_expires_at).toBeNull();
+    expect(created?.image_uri).toBeNull();
+    expect(created?.image_origin).toBeNull();
+    expect(created?.source_url).toBeNull();
+    expect(created?.ingredients.map((item) => item.name)).toEqual(['塩']);
+
+    await updateRecipe(
+      id,
+      baseInput({
+        title: '雑誌スープ改',
+        source_url: null,
+        api: imageApi({
+          api_model_id: 'magazine-model-b',
+          api_fetched_at: '2026-02-01T00:00:00.000Z',
+        }),
+        ingredients: [{ name: '胡椒', quantity: null, unit: null, note: null }],
+      }),
+    );
+    const updated = await getRecipe(id);
+    expect(updated?.title).toBe('雑誌スープ改');
+    expect(updated?.api_source).toBe('gemini_image');
+    expect(updated?.api_video_id).toBe('imgBatch001');
+    expect(updated?.api_channel_title).toBe('magazine-model-b');
+    expect(updated?.api_fetched_at).toBe('2026-02-01T00:00:00.000Z');
+    expect(updated?.ingredients.map((item) => item.name)).toEqual(['胡椒']);
+
+    const cleared = await purgeExpiredYoutubeData(new Date('2030-01-01T00:00:00.000Z'));
+    expect(cleared).toBe(0);
+    const after = await getRecipe(id);
+    expect(after?.api_source).toBe('gemini_image');
+    expect(after?.title).toBe('雑誌スープ改');
+    expect(after?.notes).toBe('keep me');
+  });
+
+  it('rejects switching gemini_image and youtube', async () => {
+    await migrate(adapter);
+    const youtube = provenanceToApiColumns(
+      buildYoutubeProvenance({
+        videoId: 'dQw4w9WgXcQ',
+        channelTitle: 'Channel',
+        fetchedAt: new Date().toISOString(),
+      }),
+    );
+    const imageId = await createRecipe(baseInput({ title: '雑誌', source_url: null, api: imageApi() }));
+    await expect(updateRecipe(imageId, baseInput({ title: '切替', api: youtube }))).rejects.toThrow(
+      /写真取り込み/
+    );
+    const imageRow = await getRecipe(imageId);
+    expect(imageRow?.title).toBe('雑誌');
+    expect(imageRow?.api_source).toBe('gemini_image');
+
+    const youtubeId = await createRecipe(baseInput({ title: 'YT', api: youtube }));
+    await expect(updateRecipe(youtubeId, baseInput({ title: '切替', api: imageApi() }))).rejects.toThrow(
+      /写真取り込み/
+    );
+    const youtubeRow = await getRecipe(youtubeId);
+    expect(youtubeRow?.api_source).toBe('youtube');
   });
 });

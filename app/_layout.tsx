@@ -46,6 +46,14 @@ export default function RootLayout() {
           name="recipe/video-review"
           options={{ title: '動画の確認', presentation: 'modal' }}
         />
+        <Stack.Screen
+          name="recipe/image-import"
+          options={{ title: '写真から取り込む', presentation: 'modal' }}
+        />
+        <Stack.Screen
+          name="recipe/image-review"
+          options={{ title: '写真の確認', presentation: 'modal' }}
+        />
         <Stack.Screen name="+not-found" />
         {/* Dev-only synthetic review screen: unreachable (even by deep link) in release builds. */}
         <Stack.Protected guard={__DEV__}>
