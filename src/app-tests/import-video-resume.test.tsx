@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { Alert } from 'react-native';
 
-import { getExtractorToken } from '@/src/db';
+import { clearGeminiImageConsent, getExtractorToken, getGeminiImageConsent, getYoutubeConsent } from '@/src/db';
 import { secureSet } from '@/src/lib/secureStore';
 import { requestVideoStart, requestVideoStatus } from '@/src/lib/videoAnalyzeClient';
 import { resetRequestBudgetForTests } from '@/src/lib/videoAnalyzeFlow';
@@ -28,12 +28,15 @@ jest.mock('expo-router', () => ({
 }));
 
 jest.mock('@/src/db', () => ({
+  clearGeminiImageConsent: jest.fn(async () => undefined),
   clearYoutubeConsent: jest.fn(async () => undefined),
   consentChoiceAfter: jest.fn(),
   getExtractorToken: jest.fn(async () => 'device-token'),
+  getGeminiImageConsent: jest.fn(async () => null),
   getRecipe: jest.fn(async () => null),
   getYoutubeConsent: jest.fn(async () => null),
   setExtractorToken: jest.fn(async () => undefined),
+  setGeminiImageConsent: jest.fn(async () => undefined),
   setYoutubeConsent: jest.fn(async () => undefined),
 }));
 
@@ -456,5 +459,19 @@ describe('import video resume', () => {
     await render(<ImportScreen />);
     expect(await screen.findByText(VIDEO_ANALYZE_PERSIST_NOTICE)).toBeTruthy();
     expect(await screen.findByText('中断した解析を続ける')).toBeTruthy();
+  });
+
+  it('revokes photo consent from the same screen as the YouTube consent', async () => {
+    jest.mocked(getGeminiImageConsent).mockResolvedValue('granted');
+    jest.mocked(getYoutubeConsent).mockResolvedValue('granted');
+    try {
+      await render(<ImportScreen />);
+      expect(await screen.findByText(/写真の解析の同意を取り消す/)).toBeTruthy();
+      await fireEvent.press(screen.getByText(/写真の解析の同意を取り消す/));
+      expect(clearGeminiImageConsent).toHaveBeenCalled();
+    } finally {
+      jest.mocked(getGeminiImageConsent).mockResolvedValue(null);
+      jest.mocked(getYoutubeConsent).mockResolvedValue(null);
+    }
   });
 });

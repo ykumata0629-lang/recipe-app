@@ -13,15 +13,18 @@ export {
   getExtractorToken,
   getListViewMode,
   getSetting,
+  clearGeminiImageConsent,
   clearYoutubeConsent,
+  getGeminiImageConsent,
   getYoutubeConsent,
   setExtractorToken,
+  setGeminiImageConsent,
   setListViewMode,
   setSetting,
   setYoutubeConsent,
 } from './settings';
 export { consentChoiceAfter, shouldAskYoutubeConsent } from '@/src/shared/youtube/consent';
-export type { YoutubeConsent } from './settings';
+export type { GeminiImageConsent, YoutubeConsent } from './settings';
 export type {
   Ingredient,
   IngredientInput,

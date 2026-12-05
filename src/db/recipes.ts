@@ -8,8 +8,11 @@ import {
 import {
   fromColumns,
   isUserOwnedGeminiSource,
+  isValidGeminiImageApiColumns,
   isValidGeminiVideoApiColumns,
   toColumns,
+  toImageColumns,
+  type GeminiImageApiColumns,
 } from '@/src/shared/youtube/geminiProvenance';
 import {
   INVALID_PROVENANCE_MESSAGE,
@@ -32,7 +35,7 @@ import type {
   YoutubeApiColumns,
 } from './types';
 
-/** YouTube and Gemini video provenance cannot replace each other on update. */
+/** YouTube, Gemini video, and Gemini photo provenance cannot replace each other. */
 const API_SOURCE_SWITCH_MESSAGE = 'YouTube由来とGemini動画由来は切り替えできません';
 
 /**
@@ -47,7 +50,11 @@ type GeminiImageStoredColumns = {
   api_expires_at: string | null;
 };
 
-type StoredApiColumns = YoutubeApiColumns | GeminiVideoApiColumns | GeminiImageStoredColumns;
+type StoredApiColumns =
+  | YoutubeApiColumns
+  | GeminiVideoApiColumns
+  | GeminiImageApiColumns
+  | GeminiImageStoredColumns;
 
 type PersistColumns = {
   api_source: string;
@@ -122,11 +129,12 @@ function originForWrite(
   return 'api';
 }
 
-/** YouTube columns as-is. Gemini model id is written into api_channel_title. gemini_image is copied unchanged. */
+/** YouTube columns as-is. Gemini model id is written into api_channel_title. */
 function columnsForPersist(api: StoredApiColumns | null): PersistColumns | null {
   if (api == null) return null;
   if (api.api_source === 'gemini_video') return toColumns(api);
   if (api.api_source === 'gemini_image') {
+    if ('api_model_id' in api) return toImageColumns(api);
     return {
       api_source: api.api_source,
       api_video_id: api.api_video_id,
@@ -139,15 +147,16 @@ function columnsForPersist(api: StoredApiColumns | null): PersistColumns | null 
 }
 
 /**
- * Accept valid YouTube provenance or valid Gemini video provenance.
+ * Accept valid YouTube, Gemini video, or Gemini photo provenance.
  * Null clears stored API columns. Anything else is rejected.
  * YouTube validation is unchanged: a Gemini object never satisfies it.
- * A client-supplied gemini_image payload is rejected. PR2 will enable it.
+ * An incomplete gemini_image object is still rejected.
  */
 function apiForWrite(api: RecipeInput['api'], now: Date): StoredApiColumns | null {
   if (api == null) return null;
   if (isValidYoutubeApiColumns(api, now)) return api;
   if (isValidGeminiVideoApiColumns(api, now)) return api;
+  if (isValidGeminiImageApiColumns(api, now)) return api;
   throw new Error(INVALID_PROVENANCE_MESSAGE);
 }
 
@@ -156,11 +165,10 @@ function rejectApiSourceSwitch(
   next: StoredApiColumns | null,
 ): void {
   if (next == null) return;
-  const fromYoutube = existingSource === 'youtube' && next.api_source === 'gemini_video';
-  const fromGemini = existingSource === 'gemini_video' && next.api_source === 'youtube';
-  if (fromYoutube || fromGemini) {
-    throw new Error(API_SOURCE_SWITCH_MESSAGE);
-  }
+  if (existingSource == null || existingSource === '' || existingSource === next.api_source) return;
+  const known =
+    existingSource === 'youtube' || existingSource === 'gemini_video' || existingSource === 'gemini_image';
+  if (known) throw new Error(API_SOURCE_SWITCH_MESSAGE);
 }
 
 async function readStoredApi(id: string): Promise<StoredApiColumns | null> {

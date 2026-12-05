@@ -55,6 +55,27 @@ export async function clearYoutubeConsent(): Promise<void> {
   await db.runAsync(`DELETE FROM settings WHERE key = ?`, [YOUTUBE_CONSENT_KEY]);
 }
 
+/** Photo analysis consent. Separate from the YouTube Data API choice. */
+const GEMINI_IMAGE_CONSENT_KEY = 'gemini_image_consent';
+
+export type GeminiImageConsent = YoutubeConsent;
+
+export async function getGeminiImageConsent(): Promise<GeminiImageConsent | null> {
+  const value = await getSetting(GEMINI_IMAGE_CONSENT_KEY);
+  if (value === 'granted' || value === 'declined') return value;
+  return null;
+}
+
+export async function setGeminiImageConsent(value: GeminiImageConsent): Promise<void> {
+  await setSetting(GEMINI_IMAGE_CONSENT_KEY, value);
+}
+
+/** Forget a grant so the next photo analysis asks again. */
+export async function clearGeminiImageConsent(): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(`DELETE FROM settings WHERE key = ?`, [GEMINI_IMAGE_CONSENT_KEY]);
+}
+
 /**
  * Legacy SQLite key. Read only to migrate an existing install into SecureStore.
  * New writes do not keep the token here.

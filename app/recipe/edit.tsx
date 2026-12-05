@@ -24,6 +24,12 @@ import { originAfterEdit } from '@/src/lib/fieldOrigin';
 import { clearImportSession, readImportSession } from '@/src/lib/importDraftStore';
 import { clearChatDraft, readChatDraft } from '@/src/lib/recipeChat/draftStore';
 import {
+  clearConfirmedImageDraft,
+  readConfirmedImageDraft,
+} from '@/src/lib/imageDraft/confirmedDraftStore';
+import { assertImageDraftSaveAllowed, type ImageDraftSaveSession } from '@/src/lib/imageDraft/saveGuard';
+import { toImageRecipeInput } from '@/src/lib/imageDraft/toRecipeInput';
+import {
   clearConfirmedVideoDraft,
   readConfirmedVideoDraft,
   type ConfirmedVideoDraftLabel,
@@ -91,6 +97,8 @@ function toStepRows(items: { text: string }[]): StepRow[] {
 const IMPORT_MISS = '取り込み用の下書きが見つかりません。もう一度URLから取り込んでください。';
 const VIDEO_SAVE_MISSING = '動画下書きの確認情報がないため保存できません。';
 const VIDEO_SAVE_STALE = '出典の期限が切れているか不明なため保存できません。';
+const IMAGE_MISS = '写真の下書きが見つかりません。もう一度写真を選んでください。';
+const IMAGE_SAVE_MISSING = '写真の下書きが見つからないため保存できません。';
 const ROUTE_AMBIGUOUS = 'レシピの指定が複数あるため開けません。';
 const ROUTE_MALFORMED = 'レシピの指定が不正なため開けません。';
 const CHAT_MISS = 'AIの提案が見つかりません。もう一度AIとの相談から反映してください。';
@@ -114,6 +122,7 @@ export default function RecipeEditScreen() {
     id?: string;
     draftId?: string;
     videoDraftId?: string;
+    imageDraftId?: string;
     chatDraftId?: string;
   }>();
   const parsedRoute = parseEditRouteParams(params);
@@ -129,6 +138,7 @@ export default function RecipeEditScreen() {
         : undefined;
   const draftId = parsedRoute.ok && parsedRoute.kind === 'youtube_import' ? parsedRoute.draftId : undefined;
   const videoDraftId = parsedRoute.ok && parsedRoute.kind === 'video_draft' ? parsedRoute.videoDraftId : undefined;
+  const imageDraftId = parsedRoute.ok && parsedRoute.kind === 'image_draft' ? parsedRoute.imageDraftId : undefined;
   const isEdit = Boolean(id);
   const router = useRouter();
   const navigation = useNavigation();
@@ -152,6 +162,7 @@ export default function RecipeEditScreen() {
   const [loaded, setLoaded] = useState(false);
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [videoGuard, setVideoGuard] = useState<VideoEditGuard | null>(null);
+  const [imageGuard, setImageGuard] = useState<ImageDraftSaveSession | null>(null);
   const saveLock = useRef(false);
   const keyboardOffset = useKeyboardOffset();
 
@@ -203,6 +214,16 @@ export default function RecipeEditScreen() {
     });
   }, [navigation, videoDraftId]);
 
+  useEffect(() => {
+    if (!imageDraftId) return;
+    const nav = navigation as unknown as {
+      addListener: (type: 'beforeRemove', callback: () => void) => () => void;
+    };
+    return nav.addListener('beforeRemove', () => {
+      clearConfirmedImageDraft(imageDraftId);
+    });
+  }, [navigation, imageDraftId]);
+
   const applyMerged = useCallback((merged: RefreshMerged) => {
     setTitle(merged.title);
     setDescription(merged.description ?? '');
@@ -236,6 +257,32 @@ export default function RecipeEditScreen() {
           goBackOrHome(router);
           return;
         }
+      }
+
+      if (imageDraftId) {
+        const image = readConfirmedImageDraft(imageDraftId);
+        if (image) {
+          setImageGuard({ batchId: image.batchId, modelId: image.modelId });
+          setTitle(image.title);
+          setDescription('');
+          setServingsUnknown(image.servings == null);
+          setServings(image.servings == null ? '' : String(image.servings));
+          setServingsOrigin(null);
+          setSourceUrl('');
+          setNotes(image.uncertain.join('\n'));
+          setImageUri(null);
+          setImageOrigin(null);
+          setIngredients(toIngRows(image.ingredients));
+          setSteps(toStepRows(image.steps));
+          setApi(null);
+          setImportNotice(null);
+        } else {
+          setImageGuard(null);
+          setApi(null);
+          setImportNotice(IMAGE_MISS);
+        }
+        if (!cancelled) setLoaded(true);
+        return;
       }
 
       if (videoDraftId) {
@@ -380,7 +427,7 @@ export default function RecipeEditScreen() {
     return () => {
       cancelled = true;
     };
-  }, [routeError, id, draftId, videoDraftId, chatDraftId, chatDraft, router, applyMerged]);
+  }, [routeError, id, draftId, videoDraftId, imageDraftId, chatDraftId, chatDraft, router, applyMerged]);
 
   const updateIng = (key: string, patch: Partial<IngRow>) => {
     setIngredients((rows) => rows.map((row) => (row.key === key ? { ...row, ...patch } : row)));
@@ -393,7 +440,15 @@ export default function RecipeEditScreen() {
       return;
     }
     let geminiPersist = false;
-    if (parsedRoute.kind === 'video_draft') {
+    let imagePersist = false;
+    if (parsedRoute.kind === 'image_draft') {
+      const decision = assertImageDraftSaveAllowed({ requested: true, session: imageGuard });
+      if (!decision.ok) {
+        Alert.alert('保存できません', IMAGE_SAVE_MISSING);
+        return;
+      }
+      imagePersist = decision.persist === 'gemini_image';
+    } else if (parsedRoute.kind === 'video_draft') {
       const decision = assertVideoDraftSaveAllowed({ requested: true, session: videoGuard }, Date.now());
       if (!decision.ok) {
         const message =
@@ -487,8 +542,24 @@ export default function RecipeEditScreen() {
       steps: stepsToSave,
       tags: tagsToSave,
     };
-    const payload =
-      geminiPersist && videoGuard?.videoId && videoGuard.fetchedAt
+    const payload = imagePersist
+      ? toImageRecipeInput({
+          batchId: imageGuard?.batchId ?? '',
+          modelId: imageGuard?.modelId ?? null,
+          fetchedAt: new Date().toISOString(),
+          title: basePayload.title,
+          description: basePayload.description,
+          notes: basePayload.notes,
+          servings: basePayload.servings,
+          servings_unknown: basePayload.servings_unknown,
+          servings_origin: basePayload.servings_origin,
+          total_minutes: basePayload.total_minutes,
+          minutes_origin: basePayload.minutes_origin,
+          tags: basePayload.tags,
+          ingredients: parsedIngredients,
+          steps: stepsToSave,
+        })
+      : geminiPersist && videoGuard?.videoId && videoGuard.fetchedAt
         ? toRecipeInput(draftForGeminiSave(parsedIngredients, stepsToSave), {
             videoId: videoGuard.videoId,
             modelId: videoGuard.modelId,
