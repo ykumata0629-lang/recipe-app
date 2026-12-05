@@ -2,11 +2,18 @@
  * @jest-environment node
  */
 import { buildYoutubeProvenance, provenanceToApiColumns } from '@/src/shared/youtube/provenance';
-import { EXPIRED_YOUTUBE_TITLE } from '@/src/shared/youtube/constants';
+import { CLEARED_YOUTUBE_TITLE, EXPIRED_YOUTUBE_TITLE } from '@/src/shared/youtube/constants';
 import type { GeminiVideoApiColumns } from '@/src/shared/youtube/geminiProvenance';
 
 import { getDb } from './client';
-import { createRecipe, getRecipe, purgeExpiredYoutubeData, softDeleteRecipe, updateRecipe } from './recipes';
+import {
+  clearYoutubeDerivedData,
+  createRecipe,
+  getRecipe,
+  purgeExpiredYoutubeData,
+  softDeleteRecipe,
+  updateRecipe,
+} from './recipes';
 import { MIGRATIONS } from './schema';
 import type { RecipeInput } from './types';
 
@@ -241,5 +248,97 @@ describe('sqlite gemini_video recipes', () => {
     ).rejects.toThrow(/来歴/);
     const count = await adapter.getFirstAsync<{ n: number }>('SELECT COUNT(*) AS n FROM recipes');
     expect(count?.n).toBe(0);
+  });
+
+  it('rejects create of a gemini_image payload', async () => {
+    await migrate(adapter);
+    await expect(
+      createRecipe(baseInput({ api: { api_source: 'gemini_image' } as never })),
+    ).rejects.toThrow(/来歴/);
+  });
+
+  it('does not purge a gemini_image row with a null or past expiry and no youtube metadata', async () => {
+    await migrate(adapter);
+    const insert = `INSERT INTO recipes (
+        id, title, description, servings, servings_unknown, servings_origin,
+        source_url, notes, api_source, api_video_id, api_channel_title, api_fetched_at, api_expires_at,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    await adapter.runAsync(insert, [
+      'img-null',
+      '雑誌の肉じゃが',
+      '見開き',
+      2,
+      0,
+      'user',
+      null,
+      '切り抜きメモ',
+      'gemini_image',
+      null,
+      null,
+      null,
+      null,
+      '2026-01-01T00:00:00.000Z',
+      '2026-01-01T00:00:00.000Z',
+    ]);
+    await adapter.runAsync(insert, [
+      'img-past',
+      '雑誌のカレー',
+      null,
+      4,
+      0,
+      'user',
+      null,
+      '過去の期限',
+      'gemini_image',
+      null,
+      null,
+      null,
+      '2020-01-01T00:00:00.000Z',
+      '2026-01-01T00:00:00.000Z',
+      '2026-01-01T00:00:00.000Z',
+    ]);
+    await adapter.runAsync(
+      `INSERT INTO ingredients (id, recipe_id, position, name, quantity, unit, note) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ['img-ing', 'img-null', 0, '牛肉', null, null, '大さじ1'],
+    );
+    const cleared = await purgeExpiredYoutubeData(new Date('2030-01-01T00:00:00.000Z'));
+    expect(cleared).toBe(0);
+    const kept = await getRecipe('img-null');
+    expect(kept?.title).toBe('雑誌の肉じゃが');
+    expect(kept?.api_source).toBe('gemini_image');
+    expect(kept?.ingredients.map((item) => item.name)).toEqual(['牛肉']);
+    expect(kept?.notes).toBe('切り抜きメモ');
+    const past = await getRecipe('img-past');
+    expect(past?.title).toBe('雑誌のカレー');
+    expect(past?.api_source).toBe('gemini_image');
+    expect(past?.api_expires_at).toBe('2020-01-01T00:00:00.000Z');
+  });
+
+  it('clears a gemini_image row when the user explicitly clears derived data', async () => {
+    await migrate(adapter);
+    await adapter.runAsync(
+      `INSERT INTO recipes (
+        id, title, servings, servings_unknown, notes, api_source, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['img-clear', '雑誌の肉じゃが', 2, 0, '残すメモ', 'gemini_image', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'],
+    );
+    await adapter.runAsync(
+      `INSERT INTO ingredients (id, recipe_id, position, name) VALUES (?, ?, ?, ?)`,
+      ['img-clear-ing', 'img-clear', 0, '牛肉'],
+    );
+    await clearYoutubeDerivedData('img-clear');
+    const row = await adapter.getFirstAsync<{ title: string; notes: string; api_source: string | null }>(
+      'SELECT title, notes, api_source FROM recipes WHERE id = ?',
+      ['img-clear'],
+    );
+    expect(row?.title).toBe(CLEARED_YOUTUBE_TITLE);
+    expect(row?.notes).toBe('残すメモ');
+    expect(row?.api_source).toBeNull();
+    const ingredients = await adapter.getFirstAsync<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM ingredients WHERE recipe_id = ?',
+      ['img-clear'],
+    );
+    expect(Number(ingredients?.n)).toBe(0);
   });
 });

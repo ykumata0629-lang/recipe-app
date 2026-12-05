@@ -1,8 +1,8 @@
 # レシピ取り込みサーバー
 
-アプリとは別のプロセスです。一般ページの schema.org Recipe（JSON-LD）と、YouTube 動画の **YouTube Data API v3** `videos.list`（`part=snippet`、長さが必要なときだけ `part=contentDetails`）を扱います。サーバー側の任意機能として、Gemini による動画区間の解析（`video-analyze`）があります。YouTube の HTML、oEmbed、字幕、音声は取りません。Gemini のキーが無いときは動画解析は動きません。
+アプリとは別のプロセスです。一般ページの schema.org Recipe（JSON-LD）と、YouTube 動画の **YouTube Data API v3** `videos.list`（`part=snippet`、長さが必要なときだけ `part=contentDetails`）を扱います。サーバー側の任意機能として、Gemini による動画区間の解析（`video-analyze`）と、雑誌・書籍ページの画像からのレシピ解析（`image-analyze`）があります。YouTube の HTML、oEmbed、字幕、音声は取りません。Gemini のキーが無いときは動画解析と画像解析は動きません。
 
-**このディレクトリはデプロイしていません。** この変更でもデプロイせず、Vercel の環境変数も設定しません。Vercel 用の入口は `api/extract.ts` と `api/video-analyze/plan.ts`、`start.ts`、`status.ts` です。プロジェクトは作っておらず、公開 URL はありません。すべての URL や YouTube が自動でレシピになるわけではありません。JSON-LD が無いページは `no_recipe` です。YouTube は API キーが無いと取得しません。
+**このディレクトリはデプロイしていません。** この変更でもデプロイせず、Vercel の環境変数も設定しません。Vercel 用の入口は `api/extract.ts`、`api/recipe-chat.ts`、`api/video-analyze/plan.ts`、`start.ts`、`status.ts`、および `api/image-analyze/start.ts`、`status.ts` です。プロジェクトは作っておらず、公開 URL はありません。すべての URL や YouTube が自動でレシピになるわけではありません。JSON-LD が無いページは `no_recipe` です。YouTube は API キーが無いと取得しません。
 
 ## 有効化（既定は停止）
 
@@ -27,7 +27,7 @@ YouTube のキー発行と配置は、このリポジトリの作業範囲外で
 
 呼び出しは固定の `https://www.googleapis.com/youtube/v3/videos` です。利用者の URL をホストに使いません。ログには API キー、リクエスト URL、クエリ、ボディ、トークンを出しません。
 
-動画解析のキーはサーバーの環境変数 `RECIPE_GEMINI_API_KEY` だけです。アプリのバンドルや `EXPO_PUBLIC_*` には置きません。未設定のとき `POST /video-analyze/start` と `GET /video-analyze/status` は **503** `gemini_not_configured`（メッセージは「動画解析が未設定です」）です。応答に環境変数名は入れません。
+動画解析のキーはサーバーの環境変数 `RECIPE_GEMINI_API_KEY` だけです。アプリのバンドルや `EXPO_PUBLIC_*` には置きません。未設定のとき `POST /video-analyze/start` と `GET /video-analyze/status`、および画像解析の start / status は **503** `gemini_not_configured`（メッセージは「動画解析が未設定です」）です。応答に環境変数名は入れません。
 
 ## 動画解析（任意・サーバーのみ）
 
@@ -43,6 +43,39 @@ handle はサーバーだけが戻せます。平文は `v1|トークンSHA-256|
 
 サーバーはジョブを保存しません。クライアントが持つのは handle だけです。Gemini の無料枠では、保存された interaction（stored interactions）は Google 側で約 1 日残ります。
 
+## 雑誌・書籍の画像解析（任意・サーバーのみ）
+
+経路は次の2つです。ローカルサーバーは `/image-analyze/...` と `/api/image-analyze/...` の両方を受けます。Vercel の関数は `api/image-analyze/start.ts` と `api/image-analyze/status.ts` で、どちらも `maxDuration` 30 秒です。
+
+- `POST /image-analyze/start` … 雑誌または書籍のレシピページの JPEG を 1〜4 枚受け、Gemini Interactions を `background: true` で1回作ります。認証、`EXTRACTOR_ENABLED`、トークンのハッシュ、10 分 30 回の一般制限は動画の start と同じです。本文は `{ "geminiConsent": true, "images": [{ "mimeType": "image/jpeg", "data": "<base64>" }] }` です。`fallbackOf` を付けると、同じ端末の primary handle に対する代替開始です。成功時は `{ "ok": true, "handle": "...", "model": "primary" | "fallback" }` です。
+- `GET /image-analyze/status?handle=` … 画像用の handle を検証してから interaction を1回 GET します。認証と 10 分 600 回の status 制限は動画の status と同じです。
+
+`geminiConsent` が真偽値の `true` でないときは Gemini を呼ばず **403** `consent_required` です。`images` は 1〜4 件です。`mimeType` は `image/jpeg` だけ、`data` は標準の base64（長さが 4 の倍数）です。復号後は 1〜1,500,000 バイト、合計 2,900,000 バイト以下、先頭が JPEG の `FF D8 FF` です。どれかに外れると **400** `invalid_images` です。未知のトップレベル項目は無視します。画像バイトは応答にもログにも出しません。
+
+この経路だけ本文の上限は 4,000,000 バイト、本文の読取は 20 秒です。超えると **413** `request_too_large` です。他の経路は 4KB と 5 秒のままです。キーが無いときは **503** `gemini_not_configured` で、メッセージは従来どおり「動画解析が未設定です」です。
+
+モデルの既定は主系 `gemini-4-hydrogen`、代替 `gemini-3.8-flash` です。`GEMINI_IMAGE_MODEL` と `GEMINI_IMAGE_FALLBACK_MODEL` は、前後の空白を除いた値が `/^[a-z0-9][a-z0-9.-]{0,63}$/` に合うときだけ使います。合わなければ既定です。代替が主系と同じ文字列のときは代替はありません。リクエストに `generation_config` と `resolution` は入れません。`store: false` も入れません。background には `store: true` が必須で、省略すると API の既定（true）になります。入力は画像パートのあとにプロンプトのテキストパートです。`response_format` は JSON schema です。キーは `x-goog-api-key` ヘッダだけで、URL には付けません。
+
+日次の開始上限は動画とは別のプロセス内メモリです。UTC の日ごとに、1トークン 6 回、全トークン合計 30 回です。画像の枚数に関係なく開始 1 回で 1 です。超えると **429** `rate_limited` です。interaction が作られなかった明確な失敗（`quota_exhausted` と `gemini_error`）だけ枠を返します。タイムアウトと、応答が壊れていて作られたか分からない開始は返しません。同じ画像列（トークンと各画像のハッシュ）は 10 分間同じ handle を返し、その間は Gemini を呼ばず枠も消費しません。同時に届いた同一の開始は、最初の1回の結果を待ちます。
+
+主系の作成が失敗したとき（429 や 503、タイムアウトを含む）は、画像がまだメモリにあるので直ちに代替で作ります。作成できたあとは、作成から 12 秒を上限に 2 秒間隔で GET します。ただし開始ハンドラ全体は、本文を読み終えて処理を始めてから 25 秒で打ち切り、代替を作るには残り約 4 秒以上必要です。早期の GET で失敗・未完了・キャンセル・`requires_action`（`errors` の `RESOURCE_EXHAUSTED` を含む）なら、主系を削除して代替を作り、代替の handle を返します。まだ `in_progress`、またはその窓で `completed` なら主系の handle を返します（早期の completed では削除しません）。早期の GET が通信に失敗したときも、interaction は存在するので主系の handle を返します。残り時間が足りない、または代替モデルが無いときは、死んだ主系の handle は返さず、対応するエラーを返します。この失敗では枠を返しません。
+
+`fallbackOf` は同じ端末の primary 用 handle だけを受けます。検証できないもの、期限切れ、fallback の handle、別の端末の handle は **400** `invalid_handle` です（期限切れでも 410 にはしません）。代替モデルが無ければ **409** `no_fallback` です。この判定は「1回だけ」の記録より前です。1つの primary handle につきプロセス内で1回だけで、2回目は **409** `fallback_used` です。日次枠は消費しません。代替の interaction を作り、主系の interaction は削除します。
+
+両方の作成が失敗したとき、両方がクォータ（402、429、`RESOURCE_EXHAUSTED`）なら **429** `quota_exhausted`、どちらかがタイムアウトなら **504** `timeout`、それ以外は **502** `gemini_error` です。
+
+handle は動画とは別の encrypt-then-MAC です。平文は `v1|トークンSHA-256|interactionId|role|modelId|imageCount|issuedAtMs` です。HKDF の info は `recipe-extractor/image-analyze-handle/v1`、salt は `recipe-extractor/image-analyze-handle/v1/salt` です。動画の handle はここでは検証できず **400** `invalid_handle` です。画像の handle を動画の status に渡すと、動画側の規則で **403** `invalid_handle` です。有効期限は 24 時間で、期限切れの status は **410** `expired_handle` です。
+
+status の `in_progress` は `{ "ok": true, "status": "in_progress", "fallbackAvailable": true | false }` です。`fallbackAvailable` は role が primary で、設定上の代替モデルが主系と異なり、発行から 60 秒以上たっているときだけ true です。role が fallback のときは常に false です。失敗のときは 60 秒を待たず、primary かつ代替があれば true です。`completed` は正規化した `recipes` と `model`（role）と `modelId` を返します。終端（完了、失敗、モデル出力が不正）では interaction を DELETE します。DELETE が失敗しても応答は変えません。応答に `deleted` は含めません。ログの `deleted` だけが成否です。モデル出力が無い、またはレシピの形でない completed は `{ "status": "failed", "errorCode": "gemini_failed" }` です。遠隔の `failed` で `error` または `errors[]` の code が `RESOURCE_EXHAUSTED` のときは `errorCode` が `quota_exhausted` です。GET が 404 のときは **410** `result_gone` です。未知の status は **502** `gemini_error` で、削除しません。通信の 5xx は **502**、タイムアウトは **504** です。
+
+正規化では、印刷された `amountText` を換算せず、空文字は null にします。`servings` は `servingsText` が整数 + `人分` または `人前` のときだけ数値にし、`2〜3人分` や `4個分` は null です。`imageIndex` は 0 以上かつ画像枚数未満の整数だけ残します。空のタイトルかつ材料も手順も無いレシピは落とします。落とさなければタイトルは空文字のまま残します。件数と文字数は上限で切り詰め、失敗にはしません。レシピが 0 件でも completed です。
+
+プロンプトは、雑誌・書籍のページが順不同であり得ること、画像番号と `imageIndex`、縦書きと段組みの読み順、同じ料理は1つのレシピにまとめること、分量は印刷のまま、人数表記、材料の小見出し、注記、手順の見出しと本文、記事・店・価格・広告・栄養成分・クレジットを除くこと、見えない内容を補わないこと、不安な箇所を `uncertain` に短い日本語で書くことを指定します。
+
+ログの event は `image_start` と `image_status` です。出すのは status、エラーコード、画像枚数、復号後の合計バイト、model role、fallback（開始では代替を始めたか、status では `fallbackAvailable`）、earlyFallback、完了時のレシピ件数、deleted、durationMs だけです。handle、トークン、キー、画像、モデルの本文は出しません。
+
+画像はディスクに書かず、リクエストを超えてキャッシュせず、ログにも出しません。このプロセスが覚えるのは日次の回数と、ハッシュと handle だけの冪等マップです。Google は background の interaction を、終端の status で DELETE するまで保持します（`store: true` が background に必須なためです）。アプリが最後まで poll しないときは、Google 側の保存期間（無料枠で約 1 日）に従います。完了後の status は **410** `result_gone` になるので、アプリは最初の completed 応答を保持します。アップロードに 20 秒近く使うと、Vercel の 30 秒に Gemini 側の 25 秒が収まらないことがあります。25 秒は本文を読み終えたあとから測ります。この変更はデプロイせず、環境変数も設定しません。
+
 無料枠の既定値は 1 日 10,000 ユニットです。`videos.list` は 1 回につき 1 ユニットです。キーは未設定なので、この枠は使っていません。
 
 ## 起動（ローカルだけ）
@@ -57,7 +90,7 @@ EXTRACTOR_ENABLED=1 EXTRACTOR_TOKEN_SHA256_LIST=<64桁のhex> YOUTUBE_API_KEY=..
 
 アプリ側の `EXPO_PUBLIC_EXTRACTOR_URL`（例: `http://192.168.1.10:8787`）は接続先であって秘密ではありません。
 
-- `POST /extract` … `Content-Type: application/json`、本文は 4KB まで。本文は `{ "url": "https://..." }`。YouTube Data API を使うときは、その URL 自体が動画 URL であり、かつ `youtubeConsent` が真偽値の `true` である必要があります（例: `{ "url": "https://www.youtube.com/watch?v=...", "youtubeConsent": true }`）。文字列の `"true"` は同意になりません。同意が無い動画 URL は API を呼ばず `youtube_consent_required` です。一般 URL の取得が YouTube へ転送されたときは API を呼ばず `{ "ok": false, "code": "redirected_to_youtube", "videoUrl": "https://www.youtube.com/watch?v=..." }` を返します。同意があっても、元の URL が動画 URL でなければ API は呼びません。アプリはそこで同意を取り、同意したときだけ動画 URL で送り直します。
+- `POST /extract` … `Content-Type: application/json`、本文は 4KB まで（画像解析の start だけ 4,000,000 バイト、読取 20 秒）。本文は `{ "url": "https://..." }`。YouTube Data API を使うときは、その URL 自体が動画 URL であり、かつ `youtubeConsent` が真偽値の `true` である必要があります（例: `{ "url": "https://www.youtube.com/watch?v=...", "youtubeConsent": true }`）。文字列の `"true"` は同意になりません。同意が無い動画 URL は API を呼ばず `youtube_consent_required` です。一般 URL の取得が YouTube へ転送されたときは API を呼ばず `{ "ok": false, "code": "redirected_to_youtube", "videoUrl": "https://www.youtube.com/watch?v=..." }` を返します。同意があっても、元の URL が動画 URL でなければ API は呼びません。アプリはそこで同意を取り、同意したときだけ動画 URL で送り直します。
 - それ以外のメソッドは 405、JSON 以外は 415、大きすぎる本文は 413、本文が 5 秒以内に届かないときは 408 `request_timeout`
 - 未知のパスは 404 `not_found`
 - `GET /health` … `{ "ok": true }` だけ。キーやトークンの有無は返しません
@@ -81,8 +114,8 @@ EXTRACTOR_ENABLED=1 EXTRACTOR_TOKEN_SHA256_LIST=<64桁のhex> YOUTUBE_API_KEY=..
 
 ## レート制限
 
-- `extract`、`plan`、`start` … 認証済みトークン（一致した SHA-256）ごとに 10 分 30 回
-- `status` … 同じくトークンごとに別枠で 10 分 600 回（8 秒ごとのポーリングを 8 区間同時に行っても足りる量）
+- `extract`、`plan`、動画の `start`、画像の `start` … 認証済みトークン（一致した SHA-256）ごとに 10 分 30 回。画像の日次 6 回 / 全体 30 回はこれとは別枠で、動画の日次枠とも別です
+- `status` … 動画も画像も、トークンごとに別枠で 10 分 600 回（8 秒ごとのポーリングを 8 区間同時に行っても足りる量）
 - `recipe-chat` … トークンごとに別枠で 10 分 40 回
 - 認証の失敗 … 接続元アドレスごとに 10 分 20 回。認証前なのでアドレスしか鍵が無い
 
@@ -124,11 +157,11 @@ JSON-LD の Recipe だけを採用します。接続前に `dns.lookup`（`all: 
 - Root Directory: `services/extractor`
 - Framework Preset: Other
 - Node.js Version: 22.x（`package.json` の `engines.node`。ローカルの確認は Node 24 でも可）
-- `vercel.json`: 動画系と extract は `maxDuration` 30 秒、`api/recipe-chat.ts` だけ 35 秒（Hobby 上限は 300 秒）
+- `vercel.json`: 動画系と extract と画像解析は `maxDuration` 30 秒、`api/recipe-chat.ts` だけ 35 秒（Hobby 上限は 300 秒）
 - Install Command: 空でよい（`dependencies` は空）
 - Build Command: 空でよい。共有コードは `shared-generated/` としてこのディレクトリの中に入れる
 - Include Files: 追加なし。`shared-generated` は Root Directory の内側にある
-- 関数: `api/extract.ts`、`api/recipe-chat.ts`、`api/video-analyze/plan.ts`、`api/video-analyze/start.ts`、`api/video-analyze/status.ts`（いずれも `export default function handler(req, res)`。型は `node:http`）
+- 関数: `api/extract.ts`、`api/recipe-chat.ts`、`api/video-analyze/plan.ts`、`api/video-analyze/start.ts`、`api/video-analyze/status.ts`、`api/image-analyze/start.ts`、`api/image-analyze/status.ts`（いずれも `export default function handler(req, res)`。型は `node:http`）
 
 Vercel の Root Directory を `services/extractor` にすると、親の `src/shared` はアップロードされません。抽出が使う純モジュールは `services/extractor/shared-generated/` にコピーします。モノレポで `src/shared` を直したあとは、デプロイ前に次を実行します。
 

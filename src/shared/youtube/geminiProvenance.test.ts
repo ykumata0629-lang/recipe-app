@@ -1,5 +1,6 @@
 import {
   fromColumns,
+  isUserOwnedGeminiSource,
   isValidGeminiVideoApiColumns,
   toColumns,
   type GeminiVideoApiColumns,
@@ -68,5 +69,17 @@ describe('gemini video provenance', () => {
       isValidGeminiVideoApiColumns(row({ api_fetched_at: tooFar.toISOString() }), now),
     ).toBe(false);
     expect(isValidGeminiVideoApiColumns(null, now)).toBe(false);
+  });
+});
+
+describe('isUserOwnedGeminiSource', () => {
+  it('keeps gemini_video and gemini_image and rejects other sources', () => {
+    expect(isUserOwnedGeminiSource('gemini_video')).toBe(true);
+    expect(isUserOwnedGeminiSource('gemini_image')).toBe(true);
+    expect(isUserOwnedGeminiSource('youtube')).toBe(false);
+    expect(isUserOwnedGeminiSource('other-api')).toBe(false);
+    expect(isUserOwnedGeminiSource(null)).toBe(false);
+    expect(isUserOwnedGeminiSource('')).toBe(false);
+    expect(isUserOwnedGeminiSource(undefined)).toBe(false);
   });
 });

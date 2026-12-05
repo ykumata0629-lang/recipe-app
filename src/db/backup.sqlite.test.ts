@@ -403,6 +403,63 @@ describe('recipe backup round-trip', () => {
     expect(text).not.toContain('"api_source"');
   });
 
+  it('exports a gemini_image row with a past or null expiry and no youtube metadata', async () => {
+    const insert = `INSERT INTO recipes (
+        id, title, description, servings, servings_unknown, notes,
+        api_source, api_video_id, api_channel_title, api_fetched_at, api_expires_at,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    await adapter.runAsync(insert, [
+      'mag-null',
+      '雑誌グラタン',
+      '見開きの説明',
+      2,
+      0,
+      'メモ',
+      'gemini_image',
+      null,
+      'gemini-image-model',
+      null,
+      null,
+      '2026-01-01T00:00:00.000Z',
+      '2026-01-01T00:00:00.000Z',
+    ]);
+    await adapter.runAsync(insert, [
+      'mag-past',
+      '雑誌シチュー',
+      null,
+      3,
+      0,
+      null,
+      'gemini_image',
+      null,
+      null,
+      null,
+      '2020-01-01T00:00:00.000Z',
+      '2026-01-01T00:00:00.000Z',
+      '2026-01-01T00:00:00.000Z',
+    ]);
+    await adapter.runAsync(
+      `INSERT INTO ingredients (id, recipe_id, position, name, note) VALUES (?, ?, ?, ?, ?)`,
+      ['mag-ing', 'mag-null', 0, '牛乳', '大さじ1〜2'],
+    );
+    const file = await exportBackup(NOW);
+    const exported = file.recipes.find((recipe) => recipe.id === 'mag-null');
+    const past = file.recipes.find((recipe) => recipe.id === 'mag-past');
+    expect(exported?.needsRefetch).toBe(false);
+    expect(exported?.title).toBe('雑誌グラタン');
+    expect(exported?.description).toBe('見開きの説明');
+    expect(exported?.ingredients.map((item) => item.name)).toEqual(['牛乳']);
+    expect(past?.needsRefetch).toBe(false);
+    expect(past?.title).toBe('雑誌シチュー');
+    const text = serializeBackup(file);
+    expect(text).toContain('雑誌グラタン');
+    expect(text).toContain('大さじ1〜2');
+    expect(text).not.toContain('gemini-image-model');
+    expect(text).not.toContain('"api_source"');
+    expect(text).not.toContain('gemini_image');
+  });
+
   it('sanitizes version 1 API rows inside restore and does not keep or extend expiry', async () => {
     const keeperId = await createRecipe({
       title: 'keep-me',

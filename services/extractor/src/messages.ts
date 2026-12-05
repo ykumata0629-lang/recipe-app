@@ -32,6 +32,10 @@ const MESSAGES: Record<string, string> = {
   gemini_error: '動画解析に失敗しました',
   invalid_recipe: 'レシピの内容が不正か、大きすぎます',
   invalid_messages: '会話の内容が不正か、長すぎます',
+  invalid_images: '画像の形式が不正です',
+  fallback_used: 'この解析の代替はすでに開始しています',
+  no_fallback: '代替のモデルがありません',
+  result_gone: '解析結果は削除済みです',
 };
 
 /** Static messages only — never interpolate URLs, response bodies, tokens, or the API key. */

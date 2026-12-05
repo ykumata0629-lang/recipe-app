@@ -7,14 +7,14 @@
  * stores a null image. YouTube Data API content is not exported. YouTube rows
  * become a manual recipe with needsRefetch, a placeholder title, the source URL,
  * user notes, tags, timestamps, and only servings, minutes, or image origin when
- * that origin is exactly 'user'. A gemini_video row is user-owned: export keeps
- * the title, description, ingredients, and steps, with needsRefetch false, and
- * does not add API columns to the version 2 file.
+ * that origin is exactly 'user'. A gemini_video or gemini_image row is user-owned:
+ * export keeps the title, description, ingredients, and steps, with needsRefetch
+ * false, and does not add API columns to the version 2 file.
  *
  * Format version 2 is what this app writes. Version 1 files are still accepted.
- * Any version 1 row with a non-empty api_source, including gemini_video, is
- * sanitized before insert. Legitimate gemini content arrives only as version 2
- * with needsRefetch false and no api_* keys.
+ * Any version 1 row with a non-empty api_source, including gemini_video and
+ * gemini_image, is sanitized before insert. Legitimate Gemini content arrives
+ * only as version 2 with needsRefetch false and no api_* keys.
  *
  * Ingredient `note` is the stored line (raw text when the amount was uncertain).
  * `raw_text` repeats that same string so the raw line is explicit in the file.
@@ -100,7 +100,7 @@ export type BackupRecipe = {
   tags: BackupTag[];
   /**
    * True when the row was YouTube API data and must be stored as a manual recipe.
-   * gemini_video exports set this false and keep the recipe body.
+   * gemini_video and gemini_image exports set this false and keep the recipe body.
    */
   needsRefetch: boolean;
 };
@@ -607,7 +607,7 @@ export function hasApiDerivedContent(recipe: {
   api_expires_at: string | null;
 }): boolean {
   // Version 1 sanitization: any non-empty api_source is API-derived, including
-  // gemini_video. A relabeled YouTube body must not pass through as user content.
+  // gemini_video and gemini_image. A relabeled YouTube body must not pass through as user content.
   return [
     recipe.api_source,
     recipe.api_video_id,

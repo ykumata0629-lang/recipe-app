@@ -444,7 +444,8 @@ describe('sticky API provenance across clear/retype and save/reopen (sqlite)', (
 
   it('clear, save, reopen, retype stays api (DB fail-closed even if client claims user)', async () => {
     await migrate(adapter);
-    const api = youtubeApi('2026-11-01T00:00:00.000Z');
+    const fetchedAt = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const api = youtubeApi(fetchedAt);
     const id = await createRecipe(apiInput(api));
     // save with servings cleared and minutes cleared
     await updateRecipe(
@@ -496,7 +497,7 @@ describe('sticky API provenance across clear/retype and save/reopen (sqlite)', (
     expect(merged.servingsUnknown).toBe(true);
     expect(merged.minutesOrigin).toBeNull();
 
-    await purgeExpiredYoutubeData(new Date('2027-01-01T00:00:00.000Z'));
+    await purgeExpiredYoutubeData(new Date(Date.parse(api.api_expires_at) + 1000));
     r = await row(id);
     expect(r?.servings_unknown).toBe(1);
     expect(r?.total_minutes).toBeNull();

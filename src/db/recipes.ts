@@ -7,6 +7,7 @@ import {
 } from '@/src/shared/youtube/derivedFields';
 import {
   fromColumns,
+  isUserOwnedGeminiSource,
   isValidGeminiVideoApiColumns,
   toColumns,
 } from '@/src/shared/youtube/geminiProvenance';
@@ -490,7 +491,7 @@ export async function softDeleteRecipe(id: string): Promise<void> {
       [id],
     );
     if (!row) return;
-    // Only YouTube API rows lose their body. gemini_video and manual stay intact.
+    // Only YouTube API rows lose their body. gemini_video, gemini_image, and manual stay intact.
     // Clearing and the delete mark commit together, so a failure leaves neither.
     if (row.api_source === 'youtube') {
       await clearApiDerivedContentIn(db, id, CLEARED_YOUTUBE_TITLE);
@@ -548,6 +549,6 @@ export async function clearYoutubeDerivedData(id: string): Promise<void> {
     `SELECT api_source FROM recipes WHERE id = ?`,
     [id],
   );
-  if (!row || (row.api_source !== 'youtube' && row.api_source !== 'gemini_video')) return;
+  if (!row || (row.api_source !== 'youtube' && !isUserOwnedGeminiSource(row.api_source))) return;
   await clearApiDerivedContent(id, CLEARED_YOUTUBE_TITLE);
 }

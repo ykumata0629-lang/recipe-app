@@ -143,6 +143,27 @@ describe('planYoutubePurge', () => {
     expect(shouldPurgeYoutubeData(snapshot({ api_expires_at: null }), now)).toBe(true);
   });
 
+  it('never purges gemini_image, including a null or past expiry and no youtube metadata', () => {
+    const now = new Date('2030-01-01T00:00:00.000Z');
+    const owned = {
+      api_source: 'gemini_image',
+      api_video_id: null,
+      api_channel_title: null,
+      api_fetched_at: null,
+      api_expires_at: null,
+    };
+    expect(shouldPurgeYoutubeData(snapshot(owned), now)).toBe(false);
+    expect(
+      shouldPurgeYoutubeData(snapshot({ ...owned, api_expires_at: '2020-01-01T00:00:00.000Z' }), now),
+    ).toBe(false);
+    expect(planYoutubePurge(snapshot(owned), now)).toEqual({ action: 'keep' });
+    expect(
+      planYoutubePurge(snapshot({ ...owned, api_expires_at: '2020-01-31T00:00:00.000Z' }), now),
+    ).toEqual({ action: 'keep' });
+    expect(shouldPurgeYoutubeData(snapshot({ api_source: 'other-api' }), now)).toBe(true);
+    expect(shouldPurgeYoutubeData(snapshot(), now)).toBe(true);
+  });
+
   it('clears a youtube row whose expiry cannot be parsed', () => {
     const plan = planYoutubePurge(snapshot({ api_expires_at: 'not-a-date' }), expiredAt);
     expect(plan.action).toBe('clear');
