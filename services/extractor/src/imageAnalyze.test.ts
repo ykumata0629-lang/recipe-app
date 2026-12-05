@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import http from 'node:http';
 
-import { resetExtractorLimiterForTests } from './handler';
+import { resetExtractorLimiterForTests, setImageBodyReadTimeoutForTests } from './handler';
 import type { FetchLike } from './httpUtil';
 import {
   IMAGE_FALLBACK_MODEL_DEFAULT,
@@ -14,7 +14,9 @@ import {
   IMAGE_RESPONSE_SCHEMA,
   IMAGE_START_CAP_GLOBAL,
   IMAGE_START_CAP_PER_TOKEN,
+  IMAGE_STATUS_DEADLINE_MS,
   consumeImageStartCap,
+  imageAnalyzeRetentionCountsForTests,
   issueImageHandle,
   normalizeImageModelSource,
   parseImageStartBody,
@@ -29,6 +31,7 @@ import {
   type ImageRecipeDraft,
   type ValidatedImage,
 } from './imageAnalyze';
+import { failure, imageFailure } from './messages';
 import { createExtractorServer } from './server';
 import {
   GEMINI_API_REVISION,
@@ -92,6 +95,44 @@ function timeoutError(): Error {
   const error = new Error('timeout');
   error.name = 'TimeoutError';
   return error;
+}
+
+function abortError(): Error {
+  const error = new Error('aborted');
+  error.name = 'AbortError';
+  return error;
+}
+
+function wait(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    if (!signal) return;
+    if (signal.aborted) {
+      clearTimeout(timer);
+      reject(abortError());
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function hang(signal?: AbortSignal): Promise<never> {
+  return new Promise((_resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    if (!signal) return;
+    if (signal.aborted) {
+      reject(abortError());
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function fakeResponse(status: number, payload: unknown): Response {
@@ -201,7 +242,7 @@ describe('image analyze', () => {
     jest.restoreAllMocks();
   });
 
-  it('builds a background image request without store, generation_config, or resolution', async () => {
+  it('builds a background image request with explicit store and without generation_config or resolution', async () => {
     const images = [jpegImage(1), jpegImage(2)];
     const { fetchImpl, calls } = recordingFetch(() => fakeResponse(200, { id: 'interactionOk1', status: 'in_progress' }));
     const outcome = await startWith(fetchImpl, images);
@@ -221,7 +262,7 @@ describe('image analyze', () => {
     const body = call.body ?? {};
     expect(body.model).toBe(IMAGE_MODEL_DEFAULT);
     expect(body.background).toBe(true);
-    expect(body.store).toBeUndefined();
+    expect(body.store).toBe(true);
     expect(body.generation_config).toBeUndefined();
     expect(JSON.stringify(body)).not.toContain('resolution');
     const input = body.input as Record<string, string>[];
@@ -301,11 +342,35 @@ describe('image analyze', () => {
     expect(ok).toBe(IMAGE_START_CAP_PER_TOKEN);
   });
 
-  it('refunds only when neither create is ambiguous', () => {
-    const now = Date.parse('2026-06-02T00:00:00.000Z');
-    expect(consumeImageStartCap(TOKEN_HASH, now).ok).toBe(true);
+  it('refunds one slot at the cap and does not refund a timeout', async () => {
+    const now = Date.parse('2026-06-02T12:00:00.000Z');
+    const clock = fakeClock(now);
+    const success = () => recordingFetch(() => fakeResponse(200, { id: 'interactionOk1' }));
+    for (let i = 0; i < IMAGE_START_CAP_PER_TOKEN; i += 1) {
+      const outcome = await startWith(success().fetchImpl, [jpegImage(200 + i)], { clock, startedAtMs: now });
+      expect(outcome.ok).toBe(true);
+    }
+    const blocked = await startWith(success().fetchImpl, [jpegImage(220)], { clock, startedAtMs: now });
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) expect(blocked.code).toBe('rate_limited');
     refundImageStartCap(TOKEN_HASH, now);
-    expect(consumeImageStartCap(TOKEN_HASH, now).ok).toBe(true);
+    const again = await startWith(success().fetchImpl, [jpegImage(221)], { clock, startedAtMs: now });
+    expect(again.ok).toBe(true);
+    const after = await startWith(success().fetchImpl, [jpegImage(222)], { clock, startedAtMs: now });
+    expect(after.ok).toBe(false);
+    if (!after.ok) expect(after.code).toBe('rate_limited');
+
+    resetImageAnalyzeForTests();
+    const timed = recordingFetch(() => timeoutError());
+    const timeout = await startWith(timed.fetchImpl, [jpegImage(223)], { clock, startedAtMs: now });
+    expect(timeout.ok).toBe(false);
+    if (!timeout.ok) expect(timeout.code).toBe('timeout');
+    let ok = 0;
+    for (let i = 0; i < IMAGE_START_CAP_PER_TOKEN; i += 1) {
+      const outcome = await startWith(success().fetchImpl, [jpegImage(230 + i)], { clock, startedAtMs: now });
+      if (outcome.ok) ok += 1;
+    }
+    expect(ok).toBe(IMAGE_START_CAP_PER_TOKEN - 1);
   });
 
   it('returns the same handle for an identical start and does not call Gemini again', async () => {
@@ -332,6 +397,7 @@ describe('image analyze', () => {
     const outcome = await startWith(fetchImpl, [jpegImage(9)]);
     expect(outcome).toMatchObject({ ok: true, model: 'fallback', earlyFallback: false, fallbackStarted: true });
     expect(calls.map((call) => call.body?.model)).toEqual([IMAGE_MODEL_DEFAULT, IMAGE_FALLBACK_MODEL_DEFAULT]);
+    expect(calls.every((call) => call.body?.store === true)).toBe(true);
   });
 
   it('maps quota on both creates to quota_exhausted and both timeouts to timeout', async () => {
@@ -392,9 +458,9 @@ describe('image analyze', () => {
     const { fetchImpl, calls } = recordingFetch((seen) => {
       if (seen.method === 'POST') return fakeResponse(200, { id: 'primaryInteract1' });
       if (seen.method === 'GET') {
-        clock.advance(20_000);
         return fakeResponse(200, { status: 'failed', errors: [{ code: 'RESOURCE_EXHAUSTED' }] });
       }
+      clock.advance(20_000);
       return fakeResponse(200, {});
     });
     const outcome = await startWith(fetchImpl, [jpegImage(13)], {
@@ -408,6 +474,52 @@ describe('image analyze', () => {
     expect(calls.map((call) => call.method)).toEqual(['POST', 'GET', 'DELETE']);
   });
 
+  it('returns the primary handle when an early GET finishes after the fallback reserve', async () => {
+    const clock = fakeClock(0);
+    const { fetchImpl, calls } = recordingFetch((seen) => {
+      if (seen.method === 'POST') return fakeResponse(200, { id: 'primaryInteract1' });
+      if (seen.method === 'GET') {
+        clock.advance(20_000);
+        return fakeResponse(200, { status: 'failed', errors: [{ code: 'RESOURCE_EXHAUSTED' }] });
+      }
+      return fakeResponse(200, { id: 'shouldNotCreate1' });
+    });
+    const outcome = await startWith(fetchImpl, [jpegImage(130)], {
+      clock,
+      startedAtMs: 0,
+      earlyCheckMs: 12_000,
+      earlyPollIntervalMs: 2_000,
+    });
+    expect(outcome).toMatchObject({ ok: true, model: 'primary', deleted: false, fallbackStarted: false });
+    expect(calls.map((call) => call.method)).toEqual(['POST', 'GET']);
+  });
+
+  it('treats an early 404 as a dead primary and does not mint that handle', async () => {
+    const { fetchImpl, calls } = recordingFetch((seen) => {
+      if (seen.method === 'POST') {
+        const id = seen.body?.model === IMAGE_FALLBACK_MODEL_DEFAULT ? 'fallbackInteract1' : 'primaryInteract1';
+        expect(seen.body?.store).toBe(true);
+        return fakeResponse(200, { id, status: 'in_progress' });
+      }
+      if (seen.method === 'GET') return fakeResponse(404, {});
+      return fakeResponse(200, {});
+    });
+    const outcome = await startWith(fetchImpl, [jpegImage(131)], {
+      clock: fakeClock(0),
+      startedAtMs: 0,
+      earlyCheckMs: 12_000,
+      earlyPollIntervalMs: 2_000,
+    });
+    expect(outcome).toMatchObject({ ok: true, model: 'fallback', earlyFallback: true });
+    if (outcome.ok) {
+      const verified = verifyImageHandle(outcome.handle, TOKEN, KEY, 3_000);
+      expect(verified.ok).toBe(true);
+      if (verified.ok) expect(verified.interactionId).toBe('fallbackInteract1');
+    }
+    expect(calls.map((call) => call.method)).toEqual(['POST', 'GET', 'DELETE', 'POST']);
+    expect(calls[3]?.body?.store).toBe(true);
+  });
+
   it('returns the primary handle while the early check is still in progress', async () => {
     const { fetchImpl, calls } = recordingFetch((seen) => {
       if (seen.method === 'POST') return fakeResponse(200, { id: 'primaryInteract1' });
@@ -415,7 +527,7 @@ describe('image analyze', () => {
     });
     const outcome = await startWith(fetchImpl, [jpegImage(14)], {
       clock: fakeClock(0),
-      earlyCheckMs: 4_000,
+      earlyCheckMs: 6_000,
       earlyPollIntervalMs: 2_000,
     });
     expect(outcome).toMatchObject({ ok: true, model: 'primary', earlyFallback: false });
@@ -423,16 +535,47 @@ describe('image analyze', () => {
   });
 
   it('skips the fallback create when the deadline is already too short', async () => {
-    const { fetchImpl, calls } = recordingFetch(() => fakeResponse(503, {}));
+    const clock = fakeClock(0);
+    const { fetchImpl, calls } = recordingFetch((seen) => {
+      if (seen.method === 'POST') {
+        clock.advance(22_000);
+        return fakeResponse(503, {});
+      }
+      return fakeResponse(200, { id: 'fallbackInteract1' });
+    });
     const outcome = await startWith(fetchImpl, [jpegImage(15)], {
-      clock: fakeClock(0),
+      clock,
       startedAtMs: 0,
-      startDeadlineMs: 3_000,
+      startDeadlineMs: 25_000,
       fallbackMinRemainingMs: 4_000,
     });
     expect(outcome.ok).toBe(false);
     if (!outcome.ok) expect(outcome.code).toBe('gemini_error');
     expect(calls).toHaveLength(1);
+  });
+
+  it('returns timeout before a create when the upload already used the start budget', async () => {
+    const now = Date.parse('2026-06-03T00:00:00.000Z');
+    const clock = fakeClock(now);
+    const success = () => recordingFetch(() => fakeResponse(200, { id: 'interactionOk1' }));
+    for (let i = 0; i < IMAGE_START_CAP_PER_TOKEN - 1; i += 1) {
+      const outcome = await startWith(success().fetchImpl, [jpegImage(240 + i)], { clock, startedAtMs: now });
+      expect(outcome.ok).toBe(true);
+    }
+    const { fetchImpl, calls } = recordingFetch(() => fakeResponse(200, { id: 'shouldNotCreate1' }));
+    const late = await startWith(fetchImpl, [jpegImage(250)], {
+      clock,
+      startedAtMs: now - 22_000,
+      startDeadlineMs: 25_000,
+    });
+    expect(late.ok).toBe(false);
+    if (!late.ok) expect(late.code).toBe('timeout');
+    expect(calls).toHaveLength(0);
+    const last = await startWith(success().fetchImpl, [jpegImage(251)], { clock, startedAtMs: now });
+    expect(last.ok).toBe(true);
+    const denied = await startWith(success().fetchImpl, [jpegImage(252)], { clock, startedAtMs: now });
+    expect(denied.ok).toBe(false);
+    if (!denied.ok) expect(denied.code).toBe('rate_limited');
   });
 
   it('starts fallbackOf once, without a daily count, and rejects reuse, other tokens, and a fallback handle', async () => {
@@ -742,6 +885,376 @@ describe('image analyze', () => {
     expect(zero).toMatchObject({ ok: true, status: 'completed', recipes: [] });
   });
 
+  it('returns gemini_error when an early 404 has no fallback model', async () => {
+    const { fetchImpl, calls } = recordingFetch((seen) => {
+      if (seen.method === 'POST') return fakeResponse(200, { id: 'primaryInteract1' });
+      if (seen.method === 'GET') return fakeResponse(404, {});
+      return fakeResponse(200, {});
+    });
+    const outcome = await startWith(fetchImpl, [jpegImage(132)], {
+      clock: fakeClock(0),
+      startedAtMs: 0,
+      earlyCheckMs: 12_000,
+      earlyPollIntervalMs: 2_000,
+      fallbackModel: IMAGE_MODEL_DEFAULT,
+    });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.code).toBe('gemini_error');
+    expect(calls.map((call) => call.method)).toEqual(['POST', 'GET', 'DELETE']);
+  });
+
+  it('returns the primary handle when an early GET times out', async () => {
+    const { fetchImpl, calls } = recordingFetch((seen) => {
+      if (seen.method === 'POST') return fakeResponse(200, { id: 'primaryInteract1' });
+      return timeoutError();
+    });
+    const outcome = await startWith(fetchImpl, [jpegImage(133)], {
+      clock: fakeClock(0),
+      earlyCheckMs: 4_000,
+      earlyPollIntervalMs: 2_000,
+    });
+    expect(outcome).toMatchObject({ ok: true, model: 'primary', deleted: false });
+    expect(calls.map((call) => call.method)).toEqual(['POST', 'GET']);
+  });
+
+  it('does not start fallbackOf when the deadline cannot hold the create', async () => {
+    const primary = issueImageHandle({
+      token: TOKEN,
+      interactionId: 'primaryInteract1',
+      role: 'primary',
+      modelId: IMAGE_MODEL_DEFAULT,
+      imageCount: 1,
+      apiKey: KEY,
+      issuedAtMs: 0,
+    });
+    const blocked = recordingFetch(() => fakeResponse(200, { id: 'fallbackInteract1' }));
+    const outcome = await startWith(blocked.fetchImpl, [jpegImage(320)], {
+      clock: fakeClock(22_000),
+      startedAtMs: 0,
+      fallbackOf: primary ?? '',
+    });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.code).toBe('timeout');
+    expect(blocked.calls).toHaveLength(0);
+    const created = recordingFetch((seen) => {
+      if (seen.method === 'POST') return fakeResponse(200, { id: 'fallbackInteract1' });
+      return fakeResponse(200, {});
+    });
+    const retry = await startWith(created.fetchImpl, [jpegImage(321)], {
+      clock: fakeClock(22_000),
+      startedAtMs: 22_000,
+      fallbackOf: primary ?? '',
+    });
+    expect(retry).toMatchObject({ ok: true, model: 'fallback' });
+    expect(created.calls.map((call) => call.method)).toEqual(['POST', 'DELETE']);
+  });
+
+  it('releases the fallback claim when create times out or returns no interaction id', async () => {
+    const clock = fakeClock(1_000);
+    const primary = issueImageHandle({
+      token: TOKEN,
+      interactionId: 'primaryInteract1',
+      role: 'primary',
+      modelId: IMAGE_MODEL_DEFAULT,
+      imageCount: 1,
+      apiKey: KEY,
+      issuedAtMs: 1_000,
+    });
+    const timed = recordingFetch(() => timeoutError());
+    const first = await startWith(timed.fetchImpl, [jpegImage(310)], {
+      clock,
+      startedAtMs: 1_000,
+      fallbackOf: primary ?? '',
+    });
+    expect(first.ok).toBe(false);
+    if (!first.ok) expect(first.code).toBe('timeout');
+    expect(timed.calls).toHaveLength(1);
+
+    const invalid = recordingFetch(() => fakeResponse(200, { status: 'in_progress' }));
+    const second = await startWith(invalid.fetchImpl, [jpegImage(311)], {
+      clock,
+      startedAtMs: 1_000,
+      fallbackOf: primary ?? '',
+    });
+    expect(second.ok).toBe(false);
+    if (!second.ok) expect(second.code).toBe('gemini_error');
+    expect(invalid.calls).toHaveLength(1);
+
+    const created = recordingFetch((seen) => {
+      if (seen.method === 'POST') {
+        expect(seen.body?.store).toBe(true);
+        return fakeResponse(200, { id: 'fallbackInteract1' });
+      }
+      return fakeResponse(200, {});
+    });
+    const third = await startWith(created.fetchImpl, [jpegImage(312)], {
+      clock,
+      startedAtMs: 1_000,
+      fallbackOf: primary ?? '',
+    });
+    expect(third).toMatchObject({ ok: true, model: 'fallback', deleted: true });
+    expect(created.calls.map((call) => call.method)).toEqual(['POST', 'DELETE']);
+  });
+
+  it('returns the fallback handle and skips the primary delete when little time remains', async () => {
+    const clock = fakeClock(0);
+    const primary = issueImageHandle({
+      token: TOKEN,
+      interactionId: 'primaryInteract1',
+      role: 'primary',
+      modelId: IMAGE_MODEL_DEFAULT,
+      imageCount: 1,
+      apiKey: KEY,
+      issuedAtMs: 0,
+    });
+    const { fetchImpl, calls } = recordingFetch((seen) => {
+      if (seen.method === 'POST') {
+        clock.advance(24_500);
+        return fakeResponse(200, { id: 'fallbackInteract1' });
+      }
+      return fakeResponse(200, {});
+    });
+    const started = await startWith(fetchImpl, [jpegImage(330)], {
+      clock,
+      startedAtMs: 0,
+      fallbackOf: primary ?? '',
+    });
+    expect(started).toMatchObject({ ok: true, model: 'fallback', deleted: false });
+    expect(calls.map((call) => call.method)).toEqual(['POST']);
+    const reused = recordingFetch(() => fakeResponse(200, { id: 'shouldNotCreate1' }));
+    const again = await startWith(reused.fetchImpl, [jpegImage(331)], {
+      clock,
+      startedAtMs: clock.now(),
+      fallbackOf: primary ?? '',
+    });
+    expect(again.ok).toBe(false);
+    if (!again.ok) expect(again.code).toBe('fallback_used');
+    expect(reused.calls).toHaveLength(0);
+  });
+
+  it('does not replay a handle whose interaction was deleted', async () => {
+    const clock = fakeClock(5_000);
+    const images = [jpegImage(340)];
+    const firstFetch = recordingFetch(() => fakeResponse(200, { id: 'primaryInteract1' }));
+    const first = await startWith(firstFetch.fetchImpl, images, { clock, startedAtMs: 5_000 });
+    if (!first.ok) throw new Error('primary');
+    const fallbackFetch = recordingFetch((seen) => {
+      if (seen.method === 'POST') return fakeResponse(200, { id: 'fallbackInteract1' });
+      return fakeResponse(200, {});
+    });
+    const swapped = await startWith(fallbackFetch.fetchImpl, [jpegImage(341)], {
+      clock,
+      startedAtMs: 5_000,
+      fallbackOf: first.handle,
+    });
+    expect(swapped).toMatchObject({ ok: true, deleted: true });
+    const againFetch = recordingFetch(() => fakeResponse(200, { id: 'primaryInteract2' }));
+    const again = await startWith(againFetch.fetchImpl, images, { clock, startedAtMs: 5_000 });
+    expect(again.ok).toBe(true);
+    if (again.ok) expect(again.handle).not.toBe(first.handle);
+    expect(againFetch.calls.filter((call) => call.method === 'POST')).toHaveLength(1);
+
+    const keptImages = [jpegImage(342)];
+    const keptStart = recordingFetch(() => fakeResponse(200, { id: 'primaryInteract3' }));
+    const kept = await startWith(keptStart.fetchImpl, keptImages, { clock, startedAtMs: 5_000 });
+    if (!kept.ok) throw new Error('kept');
+    const verified = verifyImageHandle(kept.handle, TOKEN, KEY, clock.now());
+    if (!verified.ok) throw new Error('verify');
+    const keptPoll = await pollImage({
+      interactionId: verified.interactionId,
+      role: 'primary',
+      modelId: IMAGE_MODEL_DEFAULT,
+      imageCount: 1,
+      issuedAtMs: verified.issuedAtMs,
+      fetchImpl: recordingFetch((seen) =>
+        seen.method === 'DELETE' ? fakeResponse(500, {}) : fakeResponse(200, completedPayload(modelText([recipeDraft()]))),
+      ).fetchImpl,
+      apiKey: KEY,
+      nowMs: clock.now(),
+      primaryModel: IMAGE_MODEL_DEFAULT,
+      fallbackModel: IMAGE_FALLBACK_MODEL_DEFAULT,
+      invocationStartedAtMs: clock.now(),
+      clock,
+      handle: kept.handle,
+    });
+    expect(keptPoll).toMatchObject({ ok: true, status: 'completed', deleted: false });
+    const replayFetch = recordingFetch(() => fakeResponse(200, { id: 'shouldNotCreate1' }));
+    const replay = await startWith(replayFetch.fetchImpl, keptImages, { clock, startedAtMs: clock.now() });
+    expect(replay.ok).toBe(true);
+    if (replay.ok) expect(replay.handle).toBe(kept.handle);
+    expect(replayFetch.calls).toHaveLength(0);
+
+    const doneImages = [jpegImage(343)];
+    const doneStart = recordingFetch(() => fakeResponse(200, { id: 'primaryInteract4' }));
+    const done = await startWith(doneStart.fetchImpl, doneImages, { clock, startedAtMs: clock.now() });
+    if (!done.ok) throw new Error('done');
+    const doneVerified = verifyImageHandle(done.handle, TOKEN, KEY, clock.now());
+    if (!doneVerified.ok) throw new Error('done verify');
+    const donePoll = await pollImage({
+      interactionId: doneVerified.interactionId,
+      role: 'primary',
+      modelId: IMAGE_MODEL_DEFAULT,
+      imageCount: 1,
+      issuedAtMs: doneVerified.issuedAtMs,
+      fetchImpl: recordingFetch((seen) =>
+        seen.method === 'DELETE' ? fakeResponse(200, {}) : fakeResponse(200, completedPayload(modelText([recipeDraft()]))),
+      ).fetchImpl,
+      apiKey: KEY,
+      nowMs: clock.now(),
+      primaryModel: IMAGE_MODEL_DEFAULT,
+      fallbackModel: IMAGE_FALLBACK_MODEL_DEFAULT,
+      invocationStartedAtMs: clock.now(),
+      clock,
+      handle: done.handle,
+    });
+    expect(donePoll).toMatchObject({ ok: true, status: 'completed', deleted: true });
+    const freshFetch = recordingFetch(() => fakeResponse(200, { id: 'primaryInteract5' }));
+    const fresh = await startWith(freshFetch.fetchImpl, doneImages, { clock, startedAtMs: clock.now() });
+    expect(fresh.ok).toBe(true);
+    if (fresh.ok) expect(fresh.handle).not.toBe(done.handle);
+    expect(freshFetch.calls.filter((call) => call.method === 'POST')).toHaveLength(1);
+  });
+
+  it('sweeps expired rows, previous-day caps, and stale fallback claims when the maps are touched', async () => {
+    const day1 = Date.parse('2026-06-01T00:00:00.000Z');
+    const day2 = Date.parse('2026-06-02T00:00:00.000Z');
+    expect(consumeImageStartCap('old-token', day1).ok).toBe(true);
+    expect(imageAnalyzeRetentionCountsForTests().startsByToken).toBe(1);
+    expect(consumeImageStartCap('new-token', day2).ok).toBe(true);
+    expect(imageAnalyzeRetentionCountsForTests().startsByToken).toBe(1);
+
+    const clock = fakeClock(day2);
+    const primary = issueImageHandle({
+      token: TOKEN,
+      interactionId: 'primaryInteract1',
+      role: 'primary',
+      modelId: IMAGE_MODEL_DEFAULT,
+      imageCount: 1,
+      apiKey: KEY,
+      issuedAtMs: day2,
+    });
+    const started = await startWith(
+      recordingFetch((seen) => {
+        if (seen.method === 'POST') return fakeResponse(200, { id: 'fallbackInteract1' });
+        return fakeResponse(200, {});
+      }).fetchImpl,
+      [jpegImage(350)],
+      { clock, startedAtMs: day2, fallbackOf: primary ?? '' },
+    );
+    expect(started.ok).toBe(true);
+    const before = imageAnalyzeRetentionCountsForTests();
+    expect(before.recentStarts).toBeGreaterThan(0);
+    expect(before.fallbackClaims).toBe(1);
+    expect(before.handleKeys).toBeGreaterThan(0);
+
+    const later = day2 + IMAGE_HANDLE_TTL_MS + 1_000;
+    expect(consumeImageStartCap('later-token', later).ok).toBe(true);
+    expect(imageAnalyzeRetentionCountsForTests()).toEqual({
+      recentStarts: 0,
+      handleKeys: 0,
+      startsByToken: 1,
+      fallbackClaims: 0,
+    });
+  });
+
+  it('returns completed recipes inside the status deadline when GET is slow and DELETE hangs', async () => {
+    jest.useFakeTimers({
+      doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate', 'hrtime', 'performance'],
+    });
+    try {
+      const started = Date.now();
+      const clock: ImageClock = {
+        now: () => Date.now(),
+        sleep: (ms) => wait(ms),
+      };
+      const fetchImpl: FetchLike = async (_url, init) => {
+        const method = init?.method ?? 'GET';
+        if (method === 'GET') {
+          await wait(14_000, init?.signal ?? undefined);
+          return fakeResponse(200, completedPayload(modelText([recipeDraft()])));
+        }
+        if (method === 'DELETE') {
+          await hang(init?.signal ?? undefined);
+        }
+        return fakeResponse(200, {});
+      };
+      const pending = pollImage({
+        interactionId: 'interactionOk1',
+        role: 'primary',
+        modelId: IMAGE_MODEL_DEFAULT,
+        imageCount: 1,
+        issuedAtMs: started,
+        fetchImpl,
+        apiKey: KEY,
+        nowMs: started,
+        primaryModel: IMAGE_MODEL_DEFAULT,
+        fallbackModel: IMAGE_FALLBACK_MODEL_DEFAULT,
+        invocationStartedAtMs: started,
+        clock,
+        handle: 'ignored-handle',
+      });
+      await jest.advanceTimersByTimeAsync(19_000);
+      const outcome = await pending;
+      expect(outcome).toMatchObject({ ok: true, status: 'completed', deleted: false });
+      if (outcome.ok && outcome.status === 'completed') expect(outcome.recipes).toHaveLength(1);
+      expect(Date.now() - started).toBeLessThanOrEqual(IMAGE_STATUS_DEADLINE_MS);
+      expect(Date.now() - started).toBe(19_000);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('returns the completed body and skips DELETE when less than a second remains', async () => {
+    const clock = fakeClock(0);
+    const { fetchImpl, calls } = recordingFetch((seen) => {
+      if (seen.method === 'GET') {
+        clock.advance(24_500);
+        return fakeResponse(200, completedPayload(modelText([recipeDraft()])));
+      }
+      return fakeResponse(200, {});
+    });
+    const outcome = await pollImage({
+      interactionId: 'interactionOk1',
+      role: 'primary',
+      modelId: IMAGE_MODEL_DEFAULT,
+      imageCount: 1,
+      issuedAtMs: 0,
+      fetchImpl,
+      apiKey: KEY,
+      nowMs: 0,
+      primaryModel: IMAGE_MODEL_DEFAULT,
+      fallbackModel: IMAGE_FALLBACK_MODEL_DEFAULT,
+      invocationStartedAtMs: 0,
+      clock,
+    });
+    expect(outcome).toMatchObject({ ok: true, status: 'completed', deleted: false });
+    if (outcome.ok && outcome.status === 'completed') expect(outcome.recipes[0]?.title).toBe('肉じゃが');
+    expect(calls.map((call) => call.method)).toEqual(['GET']);
+  });
+
+  it('uses photo wording for image failures and keeps the video wording', () => {
+    expect(imageFailure('consent_required')).toEqual({
+      ok: false,
+      code: 'consent_required',
+      message: '写真の解析には、このリクエストでの同意が必要です',
+    });
+    expect(imageFailure('quota_exhausted')).toEqual({
+      ok: false,
+      code: 'quota_exhausted',
+      message: '写真の解析の利用枠に達しました',
+    });
+    expect(imageFailure('gemini_error')).toEqual({
+      ok: false,
+      code: 'gemini_error',
+      message: '写真の解析に失敗しました',
+    });
+    expect(failure('consent_required').message).toBe('動画解析には、このリクエストでの同意が必要です');
+    expect(failure('quota_exhausted').message).toBe('動画解析の利用枠に達しました');
+    expect(failure('gemini_error').message).toBe('動画解析に失敗しました');
+    expect(imageFailure('gemini_not_configured').message).toBe('動画解析が未設定です');
+    expect(imageFailure('consent_required').code).toBe(failure('consent_required').code);
+  });
+
   it('does not verify a video handle as an image handle or the reverse', () => {
     const now = Date.now();
     const video = issueHandle({
@@ -884,7 +1397,11 @@ describe('image analyze HTTP', () => {
       body: JSON.stringify({ images: [{ mimeType: 'image/jpeg', data: jpegImage(1).data }] }),
     });
     expect(missingConsent.status).toBe(403);
-    expect(JSON.parse(missingConsent.body)).toMatchObject({ ok: false, code: 'consent_required' });
+    expect(JSON.parse(missingConsent.body)).toEqual({
+      ok: false,
+      code: 'consent_required',
+      message: '写真の解析には、このリクエストでの同意が必要です',
+    });
 
     const none = await request({
       port,
@@ -939,6 +1456,32 @@ describe('image analyze HTTP', () => {
     });
     expect(tooBig.status).toBe(413);
     expect(JSON.parse(tooBig.body)).toMatchObject({ ok: false, code: 'request_too_large' });
+
+    setImageBodyReadTimeoutForTests(80);
+    try {
+      const stalled = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            method: 'POST',
+            path: '/image-analyze/start',
+            headers: { ...headers, 'content-length': '80' },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+          },
+        );
+        req.on('error', reject);
+        req.write('{"geminiConsent":true');
+      });
+      expect(stalled.status).toBe(408);
+      expect(JSON.parse(stalled.body)).toMatchObject({ ok: false, code: 'request_timeout' });
+    } finally {
+      setImageBodyReadTimeoutForTests();
+    }
   });
 
   it('keeps image caps apart from video caps and logs no image, handle, or model text', async () => {

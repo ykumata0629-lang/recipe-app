@@ -2,7 +2,7 @@
  * @jest-environment node
  */
 import { buildYoutubeProvenance, provenanceToApiColumns } from '@/src/shared/youtube/provenance';
-import { CLEARED_YOUTUBE_TITLE, EXPIRED_YOUTUBE_TITLE } from '@/src/shared/youtube/constants';
+import { EXPIRED_YOUTUBE_TITLE } from '@/src/shared/youtube/constants';
 import type { GeminiVideoApiColumns } from '@/src/shared/youtube/geminiProvenance';
 
 import { getDb } from './client';
@@ -319,26 +319,93 @@ describe('sqlite gemini_video recipes', () => {
     await migrate(adapter);
     await adapter.runAsync(
       `INSERT INTO recipes (
-        id, title, servings, servings_unknown, notes, api_source, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ['img-clear', '雑誌の肉じゃが', 2, 0, '残すメモ', 'gemini_image', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'],
+        id, title, servings, servings_unknown, notes, api_source, api_video_id, api_channel_title,
+        api_fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        'img-clear',
+        '雑誌の肉じゃが',
+        2,
+        0,
+        '残すメモ',
+        'gemini_image',
+        'page-1',
+        'gemini-4-hydrogen',
+        '2026-04-01T00:00:00.000Z',
+        '2026-01-01T00:00:00.000Z',
+        '2026-01-01T00:00:00.000Z',
+      ],
     );
     await adapter.runAsync(
       `INSERT INTO ingredients (id, recipe_id, position, name) VALUES (?, ?, ?, ?)`,
       ['img-clear-ing', 'img-clear', 0, '牛肉'],
     );
     await clearYoutubeDerivedData('img-clear');
-    const row = await adapter.getFirstAsync<{ title: string; notes: string; api_source: string | null }>(
-      'SELECT title, notes, api_source FROM recipes WHERE id = ?',
-      ['img-clear'],
-    );
-    expect(row?.title).toBe(CLEARED_YOUTUBE_TITLE);
+    const row = await adapter.getFirstAsync<{
+      title: string;
+      notes: string;
+      api_source: string | null;
+      api_video_id: string | null;
+      api_channel_title: string | null;
+    }>('SELECT title, notes, api_source, api_video_id, api_channel_title FROM recipes WHERE id = ?', ['img-clear']);
+    expect(row?.title).toBe('雑誌の肉じゃが');
     expect(row?.notes).toBe('残すメモ');
     expect(row?.api_source).toBeNull();
+    expect(row?.api_video_id).toBeNull();
+    expect(row?.api_channel_title).toBeNull();
     const ingredients = await adapter.getFirstAsync<{ n: number }>(
       'SELECT COUNT(*) AS n FROM ingredients WHERE recipe_id = ?',
       ['img-clear'],
     );
-    expect(Number(ingredients?.n)).toBe(0);
+    expect(Number(ingredients?.n)).toBe(1);
+  });
+
+  it('updates a gemini_image row when api is omitted and keeps provenance', async () => {
+    await migrate(adapter);
+    await adapter.runAsync(
+      `INSERT INTO recipes (
+        id, title, servings, servings_unknown, notes, api_source, api_video_id, api_channel_title,
+        api_fetched_at, api_expires_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        'img-edit',
+        '雑誌の肉じゃが',
+        2,
+        0,
+        '残すメモ',
+        'gemini_image',
+        'page-1',
+        'gemini-4-hydrogen',
+        '2026-04-01T00:00:00.000Z',
+        null,
+        '2026-01-01T00:00:00.000Z',
+        '2026-01-01T00:00:00.000Z',
+      ],
+    );
+    await adapter.runAsync(
+      `INSERT INTO ingredients (id, recipe_id, position, name) VALUES (?, ?, ?, ?)`,
+      ['img-edit-ing', 'img-edit', 0, '牛肉'],
+    );
+    await updateRecipe(
+      'img-edit',
+      baseInput({
+        title: '新しいタイトル',
+        api: undefined,
+        ingredients: [{ name: '豚肉', quantity: 1, unit: 'g' }],
+      }),
+    );
+    const kept = await getRecipe('img-edit');
+    expect(kept?.title).toBe('新しいタイトル');
+    expect(kept?.api_source).toBe('gemini_image');
+    expect(kept?.api_video_id).toBe('page-1');
+    expect(kept?.api_channel_title).toBe('gemini-4-hydrogen');
+    expect(kept?.api_fetched_at).toBe('2026-04-01T00:00:00.000Z');
+    expect(kept?.ingredients.map((item) => item.name)).toEqual(['豚肉']);
+    await expect(
+      updateRecipe('img-edit', baseInput({ title: '拒否', api: { api_source: 'gemini_image' } as never })),
+    ).rejects.toThrow(/来歴/);
+    const still = await getRecipe('img-edit');
+    expect(still?.title).toBe('新しいタイトル');
+    expect(still?.api_source).toBe('gemini_image');
   });
 });

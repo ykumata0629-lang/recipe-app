@@ -19,12 +19,12 @@ import {
 
 /**
  * Magazine and book page screenshots. One background interaction per start.
- * Background jobs require store=true, so `store` is omitted (the API default).
- * The interaction is deleted when status reaches a terminal state. This process
- * keeps only daily caps and an idempotency map of hashes and handles. Image
- * bytes are not written to disk, logged, or kept after the request returns.
- * Handles use their own HKDF info and salt, so a video handle never verifies
- * here and an image handle never verifies as a video handle.
+ * Background jobs require store=true. Every image create sends `store: true`
+ * explicitly. The interaction is deleted when status reaches a terminal state.
+ * This process keeps only daily caps and an idempotency map of hashes and
+ * handles. Image bytes are not written to disk, logged, or kept after the
+ * request returns. Handles use their own HKDF info and salt, so a video handle
+ * never verifies here and an image handle never verifies as a video handle.
  */
 
 export const IMAGE_MODEL_DEFAULT = 'gemini-4-hydrogen';
@@ -39,12 +39,19 @@ export const IMAGE_START_CAP_GLOBAL = 30;
 export const IMAGE_EARLY_POLL_INTERVAL_MS = 2_000;
 export const IMAGE_EARLY_CHECK_MS = 12_000;
 export const IMAGE_START_DEADLINE_MS = 25_000;
+/** Status GET + DELETE share this budget, measured from invocation start. */
+export const IMAGE_STATUS_DEADLINE_MS = 25_000;
 /** Skip the fallback create when less than this remains on the start deadline. */
 export const IMAGE_FALLBACK_MIN_REMAINING_MS = 4_000;
 export const IMAGE_FALLBACK_AFTER_MS = 60_000;
 export const IMAGE_HANDLE_TTL_MS = 24 * 60 * 60 * 1000;
 export const IMAGE_IDEMPOTENCY_WINDOW_MS = 10 * 60 * 1000;
 const IMAGE_GEMINI_TIMEOUT_MS = 20_000;
+const IMAGE_STATUS_GET_MAX_MS = 15_000;
+const IMAGE_STATUS_DELETE_RESERVE_MS = 5_000;
+const IMAGE_STATUS_DELETE_MAX_MS = 5_000;
+/** Do not start a Gemini call when less than this remains on the deadline. */
+const IMAGE_MIN_CALL_MS = 1_000;
 const HANDLE_INFO = 'recipe-extractor/image-analyze-handle/v1';
 const HANDLE_SALT = 'recipe-extractor/image-analyze-handle/v1/salt';
 const HANDLE_FUTURE_SKEW_MS = 60_000;
@@ -256,11 +263,15 @@ export type VerifyImageHandleFailure = {
 
 type DayCount = { day: string; count: number };
 type RememberedStart = { handle: string; untilMs: number };
+type HandleKey = { key: string; untilMs: number };
 
 const startsByToken = new Map<string, DayCount>();
 let globalStarts: DayCount = { day: '', count: 0 };
 const recentStarts = new Map<string, RememberedStart>();
-const fallbackClaims = new Set<string>();
+/** Reverse of recentStarts, so a deleted handle can drop its content key. */
+const handleToContentKey = new Map<string, HandleKey>();
+/** Primary handle or early-claim key → claimed-at ms. Swept with the handle TTL. */
+const fallbackClaims = new Map<string, number>();
 let timingOverride: ImageTimings | null = null;
 
 function defaultClock(): ImageClock {
@@ -292,8 +303,24 @@ export function resetImageAnalyzeForTests(): void {
   startsByToken.clear();
   globalStarts = { day: '', count: 0 };
   recentStarts.clear();
+  handleToContentKey.clear();
   fallbackClaims.clear();
   timingOverride = null;
+}
+
+/** Test-only. Sizes after the last sweep, so a no-op sweep fails a retention test. */
+export function imageAnalyzeRetentionCountsForTests(): {
+  recentStarts: number;
+  handleKeys: number;
+  startsByToken: number;
+  fallbackClaims: number;
+} {
+  return {
+    recentStarts: recentStarts.size,
+    handleKeys: handleToContentKey.size,
+    startsByToken: startsByToken.size,
+    fallbackClaims: fallbackClaims.size,
+  };
 }
 
 export function resolveImageModel(raw: string | undefined, fallback: string): string {
@@ -310,10 +337,37 @@ function utcDay(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10);
 }
 
+/**
+ * Drop expired idempotency rows, previous-UTC-day token counts, and fallback
+ * claims older than the handle TTL. Called whenever those maps are touched.
+ */
+function sweepRetention(nowMs: number): void {
+  const day = utcDay(nowMs);
+  if (globalStarts.day !== '' && globalStarts.day !== day) {
+    globalStarts = { day, count: 0 };
+  }
+  for (const [token, row] of startsByToken) {
+    if (row.day !== day) startsByToken.delete(token);
+  }
+  for (const [key, row] of recentStarts) {
+    if (nowMs >= row.untilMs) recentStarts.delete(key);
+  }
+  for (const [handle, row] of handleToContentKey) {
+    const current = recentStarts.get(row.key);
+    if (nowMs >= row.untilMs || !current || current.handle !== handle) {
+      handleToContentKey.delete(handle);
+    }
+  }
+  for (const [handle, claimedAt] of fallbackClaims) {
+    if (nowMs - claimedAt > IMAGE_HANDLE_TTL_MS) fallbackClaims.delete(handle);
+  }
+}
+
 export function consumeImageStartCap(
   tokenHash: string,
   nowMs: number,
 ): { ok: true } | { ok: false; code: 'rate_limited' } {
+  sweepRetention(nowMs);
   const day = utcDay(nowMs);
   if (globalStarts.day !== day) globalStarts = { day, count: 0 };
   const mine = startsByToken.get(tokenHash);
@@ -327,6 +381,7 @@ export function consumeImageStartCap(
 }
 
 export function refundImageStartCap(tokenHash: string, nowMs: number): void {
+  sweepRetention(nowMs);
   const day = utcDay(nowMs);
   if (globalStarts.day === day && globalStarts.count > 0) {
     globalStarts = { day, count: globalStarts.count - 1 };
@@ -346,26 +401,45 @@ export function imageContentKey(tokenHash: string, images: readonly { data: stri
 }
 
 function lookupRemembered(key: string, nowMs: number): string | null {
+  sweepRetention(nowMs);
   const row = recentStarts.get(key);
   if (!row) return null;
   if (nowMs >= row.untilMs) {
     recentStarts.delete(key);
+    handleToContentKey.delete(row.handle);
     return null;
   }
   return row.handle;
 }
 
 function rememberStart(key: string, handle: string, nowMs: number): void {
-  recentStarts.set(key, { handle, untilMs: nowMs + IMAGE_IDEMPOTENCY_WINDOW_MS });
+  sweepRetention(nowMs);
+  const untilMs = nowMs + IMAGE_IDEMPOTENCY_WINDOW_MS;
+  const previous = recentStarts.get(key);
+  if (previous && previous.handle !== handle) handleToContentKey.delete(previous.handle);
+  recentStarts.set(key, { handle, untilMs });
+  handleToContentKey.set(handle, { key, untilMs });
 }
 
-function claimFallback(handle: string): boolean {
+/** Drop the content key that would replay this handle. No-op when it was never stored. */
+function forgetHandle(handle: string, nowMs: number): void {
+  sweepRetention(nowMs);
+  const row = handleToContentKey.get(handle);
+  handleToContentKey.delete(handle);
+  if (!row) return;
+  const remembered = recentStarts.get(row.key);
+  if (remembered && remembered.handle === handle) recentStarts.delete(row.key);
+}
+
+function claimFallback(handle: string, nowMs: number): boolean {
+  sweepRetention(nowMs);
   if (fallbackClaims.has(handle)) return false;
-  fallbackClaims.add(handle);
+  fallbackClaims.set(handle, nowMs);
   return true;
 }
 
-function releaseFallback(handle: string): void {
+function releaseFallback(handle: string, nowMs: number): void {
+  sweepRetention(nowMs);
   fallbackClaims.delete(handle);
 }
 
@@ -756,6 +830,27 @@ function requestBudget(deadlineAt: number, nowMs: number): number {
   return Math.max(1, Math.min(IMAGE_GEMINI_TIMEOUT_MS, deadlineAt - nowMs));
 }
 
+/** False when a call started now cannot finish inside the deadline. */
+function hasCallTime(deadlineAt: number, nowMs: number): boolean {
+  return deadlineAt - nowMs >= IMAGE_MIN_CALL_MS;
+}
+
+async function deleteIfTime(input: {
+  interactionId: string;
+  fetchImpl: FetchLike;
+  apiKey: string;
+  deadlineAt: number;
+  nowMs: number;
+}): Promise<boolean> {
+  if (!hasCallTime(input.deadlineAt, input.nowMs)) return false;
+  return deleteInteraction({
+    interactionId: input.interactionId,
+    fetchImpl: input.fetchImpl,
+    apiKey: input.apiKey,
+    timeoutMs: requestBudget(input.deadlineAt, input.nowMs),
+  });
+}
+
 function imageParts(images: readonly ValidatedImage[]): Record<string, string>[] {
   const parts: Record<string, string>[] = [];
   for (const image of images) {
@@ -784,6 +879,7 @@ async function createInteraction(input: {
   const body = {
     model: input.model,
     background: true,
+    store: true,
     input: imageParts(input.images),
     response_format: { type: 'text', mime_type: 'application/json', schema: IMAGE_RESPONSE_SCHEMA },
   };
@@ -982,8 +1078,10 @@ export async function runImageStart(input: {
   const fallbackModel = distinctImageFallback(input.primaryModel, input.fallbackModel);
   const contentKey = imageContentKey(input.tokenHash, input.images);
   const remain = () => deadlineAt - clock.now();
+  const enoughForOneCreate = () => remain() >= timing.fallbackMinRemainingMs + IMAGE_MIN_CALL_MS;
 
   if (input.fallbackOf) {
+    if (!enoughForOneCreate()) return failedStart('timeout');
     return runFallbackOf({
       token: input.token,
       images: input.images,
@@ -993,7 +1091,8 @@ export async function runImageStart(input: {
       fetchImpl: input.fetchImpl,
       nowMs: clock.now(),
       contentKey,
-      timeoutMs: requestBudget(deadlineAt, clock.now()),
+      deadlineAt,
+      clock,
     });
   }
 
@@ -1012,8 +1111,14 @@ export async function runImageStart(input: {
     }
   }
 
+  if (!enoughForOneCreate()) return failedStart('timeout');
+
   const cap = consumeImageStartCap(input.tokenHash, startedAtMs);
   if (!cap.ok) return failedStart('rate_limited');
+  if (!hasCallTime(deadlineAt, clock.now())) {
+    refundImageStartCap(input.tokenHash, startedAtMs);
+    return failedStart('timeout');
+  }
 
   const primary = await createInteraction({
     model: input.primaryModel,
@@ -1023,7 +1128,7 @@ export async function runImageStart(input: {
     timeoutMs: requestBudget(deadlineAt, clock.now()),
   });
   if (!primary.ok) {
-    if (!fallbackModel || remain() < timing.fallbackMinRemainingMs) {
+    if (!fallbackModel || remain() < timing.fallbackMinRemainingMs || !hasCallTime(deadlineAt, clock.now())) {
       if (!ambiguousCreate(primary.code)) refundImageStartCap(input.tokenHash, startedAtMs);
       return failedStart(publicCode(primary.code));
     }
@@ -1051,11 +1156,12 @@ export async function runImageStart(input: {
       issuedAtMs,
     });
     if (!handle) {
-      const deleted = await deleteInteraction({
+      const deleted = await deleteIfTime({
         interactionId: created.interactionId,
         fetchImpl: input.fetchImpl,
         apiKey: input.apiKey,
-        timeoutMs: requestBudget(deadlineAt, clock.now()),
+        deadlineAt,
+        nowMs: clock.now(),
       });
       return failedStart('gemini_error', { fallbackStarted: true, deleted });
     }
@@ -1074,64 +1180,34 @@ export async function runImageStart(input: {
   ) {
     polls += 1;
     await clock.sleep(timing.earlyPollIntervalMs);
+    const untilEarlyEnd = earlyEnd - clock.now();
+    if (untilEarlyEnd < 1) break;
     const viewed = await readInteraction({
       interactionId: primary.interactionId,
       fetchImpl: input.fetchImpl,
       apiKey: input.apiKey,
-      timeoutMs: requestBudget(deadlineAt, clock.now()),
+      timeoutMs: Math.min(requestBudget(deadlineAt, clock.now()), untilEarlyEnd),
     });
-    if (!viewed.ok) break;
-    if (viewed.kind === 'in_progress') continue;
-    if (viewed.kind === 'completed') break;
-    const deleted = await deleteInteraction({
-      interactionId: primary.interactionId,
-      fetchImpl: input.fetchImpl,
-      apiKey: input.apiKey,
-      timeoutMs: requestBudget(deadlineAt, clock.now()),
-    });
-    const primaryFail: CreateCode = viewed.quota ? 'quota_exhausted' : 'gemini_error';
-    if (!fallbackModel || remain() < timing.fallbackMinRemainingMs) {
-      return failedStart(publicCode(primaryFail), { deleted });
-    }
-    const claimKey = `early:${primary.interactionId}`;
-    if (!claimFallback(claimKey)) return failedStart(publicCode(primaryFail), { deleted });
-    const created = await createInteraction({
-      model: fallbackModel,
-      images: input.images,
-      fetchImpl: input.fetchImpl,
-      apiKey: input.apiKey,
-      timeoutMs: requestBudget(deadlineAt, clock.now()),
-    });
-    if (!created.ok) {
-      if (created.code === 'quota_exhausted' || created.code === 'gemini_error') releaseFallback(claimKey);
-      return failedStart(combineFails(primaryFail, created.code), {
-        fallbackStarted: true,
-        earlyFallback: true,
-        deleted,
-      });
-    }
-    const issuedAtMs = clock.now();
-    const handle = issueImageHandle({
+    // A GET that lands after the window must not eat the fallback reserve.
+    if (clock.now() > earlyEnd) break;
+    if (!viewed.ok && viewed.code !== 'result_gone') break;
+    if (viewed.ok && viewed.kind === 'in_progress') continue;
+    if (viewed.ok && viewed.kind === 'completed') break;
+    const primaryFail: CreateCode =
+      viewed.ok && viewed.kind === 'failed' && viewed.quota ? 'quota_exhausted' : 'gemini_error';
+    return abandonPrimary({
       token: input.token,
-      interactionId: created.interactionId,
-      role: 'fallback',
-      modelId: fallbackModel,
-      imageCount: input.images.length,
+      images: input.images,
       apiKey: input.apiKey,
-      issuedAtMs,
+      interactionId: primary.interactionId,
+      primaryFail,
+      fallbackModel,
+      fetchImpl: input.fetchImpl,
+      deadlineAt,
+      clock,
+      contentKey,
+      fallbackMinRemainingMs: timing.fallbackMinRemainingMs,
     });
-    if (!handle) {
-      await deleteInteraction({
-        interactionId: created.interactionId,
-        fetchImpl: input.fetchImpl,
-        apiKey: input.apiKey,
-        timeoutMs: requestBudget(deadlineAt, clock.now()),
-      });
-      releaseFallback(claimKey);
-      return failedStart('gemini_error', { fallbackStarted: true, earlyFallback: true, deleted });
-    }
-    rememberStart(contentKey, handle, clock.now());
-    return { ok: true, handle, model: 'fallback', fallbackStarted: true, earlyFallback: true, deleted };
   }
 
   const issuedAtMs = clock.now();
@@ -1145,16 +1221,95 @@ export async function runImageStart(input: {
     issuedAtMs,
   });
   if (!handle) {
-    const deleted = await deleteInteraction({
+    const deleted = await deleteIfTime({
       interactionId: primary.interactionId,
       fetchImpl: input.fetchImpl,
       apiKey: input.apiKey,
-      timeoutMs: requestBudget(deadlineAt, clock.now()),
+      deadlineAt,
+      nowMs: clock.now(),
     });
     return failedStart('gemini_error', { deleted });
   }
   rememberStart(contentKey, handle, clock.now());
   return { ok: true, handle, model: 'primary', fallbackStarted: false, earlyFallback: false, deleted: false };
+}
+
+/**
+ * The primary interaction is already dead (failed, or 404 right after create).
+ * Best-effort delete, then one fallback create when time remains. Never mints
+ * a handle for the dead primary. The early claim is kept only when a fallback
+ * interaction id was created.
+ */
+async function abandonPrimary(input: {
+  token: string;
+  images: readonly ValidatedImage[];
+  apiKey: string;
+  interactionId: string;
+  primaryFail: CreateCode;
+  fallbackModel: string | null;
+  fetchImpl: FetchLike;
+  deadlineAt: number;
+  clock: ImageClock;
+  contentKey: string;
+  fallbackMinRemainingMs: number;
+}): Promise<ImageStartOutcome> {
+  const deleted = await deleteIfTime({
+    interactionId: input.interactionId,
+    fetchImpl: input.fetchImpl,
+    apiKey: input.apiKey,
+    deadlineAt: input.deadlineAt,
+    nowMs: input.clock.now(),
+  });
+  const remain = () => input.deadlineAt - input.clock.now();
+  if (!input.fallbackModel || remain() < input.fallbackMinRemainingMs) {
+    return failedStart(publicCode(input.primaryFail), { deleted });
+  }
+  const claimKey = `early:${input.interactionId}`;
+  if (!claimFallback(claimKey, input.clock.now())) {
+    return failedStart(publicCode(input.primaryFail), { deleted });
+  }
+  if (!hasCallTime(input.deadlineAt, input.clock.now())) {
+    releaseFallback(claimKey, input.clock.now());
+    return failedStart(publicCode(input.primaryFail), { deleted });
+  }
+  const created = await createInteraction({
+    model: input.fallbackModel,
+    images: input.images,
+    fetchImpl: input.fetchImpl,
+    apiKey: input.apiKey,
+    timeoutMs: requestBudget(input.deadlineAt, input.clock.now()),
+  });
+  if (!created.ok) {
+    releaseFallback(claimKey, input.clock.now());
+    return failedStart(combineFails(input.primaryFail, created.code), {
+      fallbackStarted: true,
+      earlyFallback: true,
+      deleted,
+    });
+  }
+  const issuedAtMs = input.clock.now();
+  const handle = issueImageHandle({
+    token: input.token,
+    interactionId: created.interactionId,
+    role: 'fallback',
+    modelId: input.fallbackModel,
+    imageCount: input.images.length,
+    apiKey: input.apiKey,
+    issuedAtMs,
+  });
+  if (!handle) {
+    await deleteIfTime({
+      interactionId: created.interactionId,
+      fetchImpl: input.fetchImpl,
+      apiKey: input.apiKey,
+      deadlineAt: input.deadlineAt,
+      nowMs: input.clock.now(),
+    });
+    releaseFallback(claimKey, input.clock.now());
+    return failedStart('gemini_error', { fallbackStarted: true, earlyFallback: true, deleted });
+  }
+  rememberStart(input.contentKey, handle, input.clock.now());
+  return { ok: true, handle, model: 'fallback', fallbackStarted: true, earlyFallback: true, deleted };
 }
 
 async function runFallbackOf(input: {
@@ -1166,23 +1321,26 @@ async function runFallbackOf(input: {
   fetchImpl: FetchLike;
   nowMs: number;
   contentKey: string;
-  timeoutMs: number;
+  deadlineAt: number;
+  clock: ImageClock;
 }): Promise<ImageStartOutcome> {
   const verified = verifyImageHandle(input.fallbackOf, input.token, input.apiKey, input.nowMs);
   if (!verified.ok || verified.role !== 'primary') return failedStart('invalid_handle');
   if (!input.fallbackModel) return failedStart('no_fallback');
-  if (!claimFallback(input.fallbackOf)) return failedStart('fallback_used');
+  if (!hasCallTime(input.deadlineAt, input.clock.now())) return failedStart('timeout');
+  if (!claimFallback(input.fallbackOf, input.clock.now())) return failedStart('fallback_used');
   const created = await createInteraction({
     model: input.fallbackModel,
     images: input.images,
     fetchImpl: input.fetchImpl,
     apiKey: input.apiKey,
-    timeoutMs: input.timeoutMs,
+    timeoutMs: requestBudget(input.deadlineAt, input.clock.now()),
   });
   if (!created.ok) {
-    if (created.code === 'quota_exhausted' || created.code === 'gemini_error') releaseFallback(input.fallbackOf);
+    releaseFallback(input.fallbackOf, input.clock.now());
     return failedStart(publicCode(created.code));
   }
+  const issuedAtMs = input.clock.now();
   const handle = issueImageHandle({
     token: input.token,
     interactionId: created.interactionId,
@@ -1190,25 +1348,28 @@ async function runFallbackOf(input: {
     modelId: input.fallbackModel,
     imageCount: input.images.length,
     apiKey: input.apiKey,
-    issuedAtMs: input.nowMs,
+    issuedAtMs,
   });
   if (!handle) {
-    const deleted = await deleteInteraction({
+    const deleted = await deleteIfTime({
       interactionId: created.interactionId,
       fetchImpl: input.fetchImpl,
       apiKey: input.apiKey,
-      timeoutMs: input.timeoutMs,
+      deadlineAt: input.deadlineAt,
+      nowMs: input.clock.now(),
     });
-    releaseFallback(input.fallbackOf);
+    releaseFallback(input.fallbackOf, input.clock.now());
     return failedStart('gemini_error', { deleted });
   }
-  const deleted = await deleteInteraction({
+  rememberStart(input.contentKey, handle, input.clock.now());
+  const deleted = await deleteIfTime({
     interactionId: verified.interactionId,
     fetchImpl: input.fetchImpl,
     apiKey: input.apiKey,
-    timeoutMs: input.timeoutMs,
+    deadlineAt: input.deadlineAt,
+    nowMs: input.clock.now(),
   });
-  rememberStart(input.contentKey, handle, input.nowMs);
+  if (deleted) forgetHandle(input.fallbackOf, input.clock.now());
   return { ok: true, handle, model: 'fallback', fallbackStarted: true, earlyFallback: false, deleted };
 }
 
@@ -1227,6 +1388,42 @@ function fallbackAvailableFor(input: {
   return input.nowMs - input.issuedAtMs >= input.afterMs;
 }
 
+/** DELETE after the client body has been written. Uses the leftover status deadline. */
+export async function finalizeImageStatusDelete(input: {
+  interactionId: string;
+  fetchImpl: FetchLike;
+  apiKey: string;
+  invocationStartedAtMs: number;
+  statusDeadlineMs?: number;
+  clock?: ImageClock;
+  handle?: string;
+}): Promise<boolean> {
+  const clock = input.clock ?? activeClock();
+  const deadlineAt = input.invocationStartedAtMs + (input.statusDeadlineMs ?? IMAGE_STATUS_DEADLINE_MS);
+  const remaining = deadlineAt - clock.now();
+  if (remaining < IMAGE_MIN_CALL_MS) return false;
+  try {
+    const deleted = await deleteInteraction({
+      interactionId: input.interactionId,
+      fetchImpl: input.fetchImpl,
+      apiKey: input.apiKey,
+      timeoutMs: Math.min(IMAGE_STATUS_DELETE_MAX_MS, remaining),
+    });
+    if (deleted && input.handle) forgetHandle(input.handle, clock.now());
+    return deleted;
+  } catch {
+    return false;
+  }
+}
+
+/** GET timeout keeps a delete reserve. Null when the deadline cannot hold a call. */
+function statusGetTimeout(remainingMs: number): number | null {
+  if (remainingMs < IMAGE_MIN_CALL_MS) return null;
+  const afterReserve = remainingMs - IMAGE_STATUS_DELETE_RESERVE_MS;
+  const timeout = Math.min(IMAGE_STATUS_GET_MAX_MS, Math.max(IMAGE_MIN_CALL_MS, afterReserve));
+  return Math.min(timeout, remainingMs);
+}
+
 export async function pollImage(input: {
   interactionId: string;
   role: ImageModelRole;
@@ -1239,13 +1436,25 @@ export async function pollImage(input: {
   primaryModel: string;
   fallbackModel: string;
   fallbackAfterMs?: number;
+  /** Start of the status invocation. The GET+DELETE budget is measured from here. */
+  invocationStartedAtMs?: number;
+  statusDeadlineMs?: number;
+  clock?: ImageClock;
+  /** When set, a successful terminal DELETE forgets the idempotency entry for this handle. */
+  handle?: string;
+  /** When true, return the terminal body without DELETE so the HTTP handler can write first. */
+  skipDelete?: boolean;
 }): Promise<ImagePollOutcome> {
+  const clock = input.clock ?? activeClock();
   const afterMs = input.fallbackAfterMs ?? IMAGE_FALLBACK_AFTER_MS;
+  const deadlineAt = (input.invocationStartedAtMs ?? clock.now()) + (input.statusDeadlineMs ?? IMAGE_STATUS_DEADLINE_MS);
+  const getTimeout = statusGetTimeout(deadlineAt - clock.now());
+  if (getTimeout == null) return { ok: false, code: 'timeout', deleted: false };
   const viewed = await readInteraction({
     interactionId: input.interactionId,
     fetchImpl: input.fetchImpl,
     apiKey: input.apiKey,
-    timeoutMs: IMAGE_GEMINI_TIMEOUT_MS,
+    timeoutMs: getTimeout,
   });
   if (!viewed.ok) return { ok: false, code: viewed.code, deleted: false };
   const available = (failed: boolean) =>
@@ -1258,47 +1467,55 @@ export async function pollImage(input: {
       afterMs,
       failed,
     });
+
+  const deleteForStatus = async (): Promise<boolean> => {
+    if (input.skipDelete) return false;
+    return finalizeImageStatusDelete({
+      interactionId: input.interactionId,
+      fetchImpl: input.fetchImpl,
+      apiKey: input.apiKey,
+      invocationStartedAtMs: input.invocationStartedAtMs ?? clock.now(),
+      statusDeadlineMs: input.statusDeadlineMs,
+      clock,
+      handle: input.handle,
+    });
+  };
+
   if (viewed.kind === 'in_progress') {
     return { ok: true, status: 'in_progress', fallbackAvailable: available(false), deleted: false };
   }
   if (viewed.kind === 'failed') {
-    const deleted = await deleteInteraction({
-      interactionId: input.interactionId,
-      fetchImpl: input.fetchImpl,
-      apiKey: input.apiKey,
-      timeoutMs: IMAGE_GEMINI_TIMEOUT_MS,
-    });
-    return {
-      ok: true,
-      status: 'failed',
-      errorCode: viewed.quota ? 'quota_exhausted' : 'gemini_failed',
+    const payload = {
+      ok: true as const,
+      status: 'failed' as const,
+      errorCode: viewed.quota ? ('quota_exhausted' as const) : ('gemini_failed' as const),
       fallbackAvailable: available(true),
-      deleted,
+      deleted: false,
     };
+    payload.deleted = await deleteForStatus();
+    return payload;
   }
   const source = extractCompletedModelSource(viewed.payload);
   const recipes = source == null ? null : normalizeImageModelSource(source, input.imageCount);
-  const deleted = await deleteInteraction({
-    interactionId: input.interactionId,
-    fetchImpl: input.fetchImpl,
-    apiKey: input.apiKey,
-    timeoutMs: IMAGE_GEMINI_TIMEOUT_MS,
-  });
   if (recipes == null) {
-    return {
-      ok: true,
-      status: 'failed',
-      errorCode: 'gemini_failed',
+    const payload = {
+      ok: true as const,
+      status: 'failed' as const,
+      errorCode: 'gemini_failed' as const,
       fallbackAvailable: available(true),
-      deleted,
+      deleted: false,
     };
+    payload.deleted = await deleteForStatus();
+    return payload;
   }
-  return {
-    ok: true,
-    status: 'completed',
+  const completed = {
+    ok: true as const,
+    status: 'completed' as const,
     recipes,
     model: input.role,
     modelId: input.modelId,
-    deleted,
+    deleted: false,
   };
+  completed.deleted = await deleteForStatus();
+  return completed;
 }

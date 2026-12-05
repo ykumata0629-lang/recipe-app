@@ -14,6 +14,7 @@ import {
   IMAGE_MODEL_DEFAULT,
   imageContentKey,
   imageNow,
+  finalizeImageStatusDelete,
   parseImageStartBody,
   pollImage,
   resetImageAnalyzeForTests,
@@ -22,7 +23,7 @@ import {
   verifyImageHandle,
   type ImageStartOutcome,
 } from './imageAnalyze';
-import { failure } from './messages';
+import { failure, imageFailure } from './messages';
 import { parseChatBody, runRecipeChat } from './recipeChat';
 import { CHAT_MAX_BODY_BYTES } from '../shared-generated/chat/recipeChat';
 import {
@@ -51,6 +52,12 @@ let bodyReadTimeoutMs = BODY_READ_TIMEOUT_MS;
 /** Test-only. Shortens the body read deadline; pass nothing to restore it. */
 export function setBodyReadTimeoutForTests(ms?: number): void {
   bodyReadTimeoutMs = ms ?? BODY_READ_TIMEOUT_MS;
+}
+let imageBodyReadTimeoutMs = IMAGE_BODY_READ_TIMEOUT_MS;
+
+/** Test-only. Shortens the image start body read; pass nothing to restore 20s. */
+export function setImageBodyReadTimeoutForTests(ms?: number): void {
+  imageBodyReadTimeoutMs = ms ?? IMAGE_BODY_READ_TIMEOUT_MS;
 }
 const LIMIT_WINDOW_MS = 10 * 60 * 1000;
 
@@ -86,6 +93,7 @@ export function resetExtractorLimiterForTests(): void {
   inflightStarts.clear();
   inflightImageStarts.clear();
   resetImageAnalyzeForTests();
+  imageBodyReadTimeoutMs = IMAGE_BODY_READ_TIMEOUT_MS;
 }
 
 function send(res: ServerResponse, status: number, body: unknown): void {
@@ -808,7 +816,7 @@ function logFromImageStart(outcome: ImageStartOutcome): ImageLogFields {
 }
 
 function clientImageStart(outcome: ImageStartOutcome): { status: number; body: unknown } {
-  if (!outcome.ok) return { status: imageHttpStatus(outcome.code), body: failure(outcome.code) };
+  if (!outcome.ok) return { status: imageHttpStatus(outcome.code), body: imageFailure(outcome.code) };
   return { status: 200, body: { ok: true, handle: outcome.handle, model: outcome.model } };
 }
 
@@ -821,8 +829,9 @@ async function handleImageStart(
   body: Record<string, unknown>,
   token: string,
   hash: string,
+  invocationStartedAt: number,
 ): Promise<void> {
-  const startedAt = imageNow();
+  const startedAt = invocationStartedAt;
   const reply = (status: number, payload: unknown, extra: ImageLogFields) => {
     replyImage(res, status, payload, { event: 'image_start', startedAt, ...extra });
   };
@@ -830,13 +839,13 @@ async function handleImageStart(
   const parsed = parseImageStartBody(body);
   if (!parsed.ok) {
     const status = parsed.code === 'consent_required' ? 403 : 400;
-    reply(status, failure(parsed.code), { images: 0, bytes: 0, ...quiet });
+    reply(status, imageFailure(parsed.code), { images: 0, bytes: 0, ...quiet });
     return;
   }
   const baseLog = { images: parsed.images.length, bytes: parsed.totalBytes };
   const apiKey = process.env.RECIPE_GEMINI_API_KEY?.trim() ?? '';
   if (!apiKey) {
-    reply(503, failure('gemini_not_configured'), { ...baseLog, ...quiet });
+    reply(503, imageFailure('gemini_not_configured'), { ...baseLog, ...quiet });
     return;
   }
   const models = imageModelConfig();
@@ -882,8 +891,13 @@ async function handleImageStart(
 }
 
 /** One GET poll. Expired handles are 410. Any other verify failure is 400. */
-async function handleImageStatus(req: IncomingMessage, res: ServerResponse, hashes: readonly string[]): Promise<void> {
-  const startedAt = imageNow();
+async function handleImageStatus(
+  req: IncomingMessage,
+  res: ServerResponse,
+  hashes: readonly string[],
+  invocationStartedAt: number,
+): Promise<void> {
+  const startedAt = invocationStartedAt;
   const quiet = { fallback: false, earlyFallback: false, deleted: false };
   const reply = (status: number, payload: unknown, extra: ImageLogFields = quiet) => {
     replyImage(res, status, payload, { event: 'image_status', startedAt, ...extra });
@@ -891,7 +905,7 @@ async function handleImageStatus(req: IncomingMessage, res: ServerResponse, hash
   const auth = authenticate(req, res, hashes, (status, payload) => reply(status, payload, quiet));
   if (!auth) return;
   if (!statusLimiter.check(auth.hash, imageNow()).ok) {
-    reply(429, failure('rate_limited'), quiet);
+    reply(429, imageFailure('rate_limited'), quiet);
     return;
   }
 
@@ -900,25 +914,25 @@ async function handleImageStatus(req: IncomingMessage, res: ServerResponse, hash
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     handle = url.searchParams.get('handle') ?? '';
   } catch {
-    reply(400, failure('invalid_handle'), quiet);
+    reply(400, imageFailure('invalid_handle'), quiet);
     return;
   }
   if (!handle) {
-    reply(400, failure('invalid_handle'), quiet);
+    reply(400, imageFailure('invalid_handle'), quiet);
     return;
   }
   const apiKey = process.env.RECIPE_GEMINI_API_KEY?.trim() ?? '';
   if (!apiKey) {
-    reply(503, failure('gemini_not_configured'), quiet);
+    reply(503, imageFailure('gemini_not_configured'), quiet);
     return;
   }
   const verified = verifyImageHandle(handle, auth.token, apiKey, imageNow());
   if (!verified.ok) {
     if (verified.code === 'expired_handle') {
-      reply(410, failure('expired_handle'), quiet);
+      reply(410, imageFailure('expired_handle'), quiet);
       return;
     }
-    reply(400, failure('invalid_handle'), quiet);
+    reply(400, imageFailure('invalid_handle'), quiet);
     return;
   }
   const models = imageModelConfig();
@@ -933,12 +947,15 @@ async function handleImageStatus(req: IncomingMessage, res: ServerResponse, hash
     nowMs: imageNow(),
     primaryModel: models.primary,
     fallbackModel: models.fallback,
+    invocationStartedAtMs: invocationStartedAt,
+    handle,
+    skipDelete: true,
   });
   const common = { images: verified.imageCount, model: verified.role, earlyFallback: false };
   if (!polled.ok) {
     const status =
       polled.code === 'result_gone' ? 410 : polled.code === 'timeout' ? 504 : polled.code === 'quota_exhausted' ? 429 : 502;
-    reply(status, failure(polled.code), { ...common, fallback: false, deleted: false });
+    reply(status, imageFailure(polled.code), { ...common, fallback: false, deleted: false });
     return;
   }
   if (polled.status === 'in_progress') {
@@ -949,25 +966,36 @@ async function handleImageStatus(req: IncomingMessage, res: ServerResponse, hash
     );
     return;
   }
-  if (polled.status === 'failed') {
-    reply(
-      200,
-      { ok: true, status: 'failed', errorCode: polled.errorCode, fallbackAvailable: polled.fallbackAvailable },
-      { ...common, fallback: polled.fallbackAvailable, deleted: polled.deleted },
-    );
-    return;
-  }
-  reply(
-    200,
-    {
-      ok: true,
-      status: 'completed',
-      recipes: polled.recipes,
-      model: polled.model,
-      modelId: polled.modelId,
-    },
-    { ...common, model: polled.model, fallback: false, recipes: polled.recipes.length, deleted: polled.deleted },
-  );
+  const body =
+    polled.status === 'failed'
+      ? { ok: true, status: 'failed' as const, errorCode: polled.errorCode, fallbackAvailable: polled.fallbackAvailable }
+      : {
+          ok: true,
+          status: 'completed' as const,
+          recipes: polled.recipes,
+          model: polled.model,
+          modelId: polled.modelId,
+        };
+  // Write the only copy of the result before DELETE. A later poll is 410 result_gone.
+  send(res, 200, body);
+  const deleted = await finalizeImageStatusDelete({
+    interactionId: verified.interactionId,
+    fetchImpl: fetch,
+    apiKey,
+    invocationStartedAtMs: invocationStartedAt,
+    handle,
+  });
+  logImageAnalyze({
+    event: 'image_status',
+    status: 200,
+    images: verified.imageCount,
+    model: polled.status === 'completed' ? polled.model : verified.role,
+    fallback: polled.status === 'failed' ? polled.fallbackAvailable : false,
+    earlyFallback: false,
+    recipes: polled.status === 'completed' ? polled.recipes.length : undefined,
+    deleted,
+    durationMs: Math.max(0, imageNow() - startedAt),
+  });
 }
 
 /**
@@ -976,6 +1004,7 @@ async function handleImageStatus(req: IncomingMessage, res: ServerResponse, hash
  */
 export async function handleExtractorRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
   try {
+    const invocationStartedAt = imageNow();
     const route = routeOf(pathnameOf(req));
     if (route === 'health' && req.method === 'GET') {
       send(res, 200, { ok: true });
@@ -1006,7 +1035,7 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
         send(res, 405, failure('method_not_allowed'));
         return;
       }
-      await handleImageStatus(req, res, config.hashes);
+      await handleImageStatus(req, res, config.hashes, invocationStartedAt);
       return;
     }
 
@@ -1021,7 +1050,7 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
 
     const maxBody =
       route === 'recipe_chat' ? CHAT_MAX_BODY_BYTES : route === 'image_start' ? IMAGE_MAX_BODY_BYTES : MAX_BODY;
-    const readTimeout = route === 'image_start' ? IMAGE_BODY_READ_TIMEOUT_MS : bodyReadTimeoutMs;
+    const readTimeout = route === 'image_start' ? imageBodyReadTimeoutMs : bodyReadTimeoutMs;
     const advertised = Number(req.headers['content-length'] ?? '');
     if (Number.isFinite(advertised) && advertised > maxBody) {
       send(res, 413, failure('request_too_large'));
@@ -1089,7 +1118,7 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
         send(res, 400, failure('invalid_json'));
         return;
       }
-      await handleImageStart(res, parsed as Record<string, unknown>, auth.token, auth.hash);
+      await handleImageStart(res, parsed as Record<string, unknown>, auth.token, auth.hash, invocationStartedAt);
       return;
     }
 
