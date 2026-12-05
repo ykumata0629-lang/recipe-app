@@ -15,6 +15,12 @@
     },
     "api/video-analyze/status.ts": {
       "maxDuration": 30
+    },
+    "api/image-analyze/start.ts": {
+      "maxDuration": 30
+    },
+    "api/image-analyze/status.ts": {
+      "maxDuration": 30
     }
   }
 }

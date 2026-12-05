@@ -7,6 +7,7 @@ import {
 } from '@/src/shared/youtube/derivedFields';
 import {
   fromColumns,
+  isUserOwnedGeminiSource,
   isValidGeminiVideoApiColumns,
   toColumns,
 } from '@/src/shared/youtube/geminiProvenance';
@@ -34,7 +35,27 @@ import type {
 /** YouTube and Gemini video provenance cannot replace each other on update. */
 const API_SOURCE_SWITCH_MESSAGE = 'YouTube由来とGemini動画由来は切り替えできません';
 
-type StoredApiColumns = YoutubeApiColumns | GeminiVideoApiColumns;
+/**
+ * Columns already stored for a magazine-image recipe. Round-tripped on edit
+ * when the client omits `api`. Not part of the client create/update payload.
+ */
+type GeminiImageStoredColumns = {
+  api_source: 'gemini_image';
+  api_video_id: string | null;
+  api_channel_title: string | null;
+  api_fetched_at: string | null;
+  api_expires_at: string | null;
+};
+
+type StoredApiColumns = YoutubeApiColumns | GeminiVideoApiColumns | GeminiImageStoredColumns;
+
+type PersistColumns = {
+  api_source: string;
+  api_video_id: string | null;
+  api_channel_title: string | null;
+  api_fetched_at: string | null;
+  api_expires_at: string | null;
+};
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -101,16 +122,19 @@ function originForWrite(
   return 'api';
 }
 
-/** YouTube columns as-is. Gemini model id is written into api_channel_title. */
-function columnsForPersist(api: StoredApiColumns | null): {
-  api_source: string;
-  api_video_id: string;
-  api_channel_title: string | null;
-  api_fetched_at: string;
-  api_expires_at: string | null;
-} | null {
+/** YouTube columns as-is. Gemini model id is written into api_channel_title. gemini_image is copied unchanged. */
+function columnsForPersist(api: StoredApiColumns | null): PersistColumns | null {
   if (api == null) return null;
   if (api.api_source === 'gemini_video') return toColumns(api);
+  if (api.api_source === 'gemini_image') {
+    return {
+      api_source: api.api_source,
+      api_video_id: api.api_video_id,
+      api_channel_title: api.api_channel_title,
+      api_fetched_at: api.api_fetched_at,
+      api_expires_at: api.api_expires_at,
+    };
+  }
   return api;
 }
 
@@ -118,6 +142,7 @@ function columnsForPersist(api: StoredApiColumns | null): {
  * Accept valid YouTube provenance or valid Gemini video provenance.
  * Null clears stored API columns. Anything else is rejected.
  * YouTube validation is unchanged: a Gemini object never satisfies it.
+ * A client-supplied gemini_image payload is rejected. PR2 will enable it.
  */
 function apiForWrite(api: RecipeInput['api'], now: Date): StoredApiColumns | null {
   if (api == null) return null;
@@ -152,6 +177,15 @@ async function readStoredApi(id: string): Promise<StoredApiColumns | null> {
     [id],
   );
   if (!row || row.api_source == null || row.api_source === '') return null;
+  if (row.api_source === 'gemini_image') {
+    return {
+      api_source: 'gemini_image',
+      api_video_id: row.api_video_id,
+      api_channel_title: row.api_channel_title,
+      api_fetched_at: row.api_fetched_at,
+      api_expires_at: row.api_expires_at,
+    };
+  }
   if (row.api_source === 'gemini_video') {
     const candidate = fromColumns({
       api_source: 'gemini_video',
@@ -490,7 +524,7 @@ export async function softDeleteRecipe(id: string): Promise<void> {
       [id],
     );
     if (!row) return;
-    // Only YouTube API rows lose their body. gemini_video and manual stay intact.
+    // Only YouTube API rows lose their body. gemini_video, gemini_image, and manual stay intact.
     // Clearing and the delete mark commit together, so a failure leaves neither.
     if (row.api_source === 'youtube') {
       await clearApiDerivedContentIn(db, id, CLEARED_YOUTUBE_TITLE);
@@ -541,6 +575,26 @@ export async function purgeExpiredYoutubeData(now: Date = new Date()): Promise<n
   return cleared;
 }
 
+/**
+ * Magazine-image rows only drop api_* columns. Title and ingredients stay.
+ * YouTube and gemini_video keep the full clear, including the cleared title.
+ */
+function clearGeminiImageApiColumns(id: string): Promise<void> {
+  return withWriteTransaction(async (db) => {
+    await db.runAsync(
+      `UPDATE recipes SET
+        api_source = NULL,
+        api_video_id = NULL,
+        api_channel_title = NULL,
+        api_fetched_at = NULL,
+        api_expires_at = NULL,
+        updated_at = ?
+       WHERE id = ?`,
+      [nowIso(), id],
+    );
+  });
+}
+
 /** Explicit user action: remove API-derived content immediately. Notes and source_url stay. */
 export async function clearYoutubeDerivedData(id: string): Promise<void> {
   const db = await getDb();
@@ -548,6 +602,10 @@ export async function clearYoutubeDerivedData(id: string): Promise<void> {
     `SELECT api_source FROM recipes WHERE id = ?`,
     [id],
   );
-  if (!row || (row.api_source !== 'youtube' && row.api_source !== 'gemini_video')) return;
+  if (!row || (row.api_source !== 'youtube' && !isUserOwnedGeminiSource(row.api_source))) return;
+  if (row.api_source === 'gemini_image') {
+    await clearGeminiImageApiColumns(id);
+    return;
+  }
   await clearApiDerivedContent(id, CLEARED_YOUTUBE_TITLE);
 }

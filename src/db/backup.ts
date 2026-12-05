@@ -11,6 +11,7 @@ import {
   type BackupTag,
   type RestoreResult,
 } from '@/src/lib/backup';
+import { isUserOwnedGeminiSource } from '@/src/shared/youtube/geminiProvenance';
 
 import { getDb } from './client';
 import { purgeExpiredYoutubeData } from './recipes';
@@ -119,9 +120,9 @@ function toPortableRecipe(
     minutes_origin: asOrigin(row.minutes_origin),
     image_origin: asOrigin(row.image_origin),
   };
-  // YouTube API rows lose their body. gemini_video is user-owned and is exported
-  // like a manual recipe: body kept, needsRefetch false, no api_* keys.
-  if (row.api_source != null && row.api_source.trim() !== '' && row.api_source !== 'gemini_video') {
+  // YouTube API rows lose their body. gemini_video and gemini_image are user-owned
+  // and are exported like a manual recipe: body kept, needsRefetch false, no api_* keys.
+  if (row.api_source != null && row.api_source.trim() !== '' && !isUserOwnedGeminiSource(row.api_source)) {
     return sanitizeApiDerivedRecipe(shared);
   }
   return {

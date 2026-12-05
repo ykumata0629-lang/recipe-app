@@ -5,7 +5,25 @@ import { createRateLimiter } from './abuse';
 import { lookupAddresses } from './dnsLookup';
 import { extractRecipeFromUrl } from './extract';
 import { emitEvent } from './httpUtil';
-import { failure } from './messages';
+import {
+  IMAGE_BODY_READ_TIMEOUT_MS,
+  IMAGE_FALLBACK_MODEL_DEFAULT,
+  IMAGE_MAX_BODY_BYTES,
+  IMAGE_MAX_COUNT,
+  IMAGE_MAX_TOTAL_DECODED_BYTES,
+  IMAGE_MODEL_DEFAULT,
+  imageContentKey,
+  imageNow,
+  finalizeImageStatusDelete,
+  parseImageStartBody,
+  pollImage,
+  resetImageAnalyzeForTests,
+  resolveImageModel,
+  runImageStart,
+  verifyImageHandle,
+  type ImageStartOutcome,
+} from './imageAnalyze';
+import { failure, imageFailure } from './messages';
 import { parseChatBody, runRecipeChat } from './recipeChat';
 import { CHAT_MAX_BODY_BYTES } from '../shared-generated/chat/recipeChat';
 import {
@@ -35,6 +53,12 @@ let bodyReadTimeoutMs = BODY_READ_TIMEOUT_MS;
 export function setBodyReadTimeoutForTests(ms?: number): void {
   bodyReadTimeoutMs = ms ?? BODY_READ_TIMEOUT_MS;
 }
+let imageBodyReadTimeoutMs = IMAGE_BODY_READ_TIMEOUT_MS;
+
+/** Test-only. Shortens the image start body read; pass nothing to restore 20s. */
+export function setImageBodyReadTimeoutForTests(ms?: number): void {
+  imageBodyReadTimeoutMs = ms ?? IMAGE_BODY_READ_TIMEOUT_MS;
+}
 const LIMIT_WINDOW_MS = 10 * 60 * 1000;
 
 /*
@@ -43,11 +67,12 @@ const LIMIT_WINDOW_MS = 10 * 60 * 1000;
  * the accepted token, not the socket address: behind Vercel the socket peer
  * is a proxy, so an IP key would put every caller in one bucket.
  */
-/** extract, plan, and start. */
+/** extract, plan, video start, and image start. */
 const limiter = createRateLimiter({ limit: 30, windowMs: LIMIT_WINDOW_MS });
 /**
  * status polls. The app polls each clip every 8 s (75 per 10 min) and runs up
  * to 8 clips, so 600 per 10 min covers a full plan with no 429.
+ * Image status uses this same limiter.
  */
 const statusLimiter = createRateLimiter({ limit: 600, windowMs: LIMIT_WINDOW_MS });
 /**
@@ -59,13 +84,16 @@ const authFailureLimiter = createRateLimiter({ limit: 20, windowMs: LIMIT_WINDOW
 /** recipe-chat turns. Separate from extract so a long conversation does not block imports. */
 const chatLimiter = createRateLimiter({ limit: 40, windowMs: LIMIT_WINDOW_MS });
 
-/** Test-only. Clears the per-process limiters and in-flight starts. */
+/** Test-only. Clears the per-process limiters, in-flight starts, and image caps. */
 export function resetExtractorLimiterForTests(): void {
   limiter.reset();
   statusLimiter.reset();
   authFailureLimiter.reset();
   chatLimiter.reset();
   inflightStarts.clear();
+  inflightImageStarts.clear();
+  resetImageAnalyzeForTests();
+  imageBodyReadTimeoutMs = IMAGE_BODY_READ_TIMEOUT_MS;
 }
 
 function send(res: ServerResponse, status: number, body: unknown): void {
@@ -207,12 +235,23 @@ function pathnameOf(req: IncomingMessage): string {
 
 function routeOf(
   path: string,
-): 'health' | 'extract' | 'video_plan' | 'video_start' | 'video_status' | 'recipe_chat' | 'other' {
+):
+  | 'health'
+  | 'extract'
+  | 'video_plan'
+  | 'video_start'
+  | 'video_status'
+  | 'image_start'
+  | 'image_status'
+  | 'recipe_chat'
+  | 'other' {
   if (path === '/health') return 'health';
   if (path === '/extract' || path === '/api/extract' || path === '/') return 'extract';
   if (path === '/video-analyze/plan' || path === '/api/video-analyze/plan') return 'video_plan';
   if (path === '/video-analyze/start' || path === '/api/video-analyze/start') return 'video_start';
   if (path === '/video-analyze/status' || path === '/api/video-analyze/status') return 'video_status';
+  if (path === '/image-analyze/start' || path === '/api/image-analyze/start') return 'image_start';
+  if (path === '/image-analyze/status' || path === '/api/image-analyze/status') return 'image_status';
   if (path === '/recipe-chat' || path === '/api/recipe-chat') return 'recipe_chat';
   return 'other';
 }
@@ -348,6 +387,12 @@ type Reply = { status: number; body: unknown };
  * interaction. Per-instance only, like the idempotency map.
  */
 const inflightStarts = new Map<string, Promise<Reply>>();
+
+/**
+ * Identical image starts waiting on Gemini, keyed by image content hash.
+ * fallbackOf does not use this map: a repeated primary handle is fallback_used.
+ */
+const inflightImageStarts = new Map<string, Promise<ImageWork>>();
 
 /**
  * Clip plan. Duration comes from the body or, when absent and a YouTube key
@@ -665,12 +710,301 @@ async function handleRecipeChat(res: ServerResponse, body: Record<string, unknow
   );
 }
 
+type ImageLogEvent = 'image_start' | 'image_status';
+
+type ImageLogFields = {
+  images?: number | null;
+  bytes?: number | null;
+  model?: 'primary' | 'fallback' | null;
+  fallback?: boolean | null;
+  earlyFallback?: boolean | null;
+  recipes?: number | null;
+  deleted?: boolean | null;
+};
+
+type ImageWork = {
+  status: number;
+  body: unknown;
+  log: ImageLogFields;
+};
+
+function imageModelConfig(): { primary: string; fallback: string } {
+  return {
+    primary: resolveImageModel(process.env.GEMINI_IMAGE_MODEL, IMAGE_MODEL_DEFAULT),
+    fallback: resolveImageModel(process.env.GEMINI_IMAGE_FALLBACK_MODEL, IMAGE_FALLBACK_MODEL_DEFAULT),
+  };
+}
+
+function imageHttpStatus(code: string): number {
+  if (code === 'rate_limited' || code === 'quota_exhausted') return 429;
+  if (code === 'timeout') return 504;
+  if (code === 'no_fallback' || code === 'fallback_used') return 409;
+  if (code === 'invalid_handle') return 400;
+  return 502;
+}
+
+/** Allowlisted fields only. Never a handle, token, key, image byte, or model text. */
+function logImageAnalyze(fields: {
+  event: ImageLogEvent;
+  status: number;
+  error?: string | null;
+  durationMs: number;
+} & ImageLogFields): void {
+  const line: Record<string, string | number | boolean> = {
+    event: fields.event,
+    status: fields.status,
+  };
+  if (typeof fields.error === 'string' && /^[a-z0-9_]+$/.test(fields.error)) line.error = fields.error;
+  if (
+    typeof fields.images === 'number' &&
+    Number.isInteger(fields.images) &&
+    fields.images >= 0 &&
+    fields.images <= IMAGE_MAX_COUNT
+  ) {
+    line.images = fields.images;
+  }
+  if (
+    typeof fields.bytes === 'number' &&
+    Number.isInteger(fields.bytes) &&
+    fields.bytes >= 0 &&
+    fields.bytes <= IMAGE_MAX_TOTAL_DECODED_BYTES
+  ) {
+    line.bytes = fields.bytes;
+  }
+  if (fields.model === 'primary' || fields.model === 'fallback') line.model = fields.model;
+  if (typeof fields.fallback === 'boolean') line.fallback = fields.fallback;
+  if (typeof fields.earlyFallback === 'boolean') line.earlyFallback = fields.earlyFallback;
+  if (typeof fields.recipes === 'number' && Number.isInteger(fields.recipes) && fields.recipes >= 0 && fields.recipes <= 5) {
+    line.recipes = fields.recipes;
+  }
+  if (typeof fields.deleted === 'boolean') line.deleted = fields.deleted;
+  if (Number.isFinite(fields.durationMs) && fields.durationMs >= 0) {
+    line.durationMs = Math.round(fields.durationMs);
+  }
+  console.log(JSON.stringify(line));
+}
+
+function replyImage(
+  res: ServerResponse,
+  httpStatus: number,
+  body: unknown,
+  meta: { event: ImageLogEvent; startedAt: number } & ImageLogFields,
+): void {
+  logImageAnalyze({
+    event: meta.event,
+    status: httpStatus,
+    error: failureCode(body),
+    images: meta.images,
+    bytes: meta.bytes,
+    model: meta.model,
+    fallback: meta.fallback,
+    earlyFallback: meta.earlyFallback,
+    recipes: meta.recipes,
+    deleted: meta.deleted,
+    durationMs: Math.max(0, imageNow() - meta.startedAt),
+  });
+  send(res, httpStatus, body);
+}
+
+function logFromImageStart(outcome: ImageStartOutcome): ImageLogFields {
+  return {
+    model: outcome.ok ? outcome.model : null,
+    fallback: outcome.fallbackStarted,
+    earlyFallback: outcome.earlyFallback,
+    deleted: outcome.deleted,
+  };
+}
+
+function clientImageStart(outcome: ImageStartOutcome): { status: number; body: unknown } {
+  if (!outcome.ok) return { status: imageHttpStatus(outcome.code), body: imageFailure(outcome.code) };
+  return { status: 200, body: { ok: true, handle: outcome.handle, model: outcome.model } };
+}
+
+/**
+ * One background image interaction. Daily caps are separate from video and
+ * live only in this process. The client body never includes `deleted`.
+ */
+async function handleImageStart(
+  res: ServerResponse,
+  body: Record<string, unknown>,
+  token: string,
+  hash: string,
+  invocationStartedAt: number,
+): Promise<void> {
+  const startedAt = invocationStartedAt;
+  const reply = (status: number, payload: unknown, extra: ImageLogFields) => {
+    replyImage(res, status, payload, { event: 'image_start', startedAt, ...extra });
+  };
+  const quiet = { fallback: false, earlyFallback: false, deleted: false };
+  const parsed = parseImageStartBody(body);
+  if (!parsed.ok) {
+    const status = parsed.code === 'consent_required' ? 403 : 400;
+    reply(status, imageFailure(parsed.code), { images: 0, bytes: 0, ...quiet });
+    return;
+  }
+  const baseLog = { images: parsed.images.length, bytes: parsed.totalBytes };
+  const apiKey = process.env.RECIPE_GEMINI_API_KEY?.trim() ?? '';
+  if (!apiKey) {
+    reply(503, imageFailure('gemini_not_configured'), { ...baseLog, ...quiet });
+    return;
+  }
+  const models = imageModelConfig();
+  const run = (): Promise<ImageStartOutcome> =>
+    runImageStart({
+      token,
+      tokenHash: hash,
+      images: parsed.images,
+      apiKey,
+      primaryModel: models.primary,
+      fallbackModel: models.fallback,
+      fetchImpl: fetch,
+      startedAtMs: startedAt,
+      fallbackOf: parsed.fallbackOf,
+    });
+
+  if (parsed.fallbackOf) {
+    const outcome = await run();
+    const mapped = clientImageStart(outcome);
+    reply(mapped.status, mapped.body, { ...baseLog, ...logFromImageStart(outcome) });
+    return;
+  }
+
+  const key = imageContentKey(hash, parsed.images);
+  const pending = inflightImageStarts.get(key);
+  if (pending) {
+    const shared = await pending;
+    reply(shared.status, shared.body, { ...baseLog, ...shared.log });
+    return;
+  }
+  const work = run().then((outcome) => {
+    const mapped = clientImageStart(outcome);
+    return { status: mapped.status, body: mapped.body, log: logFromImageStart(outcome) };
+  });
+  inflightImageStarts.set(key, work);
+  let result: ImageWork;
+  try {
+    result = await work;
+  } finally {
+    inflightImageStarts.delete(key);
+  }
+  reply(result.status, result.body, { ...baseLog, ...result.log });
+}
+
+/** One GET poll. Expired handles are 410. Any other verify failure is 400. */
+async function handleImageStatus(
+  req: IncomingMessage,
+  res: ServerResponse,
+  hashes: readonly string[],
+  invocationStartedAt: number,
+): Promise<void> {
+  const startedAt = invocationStartedAt;
+  const quiet = { fallback: false, earlyFallback: false, deleted: false };
+  const reply = (status: number, payload: unknown, extra: ImageLogFields = quiet) => {
+    replyImage(res, status, payload, { event: 'image_status', startedAt, ...extra });
+  };
+  const auth = authenticate(req, res, hashes, (status, payload) => reply(status, payload, quiet));
+  if (!auth) return;
+  if (!statusLimiter.check(auth.hash, imageNow()).ok) {
+    reply(429, imageFailure('rate_limited'), quiet);
+    return;
+  }
+
+  let handle = '';
+  try {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    handle = url.searchParams.get('handle') ?? '';
+  } catch {
+    reply(400, imageFailure('invalid_handle'), quiet);
+    return;
+  }
+  if (!handle) {
+    reply(400, imageFailure('invalid_handle'), quiet);
+    return;
+  }
+  const apiKey = process.env.RECIPE_GEMINI_API_KEY?.trim() ?? '';
+  if (!apiKey) {
+    reply(503, imageFailure('gemini_not_configured'), quiet);
+    return;
+  }
+  const verified = verifyImageHandle(handle, auth.token, apiKey, imageNow());
+  if (!verified.ok) {
+    if (verified.code === 'expired_handle') {
+      reply(410, imageFailure('expired_handle'), quiet);
+      return;
+    }
+    reply(400, imageFailure('invalid_handle'), quiet);
+    return;
+  }
+  const models = imageModelConfig();
+  const polled = await pollImage({
+    interactionId: verified.interactionId,
+    role: verified.role,
+    modelId: verified.modelId,
+    imageCount: verified.imageCount,
+    issuedAtMs: verified.issuedAtMs,
+    fetchImpl: fetch,
+    apiKey,
+    nowMs: imageNow(),
+    primaryModel: models.primary,
+    fallbackModel: models.fallback,
+    invocationStartedAtMs: invocationStartedAt,
+    handle,
+    skipDelete: true,
+  });
+  const common = { images: verified.imageCount, model: verified.role, earlyFallback: false };
+  if (!polled.ok) {
+    const status =
+      polled.code === 'result_gone' ? 410 : polled.code === 'timeout' ? 504 : polled.code === 'quota_exhausted' ? 429 : 502;
+    reply(status, imageFailure(polled.code), { ...common, fallback: false, deleted: false });
+    return;
+  }
+  if (polled.status === 'in_progress') {
+    reply(
+      200,
+      { ok: true, status: 'in_progress', fallbackAvailable: polled.fallbackAvailable },
+      { ...common, fallback: polled.fallbackAvailable, deleted: false },
+    );
+    return;
+  }
+  const body =
+    polled.status === 'failed'
+      ? { ok: true, status: 'failed' as const, errorCode: polled.errorCode, fallbackAvailable: polled.fallbackAvailable }
+      : {
+          ok: true,
+          status: 'completed' as const,
+          recipes: polled.recipes,
+          model: polled.model,
+          modelId: polled.modelId,
+        };
+  // Write the only copy of the result before DELETE. A later poll is 410 result_gone.
+  send(res, 200, body);
+  const deleted = await finalizeImageStatusDelete({
+    interactionId: verified.interactionId,
+    fetchImpl: fetch,
+    apiKey,
+    invocationStartedAtMs: invocationStartedAt,
+    handle,
+  });
+  logImageAnalyze({
+    event: 'image_status',
+    status: 200,
+    images: verified.imageCount,
+    model: polled.status === 'completed' ? polled.model : verified.role,
+    fallback: polled.status === 'failed' ? polled.fallbackAvailable : false,
+    earlyFallback: false,
+    recipes: polled.status === 'completed' ? polled.recipes.length : undefined,
+    deleted,
+    durationMs: Math.max(0, imageNow() - startedAt),
+  });
+}
+
 /**
  * Shared by the local server and the Vercel Node function.
  * Never logs the URL, query, body, bearer token, or API key.
  */
 export async function handleExtractorRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
   try {
+    const invocationStartedAt = imageNow();
     const route = routeOf(pathnameOf(req));
     if (route === 'health' && req.method === 'GET') {
       send(res, 200, { ok: true });
@@ -696,6 +1030,15 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
       return;
     }
 
+    if (route === 'image_status') {
+      if (req.method !== 'GET') {
+        send(res, 405, failure('method_not_allowed'));
+        return;
+      }
+      await handleImageStatus(req, res, config.hashes, invocationStartedAt);
+      return;
+    }
+
     if (req.method !== 'POST') {
       send(res, 405, failure('method_not_allowed'));
       return;
@@ -705,7 +1048,9 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
       return;
     }
 
-    const maxBody = route === 'recipe_chat' ? CHAT_MAX_BODY_BYTES : MAX_BODY;
+    const maxBody =
+      route === 'recipe_chat' ? CHAT_MAX_BODY_BYTES : route === 'image_start' ? IMAGE_MAX_BODY_BYTES : MAX_BODY;
+    const readTimeout = route === 'image_start' ? imageBodyReadTimeoutMs : bodyReadTimeoutMs;
     const advertised = Number(req.headers['content-length'] ?? '');
     if (Number.isFinite(advertised) && advertised > maxBody) {
       send(res, 413, failure('request_too_large'));
@@ -715,7 +1060,7 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
 
     let raw: string;
     try {
-      raw = await readLimited(req, maxBody, bodyReadTimeoutMs);
+      raw = await readLimited(req, maxBody, readTimeout);
     } catch (error) {
       const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
       if (code === 'too_large') {
@@ -765,6 +1110,15 @@ export async function handleExtractorRequest(req: IncomingMessage, res: ServerRe
       const record = parsed as Record<string, unknown>;
       if (route === 'video_plan') await handleVideoPlan(res, record);
       else await handleVideoStart(res, record, auth.token, auth.hash);
+      return;
+    }
+
+    if (route === 'image_start') {
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        send(res, 400, failure('invalid_json'));
+        return;
+      }
+      await handleImageStart(res, parsed as Record<string, unknown>, auth.token, auth.hash, invocationStartedAt);
       return;
     }
 

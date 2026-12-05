@@ -78,3 +78,12 @@ export function isValidGeminiVideoApiColumns(
   if (Number.isNaN(fetched) || fetched > now.getTime() + FETCHED_AT_FUTURE_SKEW_MS) return false;
   return true;
 }
+
+/**
+ * Saved Gemini output the user owns after import.
+ * `gemini_video` and `gemini_image` are kept by auto-purge and by backup export.
+ * This does not accept a row for create or update. Saving `gemini_image` is a later change.
+ */
+export function isUserOwnedGeminiSource(source: string | null | undefined): boolean {
+  return source === 'gemini_video' || source === 'gemini_image';
+}
