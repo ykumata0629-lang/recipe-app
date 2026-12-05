@@ -29,7 +29,13 @@ describe('preparePageImages', () => {
     const manipulate: ManipulateFn = async (_uri, actions, options) => {
       seen.push({ actions, compress: options.compress });
       const bytes = options.compress === 0.8 ? 1_600_000 : 120;
-      return { uri: `file:///tmp/${options.compress}.jpg`, base64: base64ForBytes(bytes) };
+      const resized = actions.length > 0;
+      return {
+        uri: `file:///tmp/${options.compress}${resized ? '-r' : '-b'}.jpg`,
+        base64: base64ForBytes(bytes),
+        width: resized ? 1600 : 4000,
+        height: resized ? 800 : 2000,
+      };
     };
     const deleted: string[] = [];
     const result = await preparePageImages([{ uri: 'file:///cache/page.heic', width: 4000, height: 2000 }], {
@@ -41,11 +47,62 @@ describe('preparePageImages', () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.images).toEqual([{ mimeType: 'image/jpeg', data: base64ForBytes(120) }]);
-    expect(result.tempUris).toEqual(['file:///tmp/0.7.jpg']);
-    expect(deleted).toEqual(['file:///tmp/0.8.jpg']);
-    expect(seen[0]).toEqual({ actions: [{ resize: { width: 2000 } }], compress: 0.8 });
-    expect(seen[1]).toEqual({ actions: [{ resize: { width: 1600 } }], compress: 0.7 });
+    expect(result.tempUris).toEqual(['file:///tmp/0.7-r.jpg']);
+    expect(deleted).toEqual(['file:///tmp/0.8-b.jpg', 'file:///tmp/0.8-r.jpg']);
+    expect(seen[0]).toEqual({ actions: [], compress: 0.8 });
+    expect(seen[1]).toEqual({ actions: [{ resize: { width: 2000 } }], compress: 0.8 });
+    expect(seen[2]).toEqual({ actions: [{ resize: { width: 1600 } }], compress: 0.7 });
     expect(decodedBase64Bytes(result.images[0]!.data)).toBe(120);
+  });
+
+  it('downscales from manipulator dimensions when the picker size is missing', async () => {
+    const seen: unknown[] = [];
+    const manipulate: ManipulateFn = async (_uri, actions, options) => {
+      seen.push(actions);
+      if (actions.length === 0) {
+        return { uri: 'file:///tmp/baked.jpg', base64: base64ForBytes(1_600_000), width: 4000, height: 3000 };
+      }
+      return { uri: 'file:///tmp/small.jpg', base64: base64ForBytes(100), width: 2000, height: 1500 };
+    };
+    const result = await preparePageImages([{ uri: 'file:///cache/page.jpg', width: 0, height: 0 }], { manipulate });
+    expect(result.ok).toBe(true);
+    expect(seen[0]).toEqual([]);
+    expect(seen[1]).toEqual([{ resize: { width: 2000 } }]);
+  });
+
+  it('resizes the long side after EXIF swaps the picker dimensions', async () => {
+    const seen: unknown[] = [];
+    const manipulate: ManipulateFn = async (_uri, actions) => {
+      seen.push(actions);
+      if (actions.length === 0) {
+        return { uri: 'file:///tmp/baked.jpg', base64: base64ForBytes(1_600_000), width: 3024, height: 4032 };
+      }
+      return { uri: 'file:///tmp/small.jpg', base64: base64ForBytes(80), width: 1500, height: 2000 };
+    };
+    const result = await preparePageImages([{ uri: 'file:///cache/portrait.jpg', width: 4032, height: 3024 }], {
+      manipulate,
+    });
+    expect(result.ok).toBe(true);
+    expect(seen[0]).toEqual([]);
+    expect(seen[1]).toEqual([{ resize: { height: 2000 } }]);
+  });
+
+  it('retries the next smaller step when a page throws', async () => {
+    const seen: { actions: unknown; compress: number }[] = [];
+    let calls = 0;
+    const manipulate: ManipulateFn = async (_uri, actions, options) => {
+      calls += 1;
+      seen.push({ actions, compress: options.compress });
+      if (calls === 1) throw new Error('manipulator failed');
+      return { uri: 'file:///tmp/ok.jpg', base64: base64ForBytes(90), width: 800, height: 600 };
+    };
+    const result = await preparePageImages([{ uri: 'file:///cache/page.jpg', width: 0, height: 0 }], { manipulate });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.images[0]?.data).toBe(base64ForBytes(90));
+    expect(seen[0]).toEqual({ actions: [], compress: 0.8 });
+    expect(seen[1]).toEqual({ actions: [], compress: 0.7 });
+    expect(seen).toHaveLength(2);
   });
 
   it('does not upscale a small page and reports over_budget after the last step', async () => {

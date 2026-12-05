@@ -212,7 +212,7 @@ describe('sqlite gemini_video recipes', () => {
     const youtubeId = await createRecipe(baseInput({ title: 'YT', api: youtube }));
     await expect(
       updateRecipe(youtubeId, baseInput({ title: 'switched', api: geminiApi() })),
-    ).rejects.toThrow(/切り替えできません/);
+    ).rejects.toThrow(/写真取り込み/);
     const youtubeRow = await getRecipe(youtubeId);
     expect(youtubeRow?.title).toBe('YT');
     expect(youtubeRow?.api_source).toBe('youtube');
@@ -221,7 +221,7 @@ describe('sqlite gemini_video recipes', () => {
     const geminiId = await createRecipe(baseInput({ title: 'Gem', api: geminiApi() }));
     await expect(
       updateRecipe(geminiId, baseInput({ title: 'switched', api: youtube })),
-    ).rejects.toThrow(/切り替えできません/);
+    ).rejects.toThrow(/写真取り込み/);
     const geminiRow = await getRecipe(geminiId);
     expect(geminiRow?.title).toBe('Gem');
     expect(geminiRow?.api_source).toBe('gemini_video');
@@ -482,7 +482,7 @@ describe('sqlite gemini_video recipes', () => {
     );
     const imageId = await createRecipe(baseInput({ title: '雑誌', source_url: null, api: imageApi() }));
     await expect(updateRecipe(imageId, baseInput({ title: '切替', api: youtube }))).rejects.toThrow(
-      /切り替えできません/,
+      /写真取り込み/
     );
     const imageRow = await getRecipe(imageId);
     expect(imageRow?.title).toBe('雑誌');
@@ -490,7 +490,7 @@ describe('sqlite gemini_video recipes', () => {
 
     const youtubeId = await createRecipe(baseInput({ title: 'YT', api: youtube }));
     await expect(updateRecipe(youtubeId, baseInput({ title: '切替', api: imageApi() }))).rejects.toThrow(
-      /切り替えできません/,
+      /写真取り込み/
     );
     const youtubeRow = await getRecipe(youtubeId);
     expect(youtubeRow?.api_source).toBe('youtube');

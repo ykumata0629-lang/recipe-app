@@ -36,7 +36,7 @@ import type {
 } from './types';
 
 /** YouTube, Gemini video, and Gemini photo provenance cannot replace each other. */
-const API_SOURCE_SWITCH_MESSAGE = 'YouTube由来とGemini動画由来は切り替えできません';
+const API_SOURCE_SWITCH_MESSAGE = 'YouTube由来とGemini動画由来と写真取り込みは切り替えできません';
 
 /**
  * Columns already stored for a magazine-image recipe. Round-tripped on edit

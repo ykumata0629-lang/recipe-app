@@ -1,5 +1,9 @@
 import { IMAGE_ANALYZE_TIMEOUT_MS, requestImageStart, requestImageStatus } from './imageAnalyzeClient';
-import { IMAGE_RESULT_GONE_MESSAGE, PHOTO_DAILY_LIMIT_MESSAGE } from './imageImport/messages';
+import {
+  IMAGE_RESULT_GONE_MESSAGE,
+  IMAGE_SERVER_DISABLED_MESSAGE,
+  PHOTO_DAILY_LIMIT_MESSAGE,
+} from './imageImport/messages';
 
 const BASE = 'https://extractor.example';
 const TOKEN = 'device-token';
@@ -134,6 +138,37 @@ describe('image analyze client', () => {
     const rateFetch = async () => jsonResponse(429, { ok: false, code: 'rate_limited', message: secret });
     const rated = await requestImageStatus({ handle: HANDLE, token: TOKEN, endpoint: BASE, fetchImpl: rateFetch });
     expect(rated).toMatchObject({ ok: false, code: 'rate_limited', message: PHOTO_DAILY_LIMIT_MESSAGE });
+  });
+
+  it('maps 503 JSON codes and keeps the token sentence for a missing token', async () => {
+    const gemini = await requestImageStart({
+      images: [{ mimeType: 'image/jpeg', data: 'QQ==' }],
+      token: TOKEN,
+      endpoint: BASE,
+      fetchImpl: async () => jsonResponse(503, { ok: false, code: 'gemini_not_configured', message: 'https://secret' }),
+    });
+    expect(gemini).toEqual({ ok: false, code: 'gemini_not_configured', message: '写真の解析が未設定です' });
+
+    const disabled = await requestImageStatus({
+      handle: HANDLE,
+      token: TOKEN,
+      endpoint: BASE,
+      fetchImpl: async () => jsonResponse(503, { ok: false, code: 'not_configured', message: 'https://secret' }),
+    });
+    expect(disabled).toEqual({ ok: false, code: 'not_configured', message: IMAGE_SERVER_DISABLED_MESSAGE });
+
+    let fetched = false;
+    const missing = await requestImageStart({
+      images: [{ mimeType: 'image/jpeg', data: 'QQ==' }],
+      token: '  ',
+      endpoint: BASE,
+      fetchImpl: async () => {
+        fetched = true;
+        return jsonResponse(503, { ok: false, code: 'not_configured' });
+      },
+    });
+    expect(fetched).toBe(false);
+    expect(missing).toEqual({ ok: false, code: 'not_configured', message: 'この端末の取り込みトークンが未入力です' });
   });
 
   it('does not pass a thrown URL through to the message', async () => {

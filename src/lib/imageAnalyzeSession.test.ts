@@ -10,6 +10,8 @@ import {
   IMAGE_ANALYZE_SESSION_KEY,
   isImageSessionKept,
   isImageSessionResumable,
+  isUnopenedImageResult,
+  markImageResultOpened,
   putImageAnalyzeSession,
   readImageAnalyzeSession,
   resetImageAnalyzeSessionMemoryForTests,
@@ -93,18 +95,47 @@ describe('image analyze session', () => {
 
     const completed = session({
       status: 'completed',
-      recipes: [],
+      recipes: [
+        {
+          title: '肉じゃが',
+          servingsText: null,
+          servings: null,
+          ingredients: [],
+          steps: [{ heading: null, text: '煮る', imageIndex: null }],
+          uncertain: [],
+        },
+      ],
       modelId: 'magazine-model-id',
+      tokenHash: 'abc123',
     });
     const now = Date.now();
     expect(isImageSessionResumable(completed, now)).toBe(false);
     expect(isImageSessionKept(completed, now)).toBe(true);
+    expect(isImageSessionKept(session({ status: 'completed', recipes: [] }), now)).toBe(false);
     putImageAnalyzeSession(completed);
     await flushImageAnalyzeSessionStore();
+    expect(store.get(IMAGE_ANALYZE_SESSION_KEY)).toContain('abc123');
+    expect(store.get(IMAGE_ANALYZE_SESSION_KEY)).not.toContain('device-token');
     forgetImageAnalyzeSessionMemoryForTests();
     const restored = await hydrateImageAnalyzeSession(Date.now());
     expect(restored?.status).toBe('completed');
-    expect(restored?.recipes).toEqual([]);
+    expect(restored?.recipes?.[0]?.title).toBe('肉じゃが');
+    expect(restored?.tokenHash).toBe('abc123');
+    expect(isUnopenedImageResult(restored!, Date.now())).toBe(true);
+
+    markImageResultOpened();
+    expect(readImageAnalyzeSession()?.opened).toBe(true);
+    await flushImageAnalyzeSessionStore();
+    expect(store.get(IMAGE_ANALYZE_SESSION_KEY)).not.toContain('opened');
+    forgetImageAnalyzeSessionMemoryForTests();
+    const afterRestart = await hydrateImageAnalyzeSession(Date.now());
+    expect(afterRestart?.opened).toBeUndefined();
+    expect(isUnopenedImageResult(afterRestart!, Date.now())).toBe(true);
+
+    putImageAnalyzeSession(session({ status: 'completed', recipes: [], modelId: 'm' }));
+    await flushImageAnalyzeSessionStore();
+    forgetImageAnalyzeSessionMemoryForTests();
+    expect(await hydrateImageAnalyzeSession(Date.now())).toBeNull();
 
     clearImageAnalyzeSession();
     await flushImageAnalyzeSessionStore();

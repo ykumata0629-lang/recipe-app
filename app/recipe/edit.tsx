@@ -28,6 +28,7 @@ import {
   readConfirmedImageDraft,
 } from '@/src/lib/imageDraft/confirmedDraftStore';
 import { assertImageDraftSaveAllowed, type ImageDraftSaveSession } from '@/src/lib/imageDraft/saveGuard';
+import { imageEditorNotes } from '@/src/lib/imageDraft/toEditHandoff';
 import { toImageRecipeInput } from '@/src/lib/imageDraft/toRecipeInput';
 import {
   clearConfirmedVideoDraft,
@@ -269,7 +270,7 @@ export default function RecipeEditScreen() {
           setServings(image.servings == null ? '' : String(image.servings));
           setServingsOrigin(null);
           setSourceUrl('');
-          setNotes(image.uncertain.join('\n'));
+          setNotes(imageEditorNotes(image));
           setImageUri(null);
           setImageOrigin(null);
           setIngredients(toIngRows(image.ingredients));

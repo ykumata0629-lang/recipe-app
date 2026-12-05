@@ -43,7 +43,11 @@ function scrollAnchorIntoContent(
 }
 
 function servingsLine(state: ImageReviewState): string {
-  if (state.servings == null) return '人数不明';
+  if (state.servings == null) {
+    const printed = state.servingsText?.trim() ?? '';
+    if (printed) return `人数不明（${printed}）`;
+    return '人数不明';
+  }
   if (state.servingsText) return state.servingsText;
   return `${state.servings}人分`;
 }

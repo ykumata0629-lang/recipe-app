@@ -86,6 +86,27 @@ describe('recipe edit image draft', () => {
     expect(payload.notes).toBe('写真が暗い');
   });
 
+  it('copies a printed serving range into the notes and leaves the count unknown', async () => {
+    const id = putConfirmedImageDraft({
+      title: '煮物',
+      servings: null,
+      servingsText: '2〜3人分',
+      ingredients: [{ name: '大根', quantity: null, unit: null, note: '適量', raw: '適量' }],
+      steps: [{ text: '煮る' }],
+      uncertain: ['写真が暗い'],
+      batchId: 'imgBatch002',
+      modelId: 'magazine-model-id',
+      createdAtIso: '2026-06-01T00:00:00.000Z',
+    });
+    mockParams.current = { imageDraftId: id };
+    await render(<RecipeEditScreen />);
+    expect(await screen.findByDisplayValue('写真が暗い\n人数（写真の表記）: 2〜3人分')).toBeTruthy();
+    await fireEvent.press(screen.getByText('保存'));
+    const payload = createRecipeMock.mock.calls[0]![0];
+    expect(payload.servings_unknown).toBe(true);
+    expect(payload.notes).toBe('写真が暗い\n人数（写真の表記）: 2〜3人分');
+  });
+
   it('does not save when the photo draft is missing', async () => {
     mockParams.current = { imageDraftId: 'missing' };
     await render(<RecipeEditScreen />);

@@ -14,6 +14,13 @@ export type ImageAnalyzeSession = {
   pageCount: number;
   fallbackUsed: boolean;
   status: 'in_progress' | 'completed';
+  /** SHA-256 of the extractor token that minted the handle. Not the token. */
+  tokenHash?: string;
+  /**
+   * Memory only. Set when this process opens the completed result.
+   * Not written to SecureStore, so a process restart protects the result again.
+   */
+  opened?: boolean;
   /** Text drafts only. Present after a completed status. Never image bytes. */
   recipes?: ImageRecipeDraft[];
 };
@@ -69,6 +76,8 @@ function copySession(session: ImageAnalyzeSession): ImageAnalyzeSession {
     pageCount: session.pageCount,
     fallbackUsed: session.fallbackUsed,
     status: session.status,
+    ...(session.tokenHash ? { tokenHash: session.tokenHash } : {}),
+    ...(session.opened ? { opened: true } : {}),
     ...(session.recipes ? { recipes: session.recipes.map(copyRecipe) } : {}),
   };
 }
@@ -83,6 +92,7 @@ function compactRecord(session: ImageAnalyzeSession): Record<string, unknown> {
     pageCount: snapshot.pageCount,
     fallbackUsed: snapshot.fallbackUsed,
     status: snapshot.status,
+    ...(snapshot.tokenHash ? { tokenHash: snapshot.tokenHash } : {}),
     ...(snapshot.recipes ? { recipes: snapshot.recipes } : {}),
   };
 }
@@ -207,6 +217,8 @@ function parseStored(raw: string): ImageAnalyzeSession | null {
   if (typeof record.pageCount !== 'number' || !Number.isInteger(record.pageCount) || record.pageCount < 1) return null;
   if (typeof record.fallbackUsed !== 'boolean') return null;
   if (record.status !== 'in_progress' && record.status !== 'completed') return null;
+  if (record.tokenHash != null && typeof record.tokenHash !== 'string') return null;
+  const tokenHash = typeof record.tokenHash === 'string' ? record.tokenHash : '';
   const session: ImageAnalyzeSession = {
     handle: record.handle,
     issuedAtIso: record.issuedAtIso,
@@ -215,6 +227,7 @@ function parseStored(raw: string): ImageAnalyzeSession | null {
     pageCount: record.pageCount,
     fallbackUsed: record.fallbackUsed,
     status: record.status,
+    ...(tokenHash ? { tokenHash } : {}),
   };
   if (record.recipes != null) {
     if (!Array.isArray(record.recipes)) return null;
@@ -235,7 +248,19 @@ export function isImageSessionKept(session: ImageAnalyzeSession, nowMs: number):
   if (!Number.isFinite(issued) || issued > nowMs) return false;
   if (nowMs - issued > SESSION_TTL_MS) return false;
   if (session.status === 'in_progress') return session.handle.length > 0;
-  return session.status === 'completed' && Array.isArray(session.recipes);
+  return session.status === 'completed' && Array.isArray(session.recipes) && session.recipes.length >= 1;
+}
+
+/** A completed text result the user has not opened in this process. */
+export function isUnopenedImageResult(session: ImageAnalyzeSession, nowMs: number): boolean {
+  return session.opened !== true && isImageSessionKept(session, nowMs) && session.status === 'completed';
+}
+
+/** Remember that this process showed the completed result. Not persisted. */
+export function markImageResultOpened(): void {
+  const session = readImageAnalyzeSession();
+  if (!session || session.opened === true) return;
+  putImageAnalyzeSession({ ...session, opened: true });
 }
 
 /** Poll again only while the interaction is still running. */

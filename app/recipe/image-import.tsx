@@ -8,7 +8,9 @@ import { md3 } from '@/constants/theme';
 import { getExtractorToken, getGeminiImageConsent, setGeminiImageConsent } from '@/src/db';
 import { requestImageStart, requestImageStatus } from '@/src/lib/imageAnalyzeClient';
 import {
+  discardImageAnalysisResult,
   registerImageAnalysisListener,
+  retainImageAnalysisResult,
   startImageAnalysis,
   imageAnalysisInFlight,
   type ImageAnalysisResult,
@@ -18,20 +20,23 @@ import {
   hydrateImageAnalyzeSession,
   isImageSessionKept,
   isImageSessionResumable,
+  isUnopenedImageResult,
+  markImageResultOpened,
+  readImageAnalyzeSession,
 } from '@/src/lib/imageAnalyzeSession';
 import { shouldAskImageConsent } from '@/src/lib/imageImport/consent';
 import {
   IMAGE_CONSENT_DECLINED_MESSAGE,
   IMAGE_TOO_MANY_MESSAGE,
+  IMAGE_UNOPENED_RESULT_MESSAGE,
   imageErrorMessage,
 } from '@/src/lib/imageImport/messages';
 import { IMAGE_MAX_COUNT } from '@/src/lib/imageImport/budget';
 import { expoPageManipulator, preparePageImages, type PageSource } from '@/src/lib/imageImport/prepare';
 import { deleteTempUris } from '@/src/lib/imageImport/tempFiles';
-import type { ImageJpegPayload } from '@/src/lib/imageImport/types';
 
 const PHOTO_BODY =
-  '選んだ写真を Google の Gemini に送って、材料と手順の下書きを作ります。下書きは、確認して保存するまで端末内の一時データです。写真はサーバーには残しません。無料枠の扱いは次のとおりです。';
+  '選んだ写真を Google の Gemini に送って、材料と手順の下書きを作ります。下書きは、確認して保存するまで端末内の一時データです。このアプリのサーバーは写真を保存しません。Google は解析が終わるまでリクエストを保持し、終わらない場合は無料枠でおおよそ1日保持します。無料枠の扱いは次のとおりです。';
 
 type Page = PageSource & { key: string };
 
@@ -60,8 +65,8 @@ export default function ImageImportScreen() {
   const [canOpenResult, setCanOpenResult] = useState(false);
   const busyRef = useRef(false);
   const pagesRef = useRef(pages);
-  const bytesRef = useRef<ImageJpegPayload[] | null>(null);
   const goneRef = useRef(false);
+  const preparingRef = useRef(false);
   const deliverRef = useRef<(result: ImageAnalysisResult) => void>(() => undefined);
 
   useEffect(() => {
@@ -80,10 +85,14 @@ export default function ImageImportScreen() {
         setBusy(true);
         busyRef.current = true;
         setCanResume(false);
+        setCanOpenResult(false);
         setProgress(`写真 ${session.pageCount} 枚を解析しています`);
       },
       onComplete(result) {
-        if (goneRef.current) return;
+        if (goneRef.current) {
+          retainImageAnalysisResult(result);
+          return;
+        }
         deliverRef.current(result);
       },
     });
@@ -94,7 +103,13 @@ export default function ImageImportScreen() {
       if (session && isImageSessionResumable(session, now)) {
         setCanResume(true);
         setCanOpenResult(false);
-      } else if (session && session.status === 'completed' && session.recipes && isImageSessionKept(session, now)) {
+      } else if (
+        session &&
+        session.status === 'completed' &&
+        session.recipes &&
+        session.recipes.length >= 1 &&
+        isImageSessionKept(session, now)
+      ) {
         setCanResume(false);
         setCanOpenResult(true);
       }
@@ -105,9 +120,11 @@ export default function ImageImportScreen() {
     });
     return () => {
       cancelled = true;
-      goneRef.current = true;
       unsubscribe();
-      void deleteTempUris(pagesRef.current.map((page) => page.uri));
+      goneRef.current = true;
+      if (!preparingRef.current) {
+        void deleteTempUris(pagesRef.current.map((page) => page.uri));
+      }
     };
   }, []);
 
@@ -115,8 +132,8 @@ export default function ImageImportScreen() {
     setBusy(false);
     busyRef.current = false;
     setProgress(null);
-    bytesRef.current = null;
     if (result.type === 'review') {
+      markImageResultOpened();
       setCanResume(false);
       setCanOpenResult(false);
       setNotice(null);
@@ -125,7 +142,15 @@ export default function ImageImportScreen() {
     }
     if (result.type === 'empty') {
       setCanResume(false);
+      setCanOpenResult(false);
       setNotice(result.message);
+      return;
+    }
+    if (result.type === 'unopened') {
+      setCanResume(false);
+      setCanOpenResult(true);
+      setNotice(result.message);
+      Alert.alert('写真の解析', result.message);
       return;
     }
     setCanResume(result.canResume);
@@ -180,8 +205,36 @@ export default function ImageImportScreen() {
     setPages(pages.filter((_, itemIndex) => itemIndex !== index));
   }
 
+  async function blockIfUnopened(): Promise<boolean> {
+    const session = readImageAnalyzeSession() ?? (await hydrateImageAnalyzeSession());
+    if (!session || !isUnopenedImageResult(session, Date.now())) return false;
+    setCanOpenResult(true);
+    setCanResume(false);
+    setNotice(IMAGE_UNOPENED_RESULT_MESSAGE);
+    Alert.alert('写真の解析', IMAGE_UNOPENED_RESULT_MESSAGE);
+    return true;
+  }
+
+  function confirmDiscard() {
+    Alert.alert('この結果を破棄する', '保存していない解析結果を破棄します。', [
+      { text: 'キャンセル', style: 'cancel' },
+      {
+        text: '破棄する',
+        style: 'destructive',
+        onPress: () => {
+          discardImageAnalysisResult();
+          setCanOpenResult(false);
+          setCanResume(false);
+          setNotice(null);
+        },
+      },
+    ]);
+  }
+
   async function begin() {
     if (busyRef.current || imageAnalysisInFlight() || pages.length === 0) return;
+    if (await blockIfUnopened()) return;
+    if (goneRef.current) return;
     const stored = await getGeminiImageConsent();
     if (shouldAskImageConsent(stored)) {
       setConsentOpen(true);
@@ -192,15 +245,32 @@ export default function ImageImportScreen() {
 
   async function send() {
     if (busyRef.current || imageAnalysisInFlight() || pages.length === 0) return;
+    if (await blockIfUnopened()) return;
+    if (goneRef.current) return;
     busyRef.current = true;
     setBusy(true);
     setNotice(null);
     const sources = pages.map((page) => ({ uri: page.uri, width: page.width, height: page.height }));
     const pickerUris = pages.map((page) => page.uri);
-    const prepared = await preparePageImages(sources, {
-      manipulate: expoPageManipulator(),
-      deleteFile: (uri) => deleteTempUris([uri]),
-    });
+    preparingRef.current = true;
+    let prepared: Awaited<ReturnType<typeof preparePageImages>>;
+    try {
+      prepared = await preparePageImages(sources, {
+        manipulate: expoPageManipulator(),
+        deleteFile: (uri) => deleteTempUris([uri]),
+      });
+    } finally {
+      preparingRef.current = false;
+    }
+    if (goneRef.current) {
+      const temps = prepared.ok ? prepared.tempUris : [];
+      await deleteTempUris([...temps, ...pickerUris]);
+      if (prepared.ok) {
+        for (const image of prepared.images) image.data = '';
+      }
+      busyRef.current = false;
+      return;
+    }
     if (!prepared.ok) {
       busyRef.current = false;
       setBusy(false);
@@ -210,13 +280,21 @@ export default function ImageImportScreen() {
       return;
     }
     const images = prepared.images;
-    bytesRef.current = images;
     await deleteTempUris([...prepared.tempUris, ...pickerUris]);
+    if (goneRef.current) {
+      for (const image of images) image.data = '';
+      busyRef.current = false;
+      return;
+    }
     setPages([]);
     const token = (await getExtractorToken())?.trim() ?? '';
+    if (goneRef.current) {
+      for (const image of images) image.data = '';
+      busyRef.current = false;
+      return;
+    }
     if (!token) {
       for (const image of images) image.data = '';
-      bytesRef.current = null;
       busyRef.current = false;
       setBusy(false);
       const message = imageErrorMessage('not_configured');
@@ -229,6 +307,7 @@ export default function ImageImportScreen() {
       images,
       client: makeClient(token),
       mode: 'fresh',
+      readConsent: getGeminiImageConsent,
     });
   }
 
@@ -241,14 +320,16 @@ export default function ImageImportScreen() {
       Alert.alert('写真の解析', message);
       return;
     }
+    if (goneRef.current) return;
     busyRef.current = true;
     setBusy(true);
     setNotice(null);
     void startImageAnalysis({
       token,
-      images: bytesRef.current,
+      images: null,
       client: makeClient(token),
       mode,
+      readConsent: getGeminiImageConsent,
     });
   }
 
@@ -329,6 +410,12 @@ export default function ImageImportScreen() {
         {canOpenResult && !busy ? (
           <Pressable accessibilityRole="button" style={styles.secondary} onPress={() => void resume('resume')}>
             <Text style={styles.secondaryText}>解析結果を開く</Text>
+          </Pressable>
+        ) : null}
+
+        {canOpenResult && !busy ? (
+          <Pressable accessibilityRole="button" style={styles.secondary} onPress={confirmDiscard}>
+            <Text style={styles.secondaryText}>この結果を破棄する</Text>
           </Pressable>
         ) : null}
 

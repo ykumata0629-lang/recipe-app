@@ -27,6 +27,7 @@ import {
   type YoutubeConsent,
 } from '@/src/db';
 import { requestExtraction } from '@/src/lib/extractorClient';
+import { revokeImageAnalysisConsent } from '@/src/lib/imageAnalyzeRun';
 import { putImportSession } from '@/src/lib/importDraftStore';
 import {
   ExtractorTokenSaveError,
@@ -528,6 +529,7 @@ export default function ImportScreen() {
         {imageConsent === 'granted' ? (
           <Pressable
             onPress={() => {
+              revokeImageAnalysisConsent();
               void clearGeminiImageConsent().then(() => setImageConsent(null));
             }}
           >

@@ -1,5 +1,5 @@
 import { extractorUrlBase, linkAbort } from './videoAnalyzeClient';
-import { imageErrorMessage } from './imageImport/messages';
+import { IMAGE_SERVER_DISABLED_MESSAGE, imageErrorMessage } from './imageImport/messages';
 import type { ImageJpegPayload, ImageRecipeDraft } from './imageImport/types';
 
 /** Start and status must outlast the server's image deadline (25s). */
@@ -117,7 +117,6 @@ async function readJsonResponse(
   res: Response,
 ): Promise<{ ok: true; status: number; json: unknown } | { ok: false; code: string; message: string }> {
   if (res.status === 401) return bad('unauthorized');
-  if (res.status === 503) return bad('not_configured');
   const text = await res.text();
   let json: unknown;
   try {
@@ -134,6 +133,9 @@ function failureFrom(json: unknown): { ok: false; code: string; message: string 
   const record = asRecord(json);
   if (!record || record.ok !== false || typeof record.code !== 'string') return null;
   const code = ERROR_CODE_PATTERN.test(record.code) ? record.code : 'extractor_bad_response';
+  if (code === 'not_configured') {
+    return { ok: false, code, message: IMAGE_SERVER_DISABLED_MESSAGE };
+  }
   return bad(code);
 }
 

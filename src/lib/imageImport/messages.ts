@@ -16,6 +16,12 @@ export const IMAGE_OVER_BUDGET_MESSAGE = '写真がまだ大きいため送れ�
 
 export const IMAGE_TOO_MANY_MESSAGE = '4枚を超えた分は使いません。先頭の4枚を選びました。';
 
+/** Extractor disabled (HTTP 503 `not_configured`). Not the missing-token sentence. */
+export const IMAGE_SERVER_DISABLED_MESSAGE = '取り込みサーバーが設定されていません';
+
+export const IMAGE_UNOPENED_RESULT_MESSAGE =
+  '未確認の解析結果があります。開くか、破棄してからもう一度写真を選んでください';
+
 /**
  * Fixed Japanese only. Unknown codes become a generic photo failure.
  * The code itself is never shown: it might not be a short token.
@@ -39,6 +45,8 @@ export function imageErrorMessage(code: string | undefined): string {
       return IMAGE_RESULT_GONE_MESSAGE;
     case 'expired_handle':
       return '解析の再開期限が切れています。もう一度写真を選んでください';
+    case 'invalid_handle':
+      return IMAGE_RESULT_GONE_MESSAGE;
     case 'consent_required':
       return '写真の解析には、このリクエストでの同意が必要です';
     case 'consent_declined':

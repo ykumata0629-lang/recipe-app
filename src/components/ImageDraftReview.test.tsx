@@ -53,4 +53,19 @@ describe('ImageDraftReview', () => {
     expect(state.ingredients[0].amountText).toBeNull();
     expect(state.servings).toBeNull();
   });
+
+  it('shows the printed serving text beside 人数不明 without turning it into a count', async () => {
+    const onConfirm = jest.fn();
+    const printed = recipe();
+    printed.servings = null;
+    printed.servingsText = '2〜3人分';
+    printed.uncertain = [];
+    printed.ingredients = [{ name: '牛肉', amountText: '100g', group: null, note: null, imageIndex: 0 }];
+    await render(<ImageDraftReview recipe={printed} onConfirm={onConfirm} onCancel={jest.fn()} />);
+    expect(screen.getByText('人数不明（2〜3人分）')).toBeTruthy();
+    expect(screen.queryByText('人数不明')).toBeNull();
+    await fireEvent.press(screen.getByText('この内容で確認する'));
+    expect(onConfirm.mock.calls[0][0].servings).toBeNull();
+    expect(onConfirm.mock.calls[0][0].servingsText).toBe('2〜3人分');
+  });
 });

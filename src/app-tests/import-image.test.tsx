@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { Alert } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
 
@@ -7,6 +7,8 @@ import { requestImageStart, requestImageStatus } from '@/src/lib/imageAnalyzeCli
 import { resetImageAnalysisForTests } from '@/src/lib/imageAnalyzeRun';
 import {
   flushImageAnalyzeSessionStore,
+  putImageAnalyzeSession,
+  readImageAnalyzeSession,
   resetImageAnalyzeSessionMemoryForTests,
 } from '@/src/lib/imageAnalyzeSession';
 import { IMAGE_TOO_MANY_MESSAGE } from '@/src/lib/imageImport/messages';
@@ -62,6 +64,7 @@ const deleteMock = jest.mocked(deleteTempUris);
 const startMock = jest.mocked(requestImageStart);
 const statusMock = jest.mocked(requestImageStatus);
 const SECRET = 'ZZIMAGEBYTESZZ';
+let storedConsent: 'granted' | 'declined' | null = null;
 
 function assets(count: number) {
   return Array.from({ length: count }, (_, index) => ({
@@ -89,9 +92,13 @@ describe('photo import screen', () => {
     deleteMock.mockClear();
     startMock.mockReset();
     statusMock.mockReset();
+    storedConsent = null;
     jest.mocked(getGeminiImageConsent).mockReset();
-    jest.mocked(getGeminiImageConsent).mockResolvedValue(null);
-    jest.mocked(setGeminiImageConsent).mockClear();
+    jest.mocked(getGeminiImageConsent).mockImplementation(async () => storedConsent);
+    jest.mocked(setGeminiImageConsent).mockReset();
+    jest.mocked(setGeminiImageConsent).mockImplementation(async (value: 'granted' | 'declined') => {
+      storedConsent = value;
+    });
     resetImageAnalysisForTests();
     resetImageAnalyzeSessionMemoryForTests();
     await flushImageAnalyzeSessionStore();
@@ -146,6 +153,10 @@ describe('photo import screen', () => {
 
     await fireEvent.press(screen.getByText('解析する'));
     expect(await screen.findByText('写真の解析について')).toBeTruthy();
+    expect(screen.getByText(/このアプリのサーバーは写真を保存しません/)).toBeTruthy();
+    expect(screen.getByText(/Google は解析が終わるまでリクエストを保持/)).toBeTruthy();
+    expect(screen.getByText(/人のレビュー担当者/)).toBeTruthy();
+    expect(screen.queryByText(/写真はサーバーには残しません/)).toBeNull();
     expect(startMock).not.toHaveBeenCalled();
     expect(prepareMock).not.toHaveBeenCalled();
 
@@ -184,6 +195,121 @@ describe('photo import screen', () => {
     await waitFor(() => expect(startMock).toHaveBeenCalledTimes(1));
     expect(screen.queryByText('写真の解析について')).toBeNull();
     expect(setGeminiImageConsent).not.toHaveBeenCalled();
+  });
+
+  it('refuses a fresh start until the unopened result is discarded', async () => {
+    putImageAnalyzeSession({
+      handle: 'aaa.bbb.ccc',
+      issuedAtIso: new Date().toISOString(),
+      role: 'primary',
+      modelId: 'magazine-model-id',
+      pageCount: 1,
+      fallbackUsed: false,
+      status: 'completed',
+      recipes: [
+        {
+          title: '肉じゃが',
+          servingsText: null,
+          servings: null,
+          ingredients: [{ name: '牛肉', amountText: null, group: null, note: null, imageIndex: 0 }],
+          steps: [{ heading: null, text: '煮る', imageIndex: 0 }],
+          uncertain: [],
+        },
+      ],
+    });
+    storedConsent = 'granted';
+    await pick(1);
+    expect(await screen.findByText('解析結果を開く')).toBeTruthy();
+    expect(screen.getByText('この結果を破棄する')).toBeTruthy();
+    const alerts: { text?: string; onPress?: () => void }[][] = [];
+    jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      alerts.push((buttons ?? []) as { text?: string; onPress?: () => void }[]);
+    });
+    await fireEvent.press(screen.getByText('解析する'));
+    expect(startMock).not.toHaveBeenCalled();
+    expect(prepareMock).not.toHaveBeenCalled();
+    expect(screen.getByText(/未確認の解析結果があります/)).toBeTruthy();
+
+    await fireEvent.press(screen.getByText('この結果を破棄する'));
+    const discardButtons = alerts.at(-1);
+    expect(discardButtons?.some((button) => button.text === 'キャンセル')).toBe(true);
+    discardButtons?.find((button) => button.text === 'キャンセル')?.onPress?.();
+    expect(readImageAnalyzeSession()?.recipes?.[0]?.title).toBe('肉じゃが');
+
+    await fireEvent.press(screen.getByText('この結果を破棄する'));
+    await act(async () => {
+      alerts.at(-1)?.find((button) => button.text === '破棄する')?.onPress?.();
+    });
+    await flushImageAnalyzeSessionStore();
+    expect(readImageAnalyzeSession()).toBeNull();
+    expect(screen.queryByText('解析結果を開く')).toBeNull();
+
+    await fireEvent.press(screen.getByText('解析する'));
+    await waitFor(() => expect(startMock).toHaveBeenCalledTimes(1));
+  });
+
+  it('does not upload when the screen is gone before prepare settles', async () => {
+    let releasePrepare: (value: Awaited<ReturnType<typeof preparePageImages>>) => void = () => undefined;
+    prepareMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releasePrepare = resolve;
+        }),
+    );
+    storedConsent = 'granted';
+    await pick(1);
+    await fireEvent.press(screen.getByText('解析する'));
+    await waitFor(() => expect(prepareMock).toHaveBeenCalled());
+    expect(deleteMock).not.toHaveBeenCalled();
+    await cleanup();
+    releasePrepare({
+      ok: true,
+      images: [{ mimeType: 'image/jpeg', data: SECRET }],
+      tempUris: ['file:///manip/0.jpg'],
+    });
+    await waitFor(() => expect(deleteMock).toHaveBeenCalled());
+    expect(startMock).not.toHaveBeenCalled();
+    const deleted = deleteMock.mock.calls.flatMap((call) => call[0] as string[]);
+    expect(deleted).toEqual(expect.arrayContaining(['file:///cache/1.jpg', 'file:///manip/0.jpg']));
+  });
+
+  it('keeps a completion that arrives while the screen is unmounted', async () => {
+    let releaseStatus: (value: Awaited<ReturnType<typeof requestImageStatus>>) => void = () => undefined;
+    statusMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseStatus = resolve;
+        }),
+    );
+    storedConsent = 'granted';
+    await pick(1);
+    await fireEvent.press(screen.getByText('解析する'));
+    await waitFor(() => expect(startMock).toHaveBeenCalledTimes(1));
+    await cleanup();
+    releaseStatus({
+      ok: true,
+      status: 'completed',
+      recipes: [
+        {
+          title: '肉じゃが',
+          servingsText: null,
+          servings: null,
+          ingredients: [{ name: '牛肉', amountText: null, group: null, note: null, imageIndex: 0 }],
+          steps: [{ heading: null, text: '煮る', imageIndex: 0 }],
+          uncertain: [],
+        },
+      ],
+      model: 'primary',
+      modelId: 'magazine-model-id',
+    });
+    await flushImageAnalyzeSessionStore();
+    await render(<ImageImportScreen />);
+    await waitFor(() =>
+      expect(mockPush).toHaveBeenCalledWith({
+        pathname: '/recipe/image-review',
+        params: { reviewId: expect.any(String) },
+      }),
+    );
   });
 
   it('tells the user to remove a page when the photos stay over budget', async () => {

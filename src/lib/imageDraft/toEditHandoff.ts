@@ -1,15 +1,33 @@
 import type { ParsedIngredient } from '@/src/shared/parse/ingredientLine';
+import { ensureGroupPrefix } from '@/src/lib/videoDraft/toEditHandoff';
 
 import { newImageBatchId } from './batchId';
 import type { ConfirmedImageDraftInput } from './confirmedDraftStore';
 import type { ImageReviewState } from './reviewState';
 
 function printedAmount(row: ImageReviewState['ingredients'][number]): string {
-  const parts: string[] = [];
-  if (row.group) parts.push(`【${row.group}】`);
-  if (row.amountText) parts.push(row.amountText);
-  if (row.note) parts.push(row.note);
-  return parts.join('');
+  const body = [row.amountText, row.note]
+    .map((part) => part?.trim() ?? '')
+    .filter((part) => part !== '')
+    .join(' ');
+  const group = row.group?.trim() || null;
+  const prefixed = ensureGroupPrefix(body, group);
+  if (!group || !body) return prefixed ?? '';
+  const prefix = `【${group}】`;
+  if (prefixed === `${prefix}${body}`) return `${prefix} ${body}`;
+  return prefixed;
+}
+
+/** Printed serving text stays unparsed. A null count keeps servings_unknown on save. */
+export function imageEditorNotes(input: {
+  uncertain: readonly string[];
+  servings: number | null;
+  servingsText: string | null;
+}): string {
+  const lines = input.uncertain.map((line) => line.trim()).filter((line) => line !== '');
+  const printed = input.servingsText?.trim() ?? '';
+  if (input.servings == null && printed) lines.push(`人数（写真の表記）: ${printed}`);
+  return lines.join('\n');
 }
 
 function stepText(step: ImageReviewState['steps'][number]): string {
