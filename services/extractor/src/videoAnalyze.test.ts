@@ -812,7 +812,9 @@ describe('consumeStartCap', () => {
     resetVideoAnalyzeCapsForTests();
   });
 
-  it('allows 6 per token and 30 global per UTC day, then resets on the next day', () => {
+  it('allows 16 per token and 30 global per UTC day, then resets on the next day', () => {
+    expect(START_CAP_PER_TOKEN).toBe(16);
+    expect(START_CAP_GLOBAL).toBe(30);
     const day1 = Date.parse('2026-01-01T12:00:00.000Z');
     const tokenA = 'a'.repeat(64);
     for (let i = 0; i < START_CAP_PER_TOKEN; i += 1) {

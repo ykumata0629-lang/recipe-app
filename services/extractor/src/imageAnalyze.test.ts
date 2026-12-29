@@ -35,6 +35,8 @@ import { failure, imageFailure } from './messages';
 import { createExtractorServer } from './server';
 import {
   GEMINI_API_REVISION,
+  START_CAP_GLOBAL,
+  START_CAP_PER_TOKEN,
   consumeStartCap,
   issueHandle,
   resetVideoAnalyzeCapsForTests,
@@ -314,7 +316,10 @@ describe('image analyze', () => {
     expect(consumeStartCap(TOKEN_HASH, now).ok).toBe(true);
     resetImageAnalyzeForTests();
     resetVideoAnalyzeCapsForTests();
-    for (let i = 0; i < IMAGE_START_CAP_PER_TOKEN; i += 1) {
+    expect(IMAGE_START_CAP_PER_TOKEN).toBe(6);
+    expect(START_CAP_PER_TOKEN).toBe(16);
+    expect(START_CAP_GLOBAL).toBe(30);
+    for (let i = 0; i < START_CAP_PER_TOKEN; i += 1) {
       expect(consumeStartCap(TOKEN_HASH, now).ok).toBe(true);
     }
     expect(consumeStartCap(TOKEN_HASH, now).ok).toBe(false);

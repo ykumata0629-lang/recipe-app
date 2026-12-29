@@ -336,6 +336,19 @@ export const REQUEST_BUDGET_WINDOW_MS = 600_000;
 /** Floor between status rounds. Early wakes cannot start the next round sooner. */
 export const MIN_ROUND_GAP_MS = 15_000;
 
+/**
+ * Minimum gap between consecutive `requestVideoStart` calls in one run.
+ * The first start does not wait. A clip that already has a handle is only
+ * polled, so it does not wait and does not move this clock. A failed start
+ * is not sent again.
+ *
+ * This does not replace REQUEST_BUDGET (27 calls per 10 minutes, under the
+ * server's 30). Each start is still recorded when it is sent. A full video
+ * is at most 8 starts: the plan call plus those starts, even 12s apart, stay
+ * inside that window. The budget is what stops a longer burst.
+ */
+export const VIDEO_START_SPACING_MS = 12_000;
+
 /** Call times shared by every runClips in this process. Tests reset it. */
 let sharedBudgetTimes: number[] = [];
 
@@ -530,12 +543,16 @@ export async function runClips(input: {
   budgetWindowMs?: number;
   /** Defaults to MIN_ROUND_GAP_MS. Pass 0 to let a test sleep return immediately. */
   minRoundGapMs?: number;
+  /** Defaults to VIDEO_START_SPACING_MS. Pass 0 to start the next clip immediately. */
+  startSpacingMs?: number;
 }): Promise<{ session: VideoAnalyzeSession; clips: ClipRunResult[]; notice?: string }> {
   let session = input.session;
   const interval = input.pollIntervalMs ?? POLL_INTERVAL_MS;
   const giveUpMs = input.giveUpMs ?? GIVE_UP_MS;
   const spacing = input.statusSpacingMs ?? STATUS_SPACING_MS;
   const minGap = input.minRoundGapMs ?? MIN_ROUND_GAP_MS;
+  const startSpacing = input.startSpacingMs ?? VIDEO_START_SPACING_MS;
+  let lastStartAt: number | null = null;
   const budget = createRequestBudget({
     limit: input.budgetLimit ?? REQUEST_BUDGET_LIMIT,
     windowMs: input.budgetWindowMs ?? REQUEST_BUDGET_WINDOW_MS,
@@ -554,6 +571,16 @@ export async function runClips(input: {
   async function publish(next: VideoAnalyzeSession): Promise<void> {
     const flushed = await input.onSession(next);
     if (flushed === false) stopStarts = true;
+  }
+
+  async function waitForNextStart(): Promise<void> {
+    if (lastStartAt == null || startSpacing <= 0) return;
+    for (;;) {
+      const elapsed = input.nowMs() - lastStartAt;
+      if (elapsed >= startSpacing) return;
+      const remain = startSpacing - elapsed;
+      await input.sleep(remain > 0 ? remain : 1);
+    }
   }
 
   for (let index = 0; index < planned.length; index += 1) {
@@ -586,7 +613,9 @@ export async function runClips(input: {
     }
 
     if (!clip.handle) {
+      await waitForNextStart();
       await budget.acquire();
+      lastStartAt = input.nowMs();
       const started = await input.client.requestVideoStart({
         videoId: session.videoId,
         start: window.start,

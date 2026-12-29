@@ -399,6 +399,7 @@ describe('import video resume', () => {
       client: { requestVideoStart: startMock, requestVideoStatus: statusMock },
       nowMs: () => Date.now(),
       sleep: (ms) => waitForClipPoll(ms),
+      startSpacingMs: 0,
     });
     expect(
       await screen.findByText(

@@ -40,7 +40,8 @@ export const CLIP_OVERLAP_SEC = 10;
 export const CLIP_MIN_SEC = 5;
 export const CLIP_MAX_COUNT = 8;
 export const GEMINI_TIMEOUT_MS = 20_000;
-export const START_CAP_PER_TOKEN = 6;
+/** Two maximum-length videos. CLIP_MAX_COUNT is 8, so one token can finish two of them. */
+export const START_CAP_PER_TOKEN = 16;
 export const START_CAP_GLOBAL = 30;
 /** Same window as Gemini free-tier stored interaction retention. */
 export const HANDLE_TTL_MS = 24 * 60 * 60 * 1000;

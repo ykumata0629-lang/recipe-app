@@ -3,7 +3,7 @@ import http from 'node:http';
 
 import { resetExtractorLimiterForTests, setBodyReadTimeoutForTests } from './handler';
 import { createExtractorServer } from './server';
-import { issueHandle, resetVideoAnalyzeCapsForTests } from './videoAnalyze';
+import { START_CAP_PER_TOKEN, issueHandle, resetVideoAnalyzeCapsForTests } from './videoAnalyze';
 
 const TOKEN = 'device-token-for-tests';
 const TOKEN_HASH = createHash('sha256').update(TOKEN, 'utf8').digest('hex');
@@ -373,7 +373,7 @@ describe('extractor HTTP handler', () => {
     });
   });
 
-  it('rejects start when Gemini is unset and rate-limits the 7th start for one token', async () => {
+  it('rejects start when Gemini is unset and rate-limits the start after the per-token daily cap', async () => {
     enable();
     delete process.env.RECIPE_GEMINI_API_KEY;
     resetVideoAnalyzeCapsForTests();
@@ -413,7 +413,7 @@ describe('extractor HTTP handler', () => {
     expect(firstBody.interactionId).toBeUndefined();
     expect(first.body.includes('interactionOk1')).toBe(false);
 
-    for (let i = 0; i < 5; i += 1) {
+    for (let i = 0; i < START_CAP_PER_TOKEN - 1; i += 1) {
       const again = await request({
         port,
         method: 'POST',
@@ -430,7 +430,7 @@ describe('extractor HTTP handler', () => {
       expect(again.status).toBe(200);
       expect(again.body.includes('interactionOk1')).toBe(false);
     }
-    const seventh = await request({
+    const blocked = await request({
       port,
       method: 'POST',
       path: '/video-analyze/start',
@@ -443,10 +443,10 @@ describe('extractor HTTP handler', () => {
         geminiConsent: true,
       }),
     });
-    expect(seventh.status).toBe(429);
-    expect(JSON.parse(seventh.body)).toMatchObject({ ok: false, code: 'rate_limited' });
-    expect(JSON.parse(seventh.body).handle).toBeUndefined();
-    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(blocked.status).toBe(429);
+    expect(JSON.parse(blocked.body)).toMatchObject({ ok: false, code: 'rate_limited' });
+    expect(JSON.parse(blocked.body).handle).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(START_CAP_PER_TOKEN);
     fetchMock.mockRestore();
   });
 
@@ -468,7 +468,7 @@ describe('extractor HTTP handler', () => {
     expect(first.status).toBe(200);
     expect(JSON.parse(second.body).handle).toBe(JSON.parse(first.body).handle);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    for (let i = 0; i < 5; i += 1) {
+    for (let i = 0; i < START_CAP_PER_TOKEN - 1; i += 1) {
       const other = await request({
         port,
         method: 'POST',
@@ -491,8 +491,8 @@ describe('extractor HTTP handler', () => {
       headers,
       body: JSON.stringify({
         videoId: 'dQw4w9WgXcQ',
-        start: 10,
-        end: 40,
+        start: 90,
+        end: 120,
         youtubeConsent: true,
         geminiConsent: true,
       }),
@@ -501,7 +501,7 @@ describe('extractor HTTP handler', () => {
     const replay = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body });
     expect(replay.status).toBe(200);
     expect(JSON.parse(replay.body).handle).toBe(JSON.parse(first.body).handle);
-    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(fetchMock).toHaveBeenCalledTimes(START_CAP_PER_TOKEN);
     fetchMock.mockRestore();
   });
 
@@ -528,7 +528,7 @@ describe('extractor HTTP handler', () => {
     expect(JSON.parse(failed.body)).toMatchObject({ ok: false, code: 'gemini_error' });
     expect(failed.body.includes('interactionOk2')).toBe(false);
 
-    for (let i = 0; i < 6; i += 1) {
+    for (let i = 0; i < START_CAP_PER_TOKEN; i += 1) {
       const again = await request({
         port,
         method: 'POST',
@@ -547,7 +547,22 @@ describe('extractor HTTP handler', () => {
       expect(JSON.parse(again.body).interactionId).toBeUndefined();
       expect(typeof JSON.parse(again.body).handle).toBe('string');
     }
-    expect(calls).toBe(7);
+    expect(calls).toBe(START_CAP_PER_TOKEN + 1);
+    const blocked = await request({
+      port,
+      method: 'POST',
+      path: '/video-analyze/start',
+      headers,
+      body: JSON.stringify({
+        videoId: 'dQw4w9WgXcQ',
+        start: 80,
+        end: 100,
+        youtubeConsent: true,
+        geminiConsent: true,
+      }),
+    });
+    expect(blocked.status).toBe(429);
+    expect(calls).toBe(START_CAP_PER_TOKEN + 1);
     fetchMock.mockRestore();
   });
 
@@ -584,13 +599,14 @@ describe('extractor HTTP handler', () => {
     expect(JSON.parse(malformed.body)).toMatchObject({ ok: false, code: 'gemini_error' });
     const httpError = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body: clip(2) });
     expect(httpError.status).toBe(502);
-    for (let i = 0; i < 4; i += 1) {
+    const kept = 2;
+    for (let i = 0; i < START_CAP_PER_TOKEN - kept; i += 1) {
       const ok = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body: clip(10 + i) });
       expect(ok.status).toBe(200);
     }
     const blocked = await request({ port, method: 'POST', path: '/video-analyze/start', headers, body: clip(40) });
     expect(blocked.status).toBe(429);
-    expect(calls).toBe(7);
+    expect(calls).toBe(START_CAP_PER_TOKEN + 1);
     fetchMock.mockRestore();
   });
 

@@ -742,6 +742,192 @@ describe('recipe backup round-trip', () => {
     expect(row?.notes).toBe('original note');
   });
 
+  it('restores a soft-deleted recipe from an older backup without touching the others', async () => {
+    const deletedId = await createRecipe({
+      title: '戻すカレー',
+      description: '昔の説明',
+      servings: 2,
+      notes: '昔のメモ',
+      source_url: 'https://example.com/curry',
+      image_uri: 'file:///old.jpg',
+      image_origin: 'user',
+      ingredients: [
+        { name: '玉ねぎ', quantity: 1, unit: '個', note: '薄切り' },
+        { name: '肉', quantity: 200, unit: 'g', note: null },
+      ],
+      steps: [{ text: '炒める' }, { text: '煮込む' }],
+      tags: ['カレー'],
+    });
+    const liveId = await createRecipe({
+      title: '残すレシピ',
+      servings: 1,
+      notes: '残すメモ',
+      ingredients: [{ name: '塩', quantity: 1, unit: 'g' }],
+      steps: [{ text: 'ふる' }],
+      tags: ['和食'],
+    });
+    const file = await exportBackup(NOW);
+    await softDeleteRecipe(deletedId);
+    await adapter.runAsync(`UPDATE recipes SET title = ?, image_uri = ? WHERE id = ?`, [
+      '消したあと',
+      MANUAL_IMAGE,
+      deletedId,
+    ]);
+    await adapter.runAsync(
+      `INSERT INTO ingredients (id, recipe_id, position, name, quantity, unit, note) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ['extra-while-deleted', deletedId, 9, '消える材料', 3, 'g', null],
+    );
+    await adapter.runAsync(`UPDATE recipes SET title = ?, notes = ? WHERE id = ?`, [
+      '手で直した',
+      '新しいメモ',
+      liveId,
+    ]);
+    const outsiderId = await createRecipe({
+      title: 'バックアップに無い',
+      servings: 3,
+      notes: '残る',
+      ingredients: [{ name: '水', quantity: 100, unit: 'ml' }],
+      steps: [{ text: '注ぐ' }],
+      tags: [],
+    });
+    const deletedOutsiderId = await createRecipe({
+      title: '無い削除済み',
+      servings: 1,
+      notes: '消えたまま',
+      ingredients: [{ name: '胡椒', quantity: null, unit: null, note: '少々' }],
+      steps: [{ text: '振る' }],
+      tags: [],
+    });
+    await softDeleteRecipe(deletedOutsiderId);
+
+    const result = await restoreBackup(serializeBackup(file), NOW);
+    expect(result).toEqual({ added: 1, skipped: 1, invalid: 0 });
+
+    const restored = await getRecipe(deletedId);
+    expect(restored?.title).toBe('戻すカレー');
+    expect(restored?.description).toBe('昔の説明');
+    expect(restored?.notes).toBe('昔のメモ');
+    expect(restored?.source_url).toBe('https://example.com/curry');
+    expect(restored?.image_uri).toBe(MANUAL_IMAGE);
+    expect(restored?.deleted_at).toBeNull();
+    expect(restored?.ingredients.map((item) => [item.name, item.quantity, item.unit, item.note])).toEqual([
+      ['玉ねぎ', 1, '個', '薄切り'],
+      ['肉', 200, 'g', null],
+    ]);
+    expect(restored?.steps.map((step) => step.text)).toEqual(['炒める', '煮込む']);
+    expect(restored?.tags.map((tag) => tag.name)).toEqual(['カレー']);
+    expect(
+      await adapter.getFirstAsync<{ id: string }>(`SELECT id FROM ingredients WHERE id = ?`, [
+        'extra-while-deleted',
+      ]),
+    ).toBeNull();
+
+    const live = await getRecipe(liveId);
+    expect(live?.title).toBe('手で直した');
+    expect(live?.notes).toBe('新しいメモ');
+    expect(live?.ingredients.map((item) => item.name)).toEqual(['塩']);
+
+    const outsider = await getRecipe(outsiderId);
+    expect(outsider?.title).toBe('バックアップに無い');
+    expect(outsider?.ingredients.map((item) => item.name)).toEqual(['水']);
+    const stillDeleted = await adapter.getFirstAsync<{ title: string; deleted_at: string | null }>(
+      `SELECT title, deleted_at FROM recipes WHERE id = ?`,
+      [deletedOutsiderId],
+    );
+    expect(stillDeleted?.title).toBe('無い削除済み');
+    expect(stillDeleted?.deleted_at).not.toBeNull();
+    expect(await getRecipe(deletedOutsiderId)).toBeNull();
+  });
+
+  it('restores a deleted YouTube row as the backup shell and does not invent a body', async () => {
+    const id = await createRecipe({
+      title: 'APIの本文',
+      servings: 2,
+      notes: '残すメモ',
+      source_url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      image_uri: USER_IMAGE,
+      image_origin: 'user',
+      ingredients: [{ name: '秘密の塩', quantity: 9, unit: 'g' }],
+      steps: [{ text: '秘密の手順' }],
+      tags: ['動画'],
+      api: youtubeApi('2026-11-01T00:00:00.000Z'),
+    });
+    const file = await exportBackup(NOW);
+    expect(file.recipes.find((recipe) => recipe.id === id)?.ingredients).toEqual([]);
+    await softDeleteRecipe(id);
+    const result = await restoreBackup(serializeBackup(file), NOW);
+    expect(result).toEqual({ added: 1, skipped: 0, invalid: 0 });
+    const row = await getRecipe(id);
+    expect(row?.title).toBe(YOUTUBE_BACKUP_TITLE);
+    expect(row?.notes).toBe('残すメモ');
+    expect(row?.source_url).toBe('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    // The stored image was API-derived (image_origin 'api'), so deleting the
+    // YouTube row already cleared it. Restore does not bring an image back.
+    expect(row?.image_uri).toBeNull();
+    expect(row?.ingredients).toEqual([]);
+    expect(row?.steps).toEqual([]);
+    expect(row?.api_source).toBeNull();
+    expect(JSON.stringify(row)).not.toContain('秘密の塩');
+    expect(JSON.stringify(row)).not.toContain('秘密の手順');
+  });
+
+  it('rolls back a restore of a deleted recipe when a later child insert fails', async () => {
+    const deletedId = await createRecipe({
+      title: '戻す前',
+      servings: 2,
+      notes: '元メモ',
+      ingredients: [{ name: '玉ねぎ', quantity: 1, unit: '個', note: '薄切り' }],
+      steps: [{ text: '切る' }],
+      tags: ['和食'],
+    });
+    const file = await exportBackup(NOW);
+    await softDeleteRecipe(deletedId);
+    await adapter.runAsync(`UPDATE recipes SET title = ? WHERE id = ?`, ['消したまま', deletedId]);
+    const keeperId = await createRecipe({
+      title: 'keeper',
+      servings: 1,
+      notes: 'unchanged',
+      ingredients: [],
+      steps: [],
+      tags: [],
+    });
+    const beforeChild = await adapter.getFirstAsync<{ name: string }>(
+      `SELECT name FROM ingredients WHERE recipe_id = ?`,
+      [deletedId],
+    );
+    expect(beforeChild?.name).toBe('玉ねぎ');
+
+    getDbMock.mockImplementation(async () => ({
+      execAsync: (sql: string) => adapter.execAsync(sql),
+      runAsync: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('INSERT INTO ingredients')) throw new Error('mid-way');
+        return adapter.runAsync(sql, params);
+      },
+      getAllAsync: adapter.getAllAsync.bind(adapter),
+      getFirstAsync: adapter.getFirstAsync.bind(adapter),
+      withTransactionAsync: adapter.withTransactionAsync.bind(adapter),
+      close: () => adapter.close(),
+    }));
+
+    await expect(restoreBackup(serializeBackup(file), NOW)).rejects.toThrow('mid-way');
+    const deleted = await adapter.getFirstAsync<{ title: string; deleted_at: string | null }>(
+      `SELECT title, deleted_at FROM recipes WHERE id = ?`,
+      [deletedId],
+    );
+    expect(deleted?.title).toBe('消したまま');
+    expect(deleted?.deleted_at).not.toBeNull();
+    expect(
+      await adapter.getFirstAsync<{ name: string }>(`SELECT name FROM ingredients WHERE recipe_id = ?`, [
+        deletedId,
+      ]),
+    ).toEqual({ name: '玉ねぎ' });
+    const keeper = await adapter.getFirstAsync<{ title: string; notes: string }>(
+      `SELECT title, notes FROM recipes WHERE id = ?`,
+      [keeperId],
+    );
+    expect(keeper).toEqual({ title: 'keeper', notes: 'unchanged' });
+  });
+
   it('skips a repeated id in the file and counts a blank title as invalid', async () => {
     const id = await createRecipe({
       title: 'original',

@@ -17,12 +17,20 @@ import { RecipeCardItem, RecipeRowItem } from '@/components/RecipeListViews';
 import { md3 } from '@/constants/theme';
 import { restoreBackup } from '@/src/db/backup';
 import { BackupFormatError, type RestoreResult } from '@/src/lib/backup';
+import {
+  BACKUP_REMINDER_MESSAGE,
+  LAST_BACKUP_EXPORTED_AT_KEY,
+  formatLastBackupLabel,
+  shouldRemindBackup,
+} from '@/src/lib/backupReminder';
 import { BackupTransferError, pickBackupText, shareBackup } from '@/src/lib/backupTransfer';
 import {
   getListViewMode,
+  getSetting,
   listRecipes,
   listTags,
   setListViewMode,
+  setSetting,
   type ListViewMode,
   type RecipeListItem,
   type Tag,
@@ -30,11 +38,11 @@ import {
 
 function restoreSummary(result: RestoreResult): string {
   return [
-    `追加 ${result.added}件`,
-    `スキップ ${result.skipped}件（同じIDは上書きしません）`,
+    `追加 ${result.added}件（削除済みだった同じIDを戻した件数を含みます）`,
+    `スキップ ${result.skipped}件（残っている同じIDのレシピは上書きしません）`,
     `無効 ${result.invalid}件`,
     'YouTube由来の本文は含まれません。出典URLとメモから、再取得できる手動レシピとして戻します。',
-    '画像はバックアップに含まれないため、復元後の画像はありません。',
+    '画像はバックアップに含まれないため、復元では既存の画像を消しません。新しく追加したレシピに画像はありません。',
   ].join('\n');
 }
 
@@ -52,6 +60,9 @@ export default function RecipeListScreen() {
   const [viewMode, setViewMode] = useState<ListViewMode>('card');
   const [backupBusy, setBackupBusy] = useState(false);
   const backupBusyRef = useRef(false);
+  const [recipeTotal, setRecipeTotal] = useState(0);
+  const [lastBackupAt, setLastBackupAt] = useState<string | null>(null);
+  const [backupReady, setBackupReady] = useState(false);
 
   useLayoutEffect(() => {
     navigation.setOptions({
@@ -104,16 +115,21 @@ export default function RecipeListScreen() {
     const seq = ++loadSeq.current;
     setLoading(true);
     try {
-      const [r, t] = await Promise.all([
+      const [r, t, all, backupAt] = await Promise.all([
         listRecipes({
           search: debouncedSearch || undefined,
           tagIds: selectedTagIds.length ? selectedTagIds : undefined,
         }),
         listTags(),
+        listRecipes({}),
+        getSetting(LAST_BACKUP_EXPORTED_AT_KEY),
       ]);
       if (seq !== loadSeq.current) return;
       setRecipes(r);
       setTags(t);
+      setRecipeTotal(all.length);
+      setLastBackupAt(backupAt);
+      setBackupReady(true);
     } catch (error) {
       if (seq !== loadSeq.current) return;
       Alert.alert('読み込みエラー', error instanceof Error ? error.message : String(error));
@@ -142,7 +158,11 @@ export default function RecipeListScreen() {
     setBackupBusySafe(true);
     void (async () => {
       try {
-        await shareBackup();
+        const exportedAt = await shareBackup();
+        const iso = exportedAt.toISOString();
+        await setSetting(LAST_BACKUP_EXPORTED_AT_KEY, iso);
+        setLastBackupAt(iso);
+        setBackupReady(true);
       } catch (error) {
         const message =
           error instanceof BackupTransferError || error instanceof BackupFormatError
@@ -159,7 +179,7 @@ export default function RecipeListScreen() {
     if (backupBusyRef.current) return;
     Alert.alert(
       'バックアップから復元',
-      '選んだファイルのレシピをこの端末に追加します。同じIDのレシピは上書きしません。20MBを超えるファイルやサイズが分からないファイルは読みません。画像は含まれません。YouTube由来の本文は戻さず、出典URLとメモだけを手動レシピにします。',
+      '選んだファイルのレシピをこの端末に追加します。残っている同じIDのレシピは上書きしません。削除済みの同じIDは、バックアップの内容で戻します。バックアップに無いレシピは消しません。20MBを超えるファイルやサイズが分からないファイルは読みません。画像は含まれません。YouTube由来の本文は戻さず、出典URLとメモだけを手動レシピにします。',
       [
         { text: 'キャンセル', style: 'cancel' },
         {
@@ -313,6 +333,18 @@ export default function RecipeListScreen() {
           </Text>
         </Pressable>
       </View>
+      {backupReady ? (
+        <>
+          <Text style={styles.backupMeta}>{formatLastBackupLabel(lastBackupAt)}</Text>
+          {shouldRemindBackup({
+            recipeCount: recipeTotal,
+            lastExportedAt: lastBackupAt,
+            now: new Date(),
+          }) ? (
+            <Text style={styles.backupRemind}>{BACKUP_REMINDER_MESSAGE}</Text>
+          ) : null}
+        </>
+      ) : null}
 
       {__DEV__ ? (
         <Pressable
@@ -453,6 +485,19 @@ const styles = StyleSheet.create({
   },
   backupTextBusy: {
     opacity: 0.4,
+  },
+  backupMeta: {
+    paddingHorizontal: 16,
+    paddingBottom: 4,
+    color: '#666',
+    fontSize: 12,
+  },
+  backupRemind: {
+    paddingHorizontal: 16,
+    paddingBottom: 8,
+    color: '#6b4f00',
+    fontSize: 13,
+    lineHeight: 18,
   },
   devLinkWrap: {
     paddingHorizontal: 16,
