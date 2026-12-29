@@ -22,7 +22,7 @@ describe('formatRecipeShareText', () => {
         '材料',
         '・牛肉 400 g 薄切り',
         '・塩 少々',
-        '・水',
+        '・水 分量不明',
         '',
         '手順',
         '1. 切る',
@@ -33,7 +33,28 @@ describe('formatRecipeShareText', () => {
       ].join('\n'),
     );
     expect(text).not.toContain('適量');
-    expect(text).not.toContain('分量不明');
+
+  });
+
+  it('adds the YouTube attribution under 出典 for YouTube Data API rows', () => {
+    const text = formatRecipeShareText({
+      title: '動画の料理',
+      servingsLabel: '2人分',
+      ingredients: [{ name: '塩', quantityLabel: '', unit: null, note: '少々' }],
+      steps: ['振る'],
+      sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      attribution: 'YouTube提供のデータ',
+    });
+    expect(text.endsWith(['出典', 'YouTube提供のデータ', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'].join('\n'))).toBe(true);
+    const noUrl = formatRecipeShareText({
+      title: '動画の料理',
+      servingsLabel: '2人分',
+      ingredients: [],
+      steps: [],
+      sourceUrl: null,
+      attribution: 'YouTube提供のデータ',
+    });
+    expect(noUrl.endsWith(['出典', 'YouTube提供のデータ'].join('\n'))).toBe(true);
   });
 
   it('says 人数不明 and omits an empty source', () => {

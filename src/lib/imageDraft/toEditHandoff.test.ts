@@ -45,9 +45,14 @@ describe('image draft handoff', () => {
     expect(imageEditorNotes(session)).toBe('写真が暗い\n人数（写真の表記）: 2〜3人分');
   });
 
-  it.each(['200g', '大さじ1', '1/2個', '2本'] as const)(
+  it.each([
+    ['200g', 200, 'g'],
+    ['大さじ1', 1, '大さじ'],
+    ['1/2個', 0.5, '個'],
+    ['2本', 2, '本'],
+  ] as const)(
     'splits a single printed amount %s into a number and a unit',
-    (amountText) => {
+    (amountText, quantity, unit) => {
       const session = buildConfirmedImageSession(
         state({
           ingredients: [
@@ -66,9 +71,8 @@ describe('image draft handoff', () => {
       );
       const row = session.ingredients[0];
       expect(row?.name).toBe('材料');
-      expect(row?.quantity).toEqual(expect.any(Number));
-      expect(Number.isFinite(row?.quantity)).toBe(true);
-      expect(row?.unit).toBeTruthy();
+      expect(row?.quantity).toBe(quantity);
+      expect(row?.unit).toBe(unit);
       expect(row?.note).toBe('【下ごしらえ】 皮つき');
       expect(row?.raw).toBe('【下ごしらえ】 皮つき');
       expect(row?.note).not.toContain(amountText);

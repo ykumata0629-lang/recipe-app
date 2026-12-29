@@ -31,8 +31,10 @@ export function localDaysSinceBackup(exported: Date, now: Date): number {
 
 export function formatLastBackupLabel(lastExportedAt: string | null): string {
   const parsed = parseBackupExportedAt(lastExportedAt);
-  if (!parsed) return 'まだバックアップしていません';
-  return `最後のバックアップ: ${formatYmd(parsed)}`;
+  if (!parsed) return 'まだバックアップの書き出しをしていません';
+  // The share sheet does not report whether the file was saved somewhere,
+  // so this is the day the export sheet was opened and closed without an error.
+  return `最後にバックアップの書き出しをした日: ${formatYmd(parsed)}`;
 }
 
 /**

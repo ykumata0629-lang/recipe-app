@@ -131,6 +131,7 @@ export default function RecipeDetailScreen() {
       })),
       steps: recipe.steps.map((step) => step.text),
       sourceUrl: recipe.source_url,
+      attribution: recipe.api_source === 'youtube' ? YOUTUBE_ATTRIBUTION_TEXT : null,
     });
     try {
       const result = await Share.share({ message });
