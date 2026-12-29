@@ -743,6 +743,7 @@ describe('startVideoAnalysis', () => {
           release = resolve;
         }),
       minRoundGapMs: 0,
+      startSpacingMs: 0,
     });
     await tick(400);
     const notice =

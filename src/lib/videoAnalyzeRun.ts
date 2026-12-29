@@ -49,6 +49,8 @@ export type StartVideoAnalysisInput = {
   budgetLimit?: number;
   budgetWindowMs?: number;
   minRoundGapMs?: number;
+  /** Defaults to VIDEO_START_SPACING_MS inside runClips. Pass 0 in tests that start immediately. */
+  startSpacingMs?: number;
 };
 
 type ActiveRun = {
@@ -186,6 +188,7 @@ async function runAnalysis(
       budgetLimit: input.budgetLimit,
       budgetWindowMs: input.budgetWindowMs,
       minRoundGapMs: input.minRoundGapMs,
+      startSpacingMs: input.startSpacingMs,
       onSession: async (next) => {
         putVideoAnalyzeSession(next);
         emitSession(next);

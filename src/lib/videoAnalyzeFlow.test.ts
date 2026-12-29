@@ -16,6 +16,7 @@ import {
   REQUEST_BUDGET_WINDOW_MS,
   resetRequestBudgetForTests,
   runClips,
+  VIDEO_START_SPACING_MS,
   startFailureNotice,
   STATUS_RATE_LIMITED_JA,
   STATUS_SPACING_MS,
@@ -703,6 +704,7 @@ describe('runClips', () => {
       nowMs: () => 0,
       sleep: async () => undefined,
       statusSpacingMs: 0,
+      startSpacingMs: 0,
       onSession: async (session) => {
         const handles = session.clips.filter((clip) => clip.handle);
         const onlyFresh = handles.length > 0 && handles.every((clip) => clip.status === 'unpolled');
@@ -792,6 +794,7 @@ describe('runClips', () => {
         nowMs: () => 0,
         sleep: async () => undefined,
         statusSpacingMs: 0,
+        startSpacingMs: 0,
         onSession: (session) => {
           if (!noticeBeforePoll && session.notice) noticeBeforePoll = session.notice;
         },
@@ -849,6 +852,7 @@ describe('runClips', () => {
       nowMs: () => 0,
       sleep: async () => undefined,
       statusSpacingMs: 0,
+      startSpacingMs: 0,
       onSession: () => undefined,
     });
     expect(starts).toEqual([0, 20, 40, 60]);
@@ -1240,6 +1244,7 @@ describe('runClips', () => {
         sleep: async () => undefined,
         statusSpacingMs: 0,
         minRoundGapMs: 0,
+        startSpacingMs: 0,
         onSession: (session) => {
           seen.push(session);
           putVideoAnalyzeSession(session);
@@ -1441,6 +1446,7 @@ describe('runClips', () => {
       budgetWindowMs: 600_000,
       minRoundGapMs: 0,
       statusSpacingMs: 0,
+      startSpacingMs: 0,
       pollIntervalMs: 1,
       giveUpMs: 60_000,
     };
@@ -1489,6 +1495,100 @@ describe('runClips', () => {
     });
     expect(resumeAt).toHaveLength(4);
     expect(resumeAt[0]).toBeGreaterThanOrEqual(600_000);
+  });
+});
+
+describe('video start spacing', () => {
+  beforeEach(() => {
+    resetRequestBudgetForTests();
+  });
+
+  it('waits between consecutive starts and not before the first or a clip that already has a handle', async () => {
+    expect(VIDEO_START_SPACING_MS).toBe(12_000);
+    expect(1 + 8).toBeLessThanOrEqual(REQUEST_BUDGET_LIMIT);
+    expect(7 * VIDEO_START_SPACING_MS).toBeLessThan(REQUEST_BUDGET_WINDOW_MS);
+
+    let now = 5_000;
+    const startAt: number[] = [];
+    const sleeps: number[] = [];
+    const result = await runClips({
+      session: {
+        videoId: 'dQw4w9WgXcQ',
+        sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        createdAtIso: '2026-06-01T00:00:00.000Z',
+        durationSec: 60,
+        clips: [
+          { start: 0, end: 20, handle: null, status: 'unpolled' },
+          { start: 20, end: 40, handle: 'already', status: 'in_progress' },
+          { start: 40, end: 60, handle: null, status: 'unpolled' },
+        ],
+      },
+      allowStart: true,
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: {
+        requestVideoStart: async (input) => {
+          startAt.push(now);
+          return {
+            ok: true,
+            handle: `h.${input.start}`,
+            videoId: 'dQw4w9WgXcQ',
+            start: input.start,
+            end: input.end,
+          };
+        },
+        requestVideoStatus: async () => ({ ok: true, status: 'completed', observations: [] }),
+      },
+      nowMs: () => now,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        now += ms;
+      },
+      onSession: () => undefined,
+      startSpacingMs: VIDEO_START_SPACING_MS,
+      statusSpacingMs: 0,
+      minRoundGapMs: 0,
+      pollIntervalMs: 1,
+    });
+
+    expect(startAt).toEqual([5_000, 5_000 + VIDEO_START_SPACING_MS]);
+    expect(sleeps).toEqual([VIDEO_START_SPACING_MS]);
+    expect(result.clips.map((clip) => clip.status)).toEqual(['completed', 'completed', 'completed']);
+  });
+
+  it('does not sleep or start when every clip already has a handle', async () => {
+    const sleeps: number[] = [];
+    const requestVideoStart = jest.fn();
+    await runClips({
+      session: {
+        videoId: 'dQw4w9WgXcQ',
+        sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        createdAtIso: '2026-06-01T00:00:00.000Z',
+        clips: [
+          { start: 0, end: 20, handle: 'h.0', status: 'unpolled' },
+          { start: 20, end: 40, handle: 'h.20', status: 'in_progress' },
+        ],
+      },
+      allowStart: false,
+      token: 'device-token',
+      youtubeConsent: true,
+      geminiConsent: true,
+      client: {
+        requestVideoStart,
+        requestVideoStatus: async () => ({ ok: true, status: 'completed', observations: [] }),
+      },
+      nowMs: () => 0,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      onSession: () => undefined,
+      statusSpacingMs: 0,
+      minRoundGapMs: 0,
+      pollIntervalMs: 1,
+    });
+    expect(requestVideoStart).not.toHaveBeenCalled();
+    expect(sleeps).toEqual([]);
   });
 });
 

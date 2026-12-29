@@ -4,6 +4,7 @@ import {
   Alert,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   View,
@@ -16,8 +17,11 @@ import {
   type RecipeDetail,
 } from '@/src/db';
 import { md3 } from '@/constants/theme';
+import { formatIngredientLine } from '@/src/lib/ingredientLineDisplay';
 import { goHome, isOpenableUrl, openExternalUrl } from '@/src/lib/navigation';
+import { formatRecipeShareText } from '@/src/lib/recipeShareText';
 import { formatQuantity, scaleQuantity } from '@/src/lib/scale';
+import { youtubeRetentionLabel } from '@/src/lib/youtubeRetentionLabel';
 import {
   DELETE_YOUTUBE_DATA_LABEL,
   REFRESH_YOUTUBE_LABEL,
@@ -106,6 +110,37 @@ export default function RecipeDetailScreen() {
     );
   };
 
+  const retentionLabel = recipe
+    ? youtubeRetentionLabel({
+        apiSource: recipe.api_source,
+        expiresAt: recipe.api_expires_at,
+        now: new Date(),
+      })
+    : null;
+
+  const onShareText = async () => {
+    if (!recipe) return;
+    const message = formatRecipeShareText({
+      title: recipe.title,
+      servingsLabel: servingsUnknown ? '人数不明' : `${servings}人分`,
+      ingredients: scaledIngredients.map((ing) => ({
+        name: ing.name,
+        quantityLabel: ing.displayQty,
+        unit: ing.unit,
+        note: ing.note,
+      })),
+      steps: recipe.steps.map((step) => step.text),
+      sourceUrl: recipe.source_url,
+      attribution: recipe.api_source === 'youtube' ? YOUTUBE_ATTRIBUTION_TEXT : null,
+    });
+    try {
+      const result = await Share.share({ message });
+      if (result.action === Share.dismissedAction) return;
+    } catch {
+      Alert.alert('共有できません', 'テキストの共有を完了できませんでした。');
+    }
+  };
+
   const onDelete = () => {
     if (!recipe) return;
     Alert.alert('削除の確認', `「${recipe.title}」を削除しますか？`, [
@@ -153,6 +188,7 @@ export default function RecipeDetailScreen() {
           ? ` · ${recipe.total_minutes} 分`
           : ''}
       </Text>
+      {retentionLabel ? <Text style={styles.retention}>{retentionLabel}</Text> : null}
       {recipe.description ? (
         <Text style={styles.description}>{recipe.description}</Text>
       ) : null}
@@ -173,6 +209,16 @@ export default function RecipeDetailScreen() {
           onPress={() => router.push({ pathname: '/recipe/chat', params: { id: recipe.id } })}
         >
           <Text style={styles.secondaryBtnText}>AIと相談して直す</Text>
+        </Pressable>
+        <Pressable
+          style={styles.secondaryBtn}
+          accessibilityRole="button"
+          accessibilityLabel="テキストで共有"
+          onPress={() => {
+            void onShareText();
+          }}
+        >
+          <Text style={styles.secondaryBtnText}>テキストで共有</Text>
         </Pressable>
         <Pressable style={styles.dangerBtn} onPress={onDelete} accessibilityRole="button" accessibilityLabel="レシピを削除">
           <Text style={styles.dangerBtnText}>削除</Text>
@@ -228,16 +274,22 @@ export default function RecipeDetailScreen() {
       {scaledIngredients.length === 0 ? (
         <Text style={styles.muted}>材料なし</Text>
       ) : (
-        scaledIngredients.map((ing) => (
-          <View key={ing.id} style={styles.ingRow}>
-            <Text style={styles.ingName}>{ing.name}</Text>
-            <Text style={styles.ingQty}>
-              {[ing.displayQty, ing.unit].filter(Boolean).join(' ') ||
-                ing.note ||
-                '適量'}
-            </Text>
-          </View>
-        ))
+        scaledIngredients.map((ing) => {
+          const line = formatIngredientLine({
+            quantityLabel: ing.displayQty,
+            unit: ing.unit,
+            note: ing.note,
+          });
+          return (
+            <View key={ing.id} style={styles.ingRow}>
+              <View style={styles.ingMain}>
+                <Text style={styles.ingName}>{ing.name}</Text>
+                {line.note ? <Text style={styles.ingNote}>{line.note}</Text> : null}
+              </View>
+              <Text style={styles.ingQty}>{line.amount ?? line.missing ?? ''}</Text>
+            </View>
+          );
+        })
       )}
 
       <Text style={[styles.sectionTitle, { marginTop: 20 }]}>手順</Text>
@@ -352,13 +404,17 @@ const styles = StyleSheet.create({
   ingRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
+    alignItems: 'flex-start',
     paddingVertical: 8,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: '#eee',
     gap: 12,
   },
-  ingName: { flex: 1, fontSize: 15, color: '#222' },
+  ingMain: { flex: 1 },
+  ingName: { fontSize: 15, color: '#222' },
+  ingNote: { marginTop: 2, fontSize: 13, color: '#666' },
   ingQty: { fontSize: 15, color: '#444', fontWeight: '600' },
+  retention: { marginTop: 8, fontSize: 14, lineHeight: 20, color: '#555' },
   muted: { color: '#888', fontSize: 14 },
   stepRow: { flexDirection: 'row', gap: 10, marginBottom: 12 },
   stepNum: {

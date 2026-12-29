@@ -69,8 +69,11 @@ function fileByteSize(file: File): number | null {
   }
 }
 
-/** Write the backup JSON into the cache directory and open the share sheet. */
-export async function shareBackup(now: Date = new Date()): Promise<void> {
+/**
+ * Write the backup JSON into the cache directory and open the share sheet.
+ * Resolves with the export time when the share sheet finishes without an error.
+ */
+export async function shareBackup(now: Date = new Date()): Promise<Date> {
   const backup = await exportBackup(now);
   const json = serializeBackup(backup);
   removeStaleBackups();
@@ -95,6 +98,7 @@ export async function shareBackup(now: Date = new Date()): Promise<void> {
     if (error instanceof BackupTransferError) throw error;
     throw new BackupTransferError('バックアップの共有を完了できませんでした。');
   }
+  return now;
 }
 
 /**

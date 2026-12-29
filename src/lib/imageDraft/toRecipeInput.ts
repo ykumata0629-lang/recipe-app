@@ -22,7 +22,8 @@ export type ImageDraftApiFields = {
 
 /**
  * RecipeInput for createRecipe. Photos are not stored: image_uri and
- * image_origin stay empty. Amounts are not parsed into quantity.
+ * image_origin stay empty. A quantity already split by the handoff is kept.
+ * This function does not parse printed text into a number.
  */
 export function toImageRecipeInput(fields: ImageDraftApiFields): RecipeInput {
   const servingsUnknown = fields.servings_unknown ?? true;
