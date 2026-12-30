@@ -119,7 +119,7 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
     expect(out.warnings).toContain('quantity_conflicts');
   });
 
-  it('splits the same name across groups and keeps repeated water as separate candidates', () => {
+  it('splits the same name across groups and keeps one chip for a repeated identical amount', () => {
     const out = reconcileDraft({
       video: {
         meta: VIDEO_META,
@@ -133,11 +133,14 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
         ],
       },
     });
+    // Three mentions of 600cc are one quantity, not 1800cc and not three identical chips.
+    // A different amount in the same group stays a separate candidate (see overlap tests).
     expect(out.materials.map((row) => [row.group, row.candidates.length, row.selectedAmountText])).toEqual([
-      [null, 3, '600cc'],
+      [null, 1, '600cc'],
       ['ソース', 1, '600cc'],
       ['キャラメリゼ', 1, '60cc'],
     ]);
+    expect(out.materials[0].candidates[0].amountText).toBe('600cc');
   });
 
   it('dedups one in-process event inside 5s and still attaches a summary card', () => {
@@ -309,7 +312,7 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
     });
   });
 
-  it('dedups materials only inside an overlap of two different clips', () => {
+  it('folds identical material amounts into one candidate without summing them', () => {
     const out = reconcileDraft({
       video: {
         meta: VIDEO_META,
@@ -350,13 +353,18 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
         ],
       },
     });
+    // Same amount text is one chip even inside one clip and even outside an overlap.
+    // The later 2g and the 3g chain used to stay split when timestamps missed the overlap.
     const byName = Object.fromEntries(out.materials.map((row) => [row.name, row]));
-    expect(byName['繰塩'].candidates).toHaveLength(3);
-    expect(byName['繰塩'].candidates.map((row) => row.absSec)).toEqual([0, 4, 8]);
-    expect(byName['継塩'].candidates).toHaveLength(2);
+    expect(byName['繰塩'].candidates).toHaveLength(1);
+    expect(byName['繰塩'].selectedAmountText).toBe('ひとつまみ');
+    expect(byName['繰塩'].candidates[0].amountText).toBe('ひとつまみ');
+    expect(byName['繰塩'].candidates[0].sources?.map((row) => row.absSec)).toEqual([0, 4, 8]);
+    expect(byName['継塩'].candidates).toHaveLength(1);
     expect(byName['継塩'].candidates[0]).toMatchObject({ absSec: 9, evidence: 'both', amountText: '2g' });
-    expect(byName['継塩'].candidates[1].absSec).toBe(30);
-    expect(byName['鎖塩'].candidates.map((row) => row.absSec)).toEqual([9, 15]);
+    expect(byName['継塩'].selectedAmountText).toBe('2g');
+    expect(byName['鎖塩'].candidates).toHaveLength(1);
+    expect(byName['鎖塩'].selectedAmountText).toBe('3g');
   });
 
   it('never auto-selects an amount that comes only from a summary card', () => {
@@ -482,7 +490,7 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
     expect(out.warnings).toContain('quantity_conflicts');
   });
 
-  it('dedups steps on exact trimmed text only inside a clip overlap and keeps provenance', () => {
+  it('dedups overlapping steps and keeps same-clip repeats and summary-card provenance', () => {
     const out = reconcileDraft({
       video: {
         meta: VIDEO_META,
@@ -632,8 +640,15 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
       ['left', 9, 'in_process'],
       ['right', 11, 'in_process'],
     ]);
-    expect(out.steps.filter((step) => step.text === '味 を見る' || step.text === '味を見る')).toHaveLength(2);
-    expect(out.steps.filter((step) => step.text === 'ＭＩＸ' || step.text === 'MIX')).toHaveLength(2);
+    // Whitespace and fullwidth letters are the same step when the clips overlap.
+    const taste = out.steps.filter((step) => step.text === '味 を見る' || step.text === '味を見る');
+    expect(taste).toHaveLength(1);
+    expect(taste[0].text).toBe('味 を見る');
+    expect(taste[0].sources.map((source) => source.clipId)).toEqual(['left', 'right']);
+    const mixWidth = out.steps.filter((step) => step.text === 'ＭＩＸ' || step.text === 'MIX');
+    expect(mixWidth).toHaveLength(1);
+    expect(mixWidth[0].text).toBe('ＭＩＸ');
+    expect(mixWidth[0].sources.map((source) => source.clipId)).toEqual(['left', 'right']);
     const plated = out.steps.find((step) => step.text === '盛る');
     expect(plated).toMatchObject({
       clipId: 'card',
@@ -817,7 +832,7 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
     expect(inverted.warnings).not.toContain('invalid_meta');
   });
 
-  it('uses timeToleranceSec for the timestamp ceiling and dedupSec only for overlap', () => {
+  it('uses timeToleranceSec for the timestamp ceiling and dedupSec for step overlap only', () => {
     const tight = reconcileDraft({
       video: {
         meta: VIDEO_META,
@@ -841,6 +856,30 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
             clipStartSec: 8,
             clipEndSec: 20,
           }),
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: '煮詰める',
+            absSec: 2,
+            evidence: 'audio',
+            clipId: 'left',
+            clipStartSec: 0,
+            clipEndSec: 10,
+            provenance: 'in_process',
+          },
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: '煮詰める',
+            absSec: 9,
+            evidence: 'onscreen',
+            clipId: 'right',
+            clipStartSec: 8,
+            clipEndSec: 20,
+            provenance: 'in_process',
+          },
         ],
       },
       limits: { dedupSec: 30, timeToleranceSec: 0 },
@@ -848,6 +887,7 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
     expect(tight.warnings).toContain('invalid_observation');
     expect(tight.materials.map((row) => row.name)).toEqual(['窓塩']);
     expect(tight.materials[0].candidates).toHaveLength(1);
+    expect(tight.steps.map((step) => step.text)).toEqual(['煮詰める']);
 
     const looseTime = reconcileDraft({
       video: {
@@ -872,13 +912,40 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
             clipStartSec: 8,
             clipEndSec: 20,
           }),
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: '煮詰める',
+            absSec: 2,
+            evidence: 'audio',
+            clipId: 'left',
+            clipStartSec: 0,
+            clipEndSec: 10,
+            provenance: 'in_process',
+          },
+          {
+            kind: 'step',
+            amountText: null,
+            group: null,
+            text: '煮詰める',
+            absSec: 9,
+            evidence: 'onscreen',
+            clipId: 'right',
+            clipStartSec: 8,
+            clipEndSec: 20,
+            provenance: 'in_process',
+          },
         ],
       },
       limits: { dedupSec: 1, timeToleranceSec: 30 },
     });
     const byName = Object.fromEntries(looseTime.materials.map((row) => [row.name, row]));
     expect(byName['端塩'].selectedAmountText).toBe('1g');
-    expect(byName['窓塩'].candidates).toHaveLength(2);
+    // Identical amounts fold even when the timestamps sit outside dedupSec.
+    expect(byName['窓塩'].candidates).toHaveLength(1);
+    expect(byName['窓塩'].selectedAmountText).toBe('2g');
+    expect(looseTime.steps.map((step) => step.absSec)).toEqual([2, 9]);
     expect(looseTime.warnings).not.toContain('invalid_option');
   });
 
@@ -916,5 +983,372 @@ describe('synthetic reconcileDraft (fictional 星空シチュー)', () => {
     expect(scanned.materials.map((row) => row.name)).toEqual([]);
     expect(scanned.warnings).toContain('input_truncated');
     expect(scanned.warnings).toContain('invalid_observation');
+  });
+});
+
+function stepObs(
+  partial: Partial<VideoObservation> & Pick<VideoObservation, 'text' | 'absSec' | 'clipId'>,
+): VideoObservation {
+  return {
+    kind: 'step',
+    amountText: null,
+    group: null,
+    evidence: 'audio',
+    provenance: 'in_process',
+    ...partial,
+  };
+}
+
+describe('overlap duplicates from 3-minute windows', () => {
+  const coverage = { processed: [[0, 350]], failed: [], durationSec: 350 };
+
+  it('folds the same video amount across overlapping windows, including a blank and a width variant', () => {
+    const out = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage,
+        observations: [
+          material({
+            name: '玉ねぎ',
+            absSec: null,
+            amountText: '1個',
+            clipId: '0-180',
+            clipStartSec: 0,
+            clipEndSec: 180,
+          }),
+          material({
+            name: '玉ねぎ',
+            absSec: 175,
+            amountText: null,
+            clipId: '170-350',
+            clipStartSec: 170,
+            clipEndSec: 350,
+            evidence: 'onscreen',
+          }),
+          material({
+            name: '玉ねぎ',
+            absSec: 176,
+            amountText: '１個',
+            clipId: '170-350',
+            clipStartSec: 170,
+            clipEndSec: 350,
+          }),
+          material({
+            name: '玉ねぎ',
+            absSec: 10,
+            amountText: ' 1個 ',
+            clipId: '0-180',
+            clipStartSec: 0,
+            clipEndSec: 180,
+          }),
+        ],
+      },
+    });
+    expect(out.materials).toHaveLength(1);
+    const row = out.materials[0];
+    expect(row.status).toBe('video_only');
+    expect(row.selectedAmountText).toBe('1個');
+    expect(row.candidates).toHaveLength(1);
+    expect(row.candidates[0].amountText).toBe('1個');
+    expect(row.candidates[0].evidence).toBe('both');
+    expect(row.candidates[0].sources?.map((source) => source.clipId)).toEqual([
+      '0-180',
+      '170-350',
+      '0-180',
+      '170-350',
+    ]);
+    expect(out.warnings).not.toContain('quantity_conflicts');
+  });
+
+  it('keeps disagreeing amounts, including 1個 and 1こ, as separate chips', () => {
+    const out = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage,
+        observations: [
+          material({
+            name: '玉ねぎ',
+            absSec: 175,
+            amountText: '1個',
+            clipId: '0-180',
+            clipStartSec: 0,
+            clipEndSec: 180,
+          }),
+          material({
+            name: '玉ねぎ',
+            absSec: 176,
+            amountText: '2個',
+            clipId: '170-350',
+            clipStartSec: 170,
+            clipEndSec: 350,
+          }),
+          material({
+            name: 'にんにく',
+            absSec: 175,
+            amountText: '1個',
+            clipId: '0-180',
+            clipStartSec: 0,
+            clipEndSec: 180,
+          }),
+          material({
+            name: 'にんにく',
+            absSec: 176,
+            amountText: '1こ',
+            clipId: '170-350',
+            clipStartSec: 170,
+            clipEndSec: 350,
+          }),
+        ],
+      },
+    });
+    const byName = Object.fromEntries(out.materials.map((row) => [row.name, row]));
+    expect(byName['玉ねぎ'].status).toBe('quantity_conflict');
+    expect(byName['玉ねぎ'].selectedAmountText).toBeNull();
+    expect(byName['玉ねぎ'].candidates.map((candidate) => candidate.amountText)).toEqual(['1個', '2個']);
+    expect(byName['にんにく'].status).toBe('quantity_conflict');
+    expect(byName['にんにく'].selectedAmountText).toBeNull();
+    expect(byName['にんにく'].candidates.map((candidate) => candidate.amountText)).toEqual(['1個', '1こ']);
+    expect(out.warnings).toContain('quantity_conflicts');
+  });
+
+  it('merges a name that differs only by surrounding whitespace and leaves other spellings apart', () => {
+    const out = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage,
+        observations: [
+          material({ name: '玉ねぎ ', absSec: 175, amountText: '1個', clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          material({ name: '玉ねぎ', absSec: 176, amountText: '1個', clipId: '170-350', clipStartSec: 170, clipEndSec: 350 }),
+          material({ name: '玉葱', absSec: 30, amountText: '1個', clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          material({ name: '肉', absSec: 40, amountText: '200g', clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          material({ name: '牛頬肉', absSec: 50, amountText: '200g', clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          material({ name: '玉 ねぎ', absSec: 60, amountText: '1個', clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          material({
+            name: '水',
+            absSec: 70,
+            amountText: '100ml',
+            group: ' つゆ ',
+            clipId: '0-180',
+            clipStartSec: 0,
+            clipEndSec: 180,
+          }),
+          material({
+            name: '水',
+            absSec: 176,
+            amountText: '100ml',
+            group: 'つゆ',
+            clipId: '170-350',
+            clipStartSec: 170,
+            clipEndSec: 350,
+          }),
+        ],
+      },
+      description: {
+        meta: DESC_META,
+        lines: [{ name: '玉ねぎ', amountText: '1個', group: null }],
+      },
+    });
+    const names = out.materials.map((row) => row.name);
+    expect(names.filter((name) => name.trim() === '玉ねぎ')).toEqual(['玉ねぎ']);
+    const onion = out.materials.find((row) => row.name === '玉ねぎ');
+    expect(onion?.status).toBe('matched');
+    expect(onion?.selectedAmountText).toBe('1個');
+    expect(onion?.candidates.map((candidate) => candidate.source)).toEqual(['video', 'description']);
+    expect(out.materials.map((row) => row.name)).toEqual(
+      expect.arrayContaining(['玉ねぎ', '玉葱', '肉', '牛頬肉', '玉 ねぎ']),
+    );
+    expect(out.materials.find((row) => row.name === '玉葱')?.aliasOf).toBeUndefined();
+    expect(out.materials.find((row) => row.name === '肉')?.aliasOf).toBeUndefined();
+    expect(out.materials.find((row) => row.name === '牛頬肉')?.aliasOf).toBeUndefined();
+    const soup = out.materials.find((row) => row.name === '水');
+    expect(soup?.group).toBe('つゆ');
+    expect(soup?.candidates).toHaveLength(1);
+    expect(soup?.selectedAmountText).toBe('100ml');
+    expect(out.warnings).not.toContain('aliases_present');
+  });
+
+  it('folds repeated summary-card and description amounts without dropping a real card or a conflict', () => {
+    const out = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage,
+        observations: [
+          material({ name: '星油', absSec: 20, amountText: '大さじ1', clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          material({
+            name: '星油',
+            absSec: 175,
+            amountText: '大さじ1',
+            provenance: 'summary_card',
+            evidence: 'onscreen',
+            clipId: '0-180',
+            clipStartSec: 0,
+            clipEndSec: 180,
+          }),
+          material({
+            name: '星油',
+            absSec: 176,
+            amountText: '大さじ１',
+            provenance: 'summary_card',
+            evidence: 'onscreen',
+            clipId: '170-350',
+            clipStartSec: 170,
+            clipEndSec: 350,
+          }),
+          material({ name: '星塩', absSec: 30, amountText: '小さじ1', clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          material({
+            name: '星塩',
+            absSec: 40,
+            amountText: '大さじ9',
+            provenance: 'summary_card',
+            evidence: 'onscreen',
+            clipId: '0-180',
+            clipStartSec: 0,
+            clipEndSec: 180,
+          }),
+          material({
+            name: '星塩',
+            absSec: 176,
+            amountText: '大さじ9',
+            provenance: 'summary_card',
+            evidence: 'onscreen',
+            clipId: '170-350',
+            clipStartSec: 170,
+            clipEndSec: 350,
+          }),
+        ],
+      },
+      description: {
+        meta: DESC_META,
+        lines: [
+          { name: '星油', amountText: '大さじ1', group: null },
+          { name: '星油', amountText: '大さじ1', group: null },
+          { name: '胡椒', amountText: '少々', group: null },
+          { name: '胡椒', amountText: '少々', group: null },
+        ],
+      },
+    });
+    const byName = Object.fromEntries(out.materials.map((row) => [row.name, row]));
+    expect(byName['星油'].status).toBe('matched');
+    expect(byName['星油'].selectedAmountText).toBe('大さじ1');
+    expect(byName['星油'].flags).toContain('from_summary_card');
+    expect(byName['星油'].candidates.map((candidate) => [candidate.source, candidate.provenance ?? null, candidate.amountText])).toEqual([
+      ['video', 'in_process', '大さじ1'],
+      ['video', 'summary_card', '大さじ1'],
+      ['description', null, '大さじ1'],
+    ]);
+    expect(byName['星塩'].status).toBe('quantity_conflict');
+    expect(byName['星塩'].selectedAmountText).toBeNull();
+    expect(byName['星塩'].flags).toContain('from_summary_card');
+    expect(byName['星塩'].candidates.map((candidate) => [candidate.provenance, candidate.amountText])).toEqual([
+      ['in_process', '小さじ1'],
+      ['summary_card', '大さじ9'],
+    ]);
+    expect(byName['胡椒'].status).toBe('description_only');
+    expect(byName['胡椒'].candidates).toEqual([{ amountText: '少々', source: 'description' }]);
+    expect(out.warnings).toContain('quantity_conflicts');
+  });
+
+  it('merges overlapping steps with no timestamp or a polite tail, and keeps order', () => {
+    const out = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage: { processed: [[0, 520]], failed: [], durationSec: 520 },
+        observations: [
+          stepObs({ text: '玉ねぎを切る', absSec: 10, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '塩を入れる', absSec: 40, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '塩を入れる', absSec: 50, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '玉ねぎを薄切りにする', absSec: 175, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({
+            text: '玉ねぎを薄切りにします。',
+            absSec: 176,
+            clipId: '170-350',
+            clipStartSec: 170,
+            clipEndSec: 350,
+            evidence: 'onscreen',
+          }),
+          stepObs({ text: '玉ねぎを炒める', absSec: 177, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '加熱する', absSec: 178, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '加熱してください', absSec: 178, clipId: '170-350', clipStartSec: 170, clipEndSec: 350 }),
+          stepObs({ text: '塩こしょうを入れる', absSec: 200, clipId: '170-350', clipStartSec: 170, clipEndSec: 350 }),
+          stepObs({ text: '味見する', absSec: null, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '味見します。', absSec: null, clipId: '170-350', clipStartSec: 170, clipEndSec: 350 }),
+          stepObs({ text: '塩を入れる', absSec: 400, clipId: '340-520', clipStartSec: 340, clipEndSec: 520 }),
+        ],
+      },
+    });
+    expect(out.steps.map((row) => row.text)).toEqual([
+      '玉ねぎを切る',
+      '塩を入れる',
+      '塩を入れる',
+      '玉ねぎを薄切りにする',
+      '玉ねぎを炒める',
+      '加熱する',
+      '塩こしょうを入れる',
+      '塩を入れる',
+      '味見する',
+    ]);
+    const sliced = out.steps.find((row) => row.text === '玉ねぎを薄切りにする');
+    expect(sliced?.absSec).toBe(175);
+    expect(sliced?.sources.map((source) => [source.clipId, source.absSec])).toEqual([
+      ['0-180', 175],
+      ['170-350', 176],
+    ]);
+    const tasted = out.steps.find((row) => row.text === '味見する');
+    expect(tasted?.absSec).toBeNull();
+    expect(tasted?.sources.map((source) => source.clipId)).toEqual(['0-180', '170-350']);
+    expect(out.steps.filter((row) => row.text === '玉ねぎを切る')).toHaveLength(1);
+    expect(out.steps.filter((row) => row.text === '玉ねぎを炒める')).toHaveLength(1);
+    expect(out.steps.filter((row) => row.text === '塩を入れる')).toHaveLength(3);
+    expect(out.steps.filter((row) => row.text === '塩こしょうを入れる')).toHaveLength(1);
+  });
+
+  it('does not merge steps that lack a window, share a clip, or sit outside the overlap', () => {
+    const out = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage,
+        observations: [
+          stepObs({ text: '煮立てる', absSec: null, clipId: 'a' }),
+          stepObs({ text: '煮立てる', absSec: null, clipId: 'b' }),
+          stepObs({ text: '味見する', absSec: null, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '味見してください', absSec: null, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '火を止める', absSec: 20, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '火を止める', absSec: 300, clipId: '170-350', clipStartSec: 170, clipEndSec: 350 }),
+          stepObs({ text: '水を加える', absSec: 175, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '水を加えます', absSec: 176, clipId: '170-350', clipStartSec: 170, clipEndSec: 350 }),
+        ],
+      },
+    });
+    expect(out.steps.filter((row) => row.text === '煮立てる')).toHaveLength(2);
+    expect(out.steps.filter((row) => row.text === '味見する' || row.text === '味見してください')).toHaveLength(2);
+    expect(out.steps.filter((row) => row.text === '火を止める').map((row) => row.absSec)).toEqual([20, 300]);
+    expect(out.steps.filter((row) => row.text === '水を加える' || row.text === '水を加えます')).toHaveLength(2);
+  });
+
+  it('does not merge a timed step outside the overlap with an untimed step on an overlapping window', () => {
+    const out = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage,
+        observations: [
+          stepObs({ text: '塩を入れる', absSec: 30, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '塩を入れる', absSec: null, clipId: '170-350', clipStartSec: 170, clipEndSec: 350 }),
+          stepObs({ text: '塩を入れる', absSec: 40, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '味見する', absSec: 175, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '味見します。', absSec: null, clipId: '170-350', clipStartSec: 170, clipEndSec: 350 }),
+        ],
+      },
+    });
+    expect(out.steps.map((row) => [row.text, row.absSec])).toEqual([
+      ['塩を入れる', 30],
+      ['塩を入れる', 40],
+      ['味見する', 175],
+      ['塩を入れる', null],
+    ]);
+    const tasted = out.steps.find((row) => row.text === '味見する');
+    expect(tasted?.sources.map((source) => [source.clipId, source.absSec])).toEqual([
+      ['0-180', 175],
+      ['170-350', null],
+    ]);
   });
 });

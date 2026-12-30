@@ -192,6 +192,12 @@ export const CLIP_TIMEOUT_JA = '時間内に終わりませんでした';
 export const NOT_STARTED_CLOSED_JA =
   '未開始（アプリが閉じられたため、サーバーに送れませんでした。「動画を解析する」でやり直せます）';
 
+/** beforeStart returned false. Remaining clips were not sent. */
+export const CONSENT_REVOKED_REMAINING_JA = '同意が取り消されたため、残りの区間は解析していません。';
+
+/** One clip left unstarted because video consent was withdrawn. */
+export const CONSENT_REVOKED_CLIP_JA = '同意が取り消されたため、この区間は解析していません';
+
 /** Short Japanese line for one allowlisted failure code. Other codes share one fallback. */
 export function clipFailureReasonJa(code: string | undefined): string {
   switch (code) {
@@ -231,6 +237,7 @@ const KNOWN_FAILURE_REASON_JA = new Set<string>([
   'Gemini に接続できませんでした',
   '取り込みサーバーに接続できませんでした',
   NOT_STARTED_CLOSED_JA,
+  CONSENT_REVOKED_CLIP_JA,
   UNKNOWN_FAILURE_JA,
 ]);
 
@@ -545,6 +552,12 @@ export async function runClips(input: {
   minRoundGapMs?: number;
   /** Defaults to VIDEO_START_SPACING_MS. Pass 0 to start the next clip immediately. */
   startSpacingMs?: number;
+  /**
+   * Called after the start gap and again immediately before requestVideoStart.
+   * False stops this start and every later start. Handles already started are
+   * still polled. Omitted means every start is allowed.
+   */
+  beforeStart?: () => Promise<boolean>;
 }): Promise<{ session: VideoAnalyzeSession; clips: ClipRunResult[]; notice?: string }> {
   let session = input.session;
   const interval = input.pollIntervalMs ?? POLL_INTERVAL_MS;
@@ -567,6 +580,26 @@ export async function runClips(input: {
   const pending: OpenClip[] = [];
   let notice: string | undefined;
   let stopStarts = false;
+  let stoppedForConsent = false;
+
+  function notStartedResult(start: number, end: number): ClipRunResult {
+    return {
+      start,
+      end,
+      handle: null,
+      status: 'not_started',
+      observations: [],
+      ...(stoppedForConsent ? { errorCode: 'consent_revoked' } : {}),
+    };
+  }
+
+  function markConsentStop(): void {
+    stopStarts = true;
+    stoppedForConsent = true;
+    if (notice) return;
+    notice = CONSENT_REVOKED_REMAINING_JA;
+    session = { ...session, notice };
+  }
 
   async function publish(next: VideoAnalyzeSession): Promise<void> {
     const flushed = await input.onSession(next);
@@ -602,19 +635,23 @@ export async function runClips(input: {
     }
 
     if (!clip.handle && (input.allowStart !== true || stopStarts)) {
-      results[index] = {
-        start: window.start,
-        end: window.end,
-        handle: null,
-        status: 'not_started',
-        observations: [],
-      };
+      results[index] = notStartedResult(window.start, window.end);
       continue;
     }
 
     if (!clip.handle) {
       await waitForNextStart();
+      if (input.beforeStart && !(await input.beforeStart())) {
+        markConsentStop();
+        results[index] = notStartedResult(window.start, window.end);
+        continue;
+      }
       await budget.acquire();
+      if (input.beforeStart && !(await input.beforeStart())) {
+        markConsentStop();
+        results[index] = notStartedResult(window.start, window.end);
+        continue;
+      }
       lastStartAt = input.nowMs();
       const started = await input.client.requestVideoStart({
         videoId: session.videoId,

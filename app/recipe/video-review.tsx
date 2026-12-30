@@ -1,13 +1,11 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useRef } from 'react';
-import { Alert, StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
 
 import { md3 } from '@/constants/theme';
 
 import { VideoDraftReview } from '@/src/components/VideoDraftReview';
-import { GEMINI_MODEL_ID } from '@/src/shared/gemini/constants';
-import { putConfirmedVideoDraft } from '@/src/lib/videoDraft/confirmedDraftStore';
-import { buildConfirmedSession } from '@/src/lib/videoDraft/toEditHandoff';
+import { createRecipe } from '@/src/db/recipes';
 import {
   clearVideoReviewSession,
   readCurrentVideoReviewSession,
@@ -22,7 +20,7 @@ export default function VideoReviewScreen() {
   const params = useLocalSearchParams<{ reviewId?: string }>();
   const reviewId = firstParam(params.reviewId);
   const router = useRouter();
-  const confirmedRef = useRef(false);
+  const createdIdRef = useRef<string | null>(null);
   const session = reviewId ? readVideoReviewSession(reviewId) : readCurrentVideoReviewSession();
 
   if (!session) {
@@ -39,26 +37,16 @@ export default function VideoReviewScreen() {
       nowMs={() => Date.now()}
       notice={session.notice}
       failedClips={session.failedClips}
+      initialTitle={session.title ?? ''}
+      sourceUrl={session.sourceUrl}
+      videoId={session.videoId}
+      modelId={session.modelId}
       onCancel={() => router.back()}
-      onConfirm={(_input, _provenance, state) => {
-        // A double tap must not hand off twice.
-        if (confirmedRef.current) return;
-        const now = new Date();
-        const built = buildConfirmedSession(state, now.getTime(), {
-          sourceUrl: session.sourceUrl,
-          videoId: session.videoId,
-          modelId: GEMINI_MODEL_ID,
-          label: 'production',
-          createdAtIso: now.toISOString(),
-        });
-        if (!built.ok) {
-          Alert.alert('編集へ進めません', built.reasons.join('\n'));
-          return;
-        }
-        confirmedRef.current = true;
-        const id = putConfirmedVideoDraft(built.session);
+      onSave={async (recipe) => {
+        const created = createdIdRef.current ?? (await createRecipe(recipe));
+        createdIdRef.current = created;
         clearVideoReviewSession(reviewId);
-        router.replace({ pathname: '/recipe/edit', params: { videoDraftId: id } });
+        router.replace(`/recipe/${created}`);
       }}
     />
   );

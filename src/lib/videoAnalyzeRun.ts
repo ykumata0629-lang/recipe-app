@@ -5,6 +5,7 @@ import {
   buildReconcileInput,
   CLIP_GIVE_UP_RESUME_JA,
   clipFailureReasonJa,
+  CONSENT_REVOKED_CLIP_JA,
   coverageFromClipResults,
   NOT_STARTED_CLOSED_JA,
   runClips,
@@ -51,7 +52,18 @@ export type StartVideoAnalysisInput = {
   minRoundGapMs?: number;
   /** Defaults to VIDEO_START_SPACING_MS inside runClips. Pass 0 in tests that start immediately. */
   startSpacingMs?: number;
+  /** Reads gemini_video_consent. Required so a start cannot skip the consent check. */
+  readConsent: () => Promise<VideoConsentValue>;
+  /**
+   * Title fetch started beside planning. The clip loop does not wait for it.
+   * The review is built after it settles. Null keeps the title empty.
+   */
+  pendingTitle?: Promise<string | null>;
 };
+
+export type VideoConsentValue = 'granted' | 'declined' | null;
+
+const CONSENT_REQUIRED_JA = '動画の解析に同意していないため、始めません。';
 
 type ActiveRun = {
   session: VideoAnalyzeSession;
@@ -83,6 +95,55 @@ const listeners = new Set<VideoAnalysisListener>();
 let active: ActiveRun | null = null;
 /** Finished while no screen was listening. Delivered once, then cleared. */
 let pendingResult: VideoAnalysisResult | null = null;
+/** Bumped on revoke so an in-flight loop cannot start another clip. */
+let interactionGate = 0;
+/**
+ * Stays set after revoke until a grant is saved.
+ * A run that starts after the bump would otherwise capture the new gate and
+ * still read the old granted row while DELETE is in flight.
+ */
+let consentRevoked = false;
+
+/**
+ * Stop any new Gemini start. An already-started handle may still be polled.
+ * The saved consent is cleared by the caller.
+ * The flag stays up until noteVideoAnalysisConsentGranted accepts a saved grant.
+ */
+export function revokeVideoAnalysisConsent(): void {
+  interactionGate += 1;
+  consentRevoked = true;
+}
+
+export function videoAnalysisConsentRevoked(): boolean {
+  return consentRevoked;
+}
+
+export function videoAnalysisConsentGate(): number {
+  return interactionGate;
+}
+
+/**
+ * Drop the revoke flag only when no revoke landed after `gateAtSave`.
+ * Returns false when a revoke won the race. The flag stays up in that case.
+ */
+export function noteVideoAnalysisConsentGranted(gateAtSave: number): boolean {
+  if (gateAtSave !== interactionGate) return false;
+  consentRevoked = false;
+  return true;
+}
+
+async function consentAllows(
+  runGate: number,
+  readConsent: () => Promise<VideoConsentValue>,
+): Promise<boolean> {
+  if (consentRevoked || runGate !== interactionGate) return false;
+  try {
+    const consent = await readConsent();
+    return !consentRevoked && runGate === interactionGate && consent === 'granted';
+  } catch {
+    return false;
+  }
+}
 
 const USER_FACING_FAILURE_MESSAGES = new Set<string>([
   '動画解析に失敗しました',
@@ -166,42 +227,84 @@ export function startVideoAnalysis(input: StartVideoAnalysisInput): Promise<Vide
   return promise;
 }
 
+function titledSession(session: VideoAnalyzeSession, title: string | null): VideoAnalyzeSession {
+  const trimmed = title?.trim() || '';
+  if (!trimmed || session.title === trimmed) return session;
+  return { ...session, title: trimmed };
+}
+
 async function runAnalysis(
   input: StartVideoAnalysisInput,
   currentPromise: () => Promise<VideoAnalysisResult>,
 ): Promise<VideoAnalysisResult> {
+  const runGate = interactionGate;
   let result: VideoAnalysisResult;
   try {
-    putVideoAnalyzeSession(input.session);
-    const outcome = await runClips({
-      session: input.session,
-      token: input.token,
-      youtubeConsent: true,
-      geminiConsent: true,
-      client: input.client,
-      nowMs: input.nowMs,
-      sleep: input.sleep,
-      allowStart: input.mode === 'fresh',
-      pollIntervalMs: input.pollIntervalMs,
-      giveUpMs: input.giveUpMs,
-      statusSpacingMs: input.statusSpacingMs,
-      budgetLimit: input.budgetLimit,
-      budgetWindowMs: input.budgetWindowMs,
-      minRoundGapMs: input.minRoundGapMs,
-      startSpacingMs: input.startSpacingMs,
-      onSession: async (next) => {
-        putVideoAnalyzeSession(next);
-        emitSession(next);
-        // A new handle must reach storage before the next start or any poll,
-        // so process death cannot lose it.
-        // A store call that never settles must not pin the loop or the lock.
-        // False stops further starts. Handles already started are still polled.
-        const flushed = await settleWithin(flushVideoAnalyzeSessionStore(), PERSIST_WAIT_MS);
-        if (!flushed) noteVideoAnalyzePersistDeferred();
-        return flushed;
-      },
-    });
-    result = finishOutcome(outcome, input);
+    if (!(await consentAllows(runGate, input.readConsent))) {
+      result = {
+        type: 'error',
+        message: CONSENT_REQUIRED_JA,
+        canResume: input.mode === 'resume' && isSessionResumable(input.session, input.nowMs()),
+      };
+    } else {
+      const readConsent = input.readConsent;
+      const explicit = input.title?.trim() || '';
+      let session = explicit ? titledSession(input.session, explicit) : input.session;
+      let liveTitle = session.title?.trim() || null;
+      if (input.pendingTitle) {
+        void input.pendingTitle.then(
+          (value) => {
+            const trimmed = value?.trim() || '';
+            if (trimmed && !liveTitle) liveTitle = trimmed;
+          },
+          () => undefined,
+        );
+      }
+      putVideoAnalyzeSession(session);
+      const outcome = await runClips({
+        session,
+        token: input.token,
+        youtubeConsent: true,
+        geminiConsent: true,
+        client: input.client,
+        nowMs: input.nowMs,
+        sleep: input.sleep,
+        allowStart: input.mode === 'fresh',
+        pollIntervalMs: input.pollIntervalMs,
+        giveUpMs: input.giveUpMs,
+        statusSpacingMs: input.statusSpacingMs,
+        budgetLimit: input.budgetLimit,
+        budgetWindowMs: input.budgetWindowMs,
+        minRoundGapMs: input.minRoundGapMs,
+        startSpacingMs: input.startSpacingMs,
+        beforeStart: () => consentAllows(runGate, readConsent),
+        onSession: async (next) => {
+          const stamped = liveTitle ? titledSession(next, liveTitle) : next;
+          putVideoAnalyzeSession(stamped);
+          emitSession(stamped);
+          // A new handle must reach storage before the next start or any poll,
+          // so process death cannot lose it.
+          // A store call that never settles must not pin the loop or the lock.
+          // False stops further starts. Handles already started are still polled.
+          const flushed = await settleWithin(flushVideoAnalyzeSessionStore(), PERSIST_WAIT_MS);
+          if (!flushed) noteVideoAnalyzePersistDeferred();
+          return flushed;
+        },
+      });
+      let settledTitle = liveTitle;
+      if (!settledTitle && input.pendingTitle) {
+        try {
+          settledTitle = (await input.pendingTitle)?.trim() || null;
+        } catch {
+          settledTitle = null;
+        }
+      }
+      const withTitle = settledTitle ? titledSession(outcome.session, settledTitle) : outcome.session;
+      if (withTitle !== outcome.session && readVideoAnalyzeSession()?.videoId === withTitle.videoId) {
+        putVideoAnalyzeSession(withTitle);
+      }
+      result = finishOutcome({ ...outcome, session: withTitle }, { ...input, title: withTitle.title ?? input.title });
+    }
   } catch (error) {
     const existing = readVideoAnalyzeSession();
     result = {
@@ -276,7 +379,7 @@ function finishOutcome(
     videoId: outcome.session.videoId,
     modelId: GEMINI_MODEL_ID,
     draft,
-    title: input.title,
+    title: outcome.session.title ?? input.title,
     ...(outcome.notice ? { notice: outcome.notice } : {}),
     ...(failedClips.length > 0 ? { failedClips } : {}),
   });
@@ -287,12 +390,17 @@ function finishOutcome(
 /**
  * Failed, cancelled, give-up, and (on resume) never-sent clips.
  * A fresh run's not_started tail keeps the start-failure notice instead of
- * the app-closed phrase. The phrase is fixed Japanese.
+ * the app-closed phrase. Clips stopped because consent was withdrawn name
+ * that reason so the unstarted ranges stay visible. The phrase is fixed Japanese.
  */
 function reviewClipFailures(clips: ClipRunResult[], mode: 'fresh' | 'resume'): VideoReviewClipFailure[] {
   const rows: VideoReviewClipFailure[] = [];
   for (const clip of clips) {
     if (clip.status === 'not_started') {
+      if (clip.errorCode === 'consent_revoked') {
+        rows.push({ start: clip.start, end: clip.end, reasonJa: CONSENT_REVOKED_CLIP_JA });
+        continue;
+      }
       if (mode !== 'resume') continue;
       rows.push({ start: clip.start, end: clip.end, reasonJa: NOT_STARTED_CLOSED_JA });
       continue;
@@ -309,4 +417,6 @@ export function resetVideoAnalysisRunForTests(): void {
   listeners.clear();
   active = null;
   pendingResult = null;
+  interactionGate = 0;
+  consentRevoked = false;
 }

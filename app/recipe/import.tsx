@@ -15,19 +15,24 @@ import { GeminiConsentModal } from '@/components/GeminiConsentModal';
 import { YoutubeConsentModal } from '@/components/YoutubeConsentModal';
 import {
   clearGeminiImageConsent,
+  clearGeminiVideoConsent,
   clearYoutubeConsent,
   consentChoiceAfter,
   getExtractorToken,
   getGeminiImageConsent,
+  getGeminiVideoConsent,
   getRecipe,
   getYoutubeConsent,
   setExtractorToken,
+  setGeminiVideoConsent,
   setYoutubeConsent,
   type GeminiImageConsent,
+  type GeminiVideoConsent,
   type YoutubeConsent,
 } from '@/src/db';
 import { requestExtraction } from '@/src/lib/extractorClient';
 import { revokeImageAnalysisConsent } from '@/src/lib/imageAnalyzeRun';
+import { videoTitleFromExtraction } from '@/src/lib/videoAnalyzeTitle';
 import { putImportSession } from '@/src/lib/importDraftStore';
 import {
   ExtractorTokenSaveError,
@@ -48,8 +53,12 @@ import {
 import { VIDEO_ANALYZE_RESUME_HINT, waitForClipPoll } from '@/src/lib/videoAnalyzePollWait';
 import { useKeyboardOffset } from '@/src/lib/useKeyboardOffset';
 import {
+  noteVideoAnalysisConsentGranted,
   registerVideoAnalysisListener,
+  revokeVideoAnalysisConsent,
   startVideoAnalysis,
+  videoAnalysisConsentGate,
+  videoAnalysisConsentRevoked,
   videoAnalysisInFlight,
   type VideoAnalysisListener,
 } from '@/src/lib/videoAnalyzeRun';
@@ -62,6 +71,7 @@ import {
   type VideoAnalyzeSession,
 } from '@/src/lib/videoAnalyzeSession';
 import type { ExtractedDraft } from '@/src/shared/extract/types';
+import { extractYouTubeVideoId } from '@/src/shared/youtube/videoId';
 import { md3 } from '@/constants/theme';
 
 function firstParam(value: string | string[] | undefined): string | undefined {
@@ -85,6 +95,58 @@ function descriptionForSession(draft: ExtractedDraft | null): VideoAnalyzeSessio
   };
 }
 
+function sameYouTubeVideo(left: string | null | undefined, right: string | null | undefined): boolean {
+  const a = left ? extractYouTubeVideoId(left) : null;
+  const b = right ? extractYouTubeVideoId(right) : null;
+  return a != null && a === b;
+}
+
+/** Latest consent write. A revoke DELETE that finishes after a new grant must not erase it. */
+let videoConsentIntent: 'granted' | 'revoked' = 'revoked';
+
+function beginVideoConsentRevoke(): void {
+  videoConsentIntent = 'revoked';
+  revokeVideoAnalysisConsent();
+  void Promise.resolve()
+    .then(() => clearGeminiVideoConsent())
+    .catch(() => undefined)
+    .finally(() => {
+      if (videoConsentIntent === 'granted') {
+        void setGeminiVideoConsent('granted').catch(() => undefined);
+      }
+    });
+}
+
+function rememberVideoConsentGrant(): void {
+  videoConsentIntent = 'granted';
+}
+
+/** Test-only. The intent is module state, so a later test must not inherit a grant. */
+export function resetImportVideoConsentIntentForTests(): void {
+  videoConsentIntent = 'revoked';
+}
+
+/**
+ * Ask again while the revoke latch is up, even if the row is still granted.
+ * A null row during the restore after a re-grant is still a grant.
+ */
+function mustAskVideoConsent(stored: GeminiVideoConsent | null): boolean {
+  if (videoAnalysisConsentRevoked()) return true;
+  if (stored === 'granted') return false;
+  if (stored == null && videoConsentIntent === 'granted') return false;
+  return true;
+}
+
+function readVideoConsentForRun(): Promise<GeminiVideoConsent | null> {
+  if (videoAnalysisConsentRevoked()) return Promise.resolve(null);
+  return getGeminiVideoConsent().then((stored) => {
+    if (videoAnalysisConsentRevoked()) return null;
+    if (stored === 'granted') return 'granted';
+    if (stored == null && videoConsentIntent === 'granted') return 'granted';
+    return stored;
+  });
+}
+
 export default function ImportScreen() {
   const params = useLocalSearchParams<{ recipeId?: string }>();
   const recipeId = firstParam(params.recipeId);
@@ -100,6 +162,8 @@ export default function ImportScreen() {
   const [consentPurpose, setConsentPurpose] = useState<'extract' | 'analyze'>('extract');
   const [storedConsent, setStoredConsent] = useState<YoutubeConsent | null>(null);
   const [imageConsent, setImageConsent] = useState<GeminiImageConsent | null>(null);
+  const [videoConsent, setVideoConsent] = useState<GeminiVideoConsent | null>(null);
+  const [geminiPurpose, setGeminiPurpose] = useState<'analyze' | 'resume'>('analyze');
   const [heldDraft, setHeldDraft] = useState<ExtractedDraft | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
   const [analyzeSession, setAnalyzeSession] = useState<VideoAnalyzeSession | null>(null);
@@ -132,6 +196,18 @@ export default function ImportScreen() {
 
   const isGone = () => abortRef.current?.signal.aborted === true;
 
+  const setHeld = (draft: ExtractedDraft | null) => {
+    heldRef.current = draft;
+    setHeldDraft(draft);
+  };
+
+  const showVideoConsent = (purpose: 'analyze' | 'resume', stored: GeminiVideoConsent | null) => {
+    if (isGone()) return;
+    setVideoConsent(videoAnalysisConsentRevoked() ? null : stored);
+    setGeminiPurpose(purpose);
+    setGeminiOpen(true);
+  };
+
   const setBusyState = (value: boolean) => {
     busyRef.current = value;
     if (!isGone()) setBusy(value);
@@ -148,6 +224,10 @@ export default function ImportScreen() {
     });
     void getGeminiImageConsent().then((value) => {
       if (!cancelled) setImageConsent(value);
+    });
+    void getGeminiVideoConsent().then((value) => {
+      if (cancelled || videoAnalysisConsentRevoked()) return;
+      setVideoConsent(value);
     });
     return () => {
       cancelled = true;
@@ -259,7 +339,7 @@ export default function ImportScreen() {
       return;
     }
     if (shouldOfferVideoAnalysis(outcome.sourceUrl)) {
-      setHeldDraft(outcome.drafts[0] ?? null);
+      setHeld(outcome.drafts[0] ?? null);
       setChoices(null);
       setNotice(outcome.notice);
       return;
@@ -271,7 +351,7 @@ export default function ImportScreen() {
     if (busyRef.current) return;
     busyRef.current = true;
     setChoices(null);
-    setHeldDraft(null);
+    setHeld(null);
     let fetching = false;
     try {
       const outcome = await decideImportAttempt({
@@ -320,7 +400,16 @@ export default function ImportScreen() {
     });
   };
 
-  const executeClips = async (session: VideoAnalyzeSession, authToken: string, mode: 'fresh' | 'resume') => {
+  const executeClips = async (
+    session: VideoAnalyzeSession,
+    authToken: string,
+    mode: 'fresh' | 'resume',
+    pendingTitle?: Promise<string | null>,
+  ): Promise<boolean> => {
+    if (videoAnalysisConsentRevoked()) {
+      showVideoConsent(mode === 'resume' ? 'resume' : 'analyze', null);
+      return false;
+    }
     if (videoAnalysisInFlight()) {
       const existing = readVideoAnalyzeSession();
       if (existing) {
@@ -330,22 +419,31 @@ export default function ImportScreen() {
         setCanResume(false);
         setProgress(formatProgress(existing));
       }
-      return;
+      return true;
     }
     setAnalysisRunning(true);
     setAnalyzeSession(session);
     setBusy(true);
     setCanResume(false);
     setProgress(formatProgress(session));
+    const matchedHeld = sameYouTubeVideo(heldRef.current?.sourceUrl, session.sourceUrl) ? heldRef.current : null;
+    const heldTitle = matchedHeld?.title?.trim() || null;
+    const keptTitle = session.title?.trim() || null;
+    // Resume keeps a title already stored on this video. A held draft is used
+    // only when it is the same video. A fresh run prefers that draft title.
+    const title = mode === 'resume' ? keptTitle || heldTitle : heldTitle || keptTitle;
     await startVideoAnalysis({
       session,
       token: authToken,
-      title: heldRef.current?.title ?? null,
+      title,
+      pendingTitle: mode === 'fresh' ? pendingTitle : undefined,
+      readConsent: readVideoConsentForRun,
       client: { requestVideoStart, requestVideoStatus },
       nowMs: () => Date.now(),
       sleep: (ms) => waitForClipPoll(ms),
       mode,
     });
+    return true;
   };
 
   const planAndRun = async (rawUrl: string) => {
@@ -382,7 +480,41 @@ export default function ImportScreen() {
       Alert.alert('トークンを保存できません', saved.notice);
       return false;
     }
+    if (videoAnalysisConsentRevoked()) {
+      showVideoConsent('analyze', null);
+      return false;
+    }
+    const videoConsentNow = await getGeminiVideoConsent();
+    if (isGone()) return false;
+    if (mustAskVideoConsent(videoConsentNow)) {
+      showVideoConsent('analyze', videoAnalysisConsentRevoked() ? null : videoConsentNow);
+      return false;
+    }
     setBusy(true);
+    const matchedHeld = sameYouTubeVideo(heldRef.current?.sourceUrl, rawUrl) ? heldRef.current : null;
+    const heldTitle = matchedHeld?.title?.trim() || null;
+    if (videoAnalysisConsentRevoked()) {
+      showVideoConsent('analyze', null);
+      return false;
+    }
+    // Title fetch runs beside the plan. Its ingredients and steps are not kept.
+    // A held title is used only when that draft is this video.
+    const titlePromise = heldTitle
+      ? Promise.resolve(heldTitle)
+      : videoTitleFromExtraction(() => {
+          if (videoAnalysisConsentRevoked()) {
+            return Promise.resolve({
+              ok: false as const,
+              code: 'consent_required',
+              message: '動画の解析に同意していないため、始めません。',
+            });
+          }
+          return requestExtraction(rawUrl, {
+            youtubeConsent: true,
+            token: authToken,
+            signal: abortRef.current?.signal,
+          });
+        });
     const planned = await requestVideoPlan({
       url: rawUrl,
       youtubeConsent: true,
@@ -391,12 +523,16 @@ export default function ImportScreen() {
       signal: abortRef.current?.signal,
     });
     if (isGone()) return false;
+    if (videoAnalysisConsentRevoked()) {
+      showVideoConsent('analyze', null);
+      return false;
+    }
     if (!planned.ok) {
       setNotice(planned.message);
       Alert.alert('動画を解析できません', planned.message);
       return false;
     }
-    const description = descriptionForSession(heldRef.current);
+    const description = descriptionForSession(matchedHeld);
     const session: VideoAnalyzeSession = {
       videoId: planned.videoId,
       sourceUrl: rawUrl,
@@ -410,6 +546,7 @@ export default function ImportScreen() {
       })),
       ...(planned.warning ? { warning: planned.warning } : {}),
       ...(description ? { description } : {}),
+      ...(heldTitle ? { title: heldTitle } : {}),
     };
     if (videoAnalysisInFlight()) {
       // Another run took the lock during plan. Keep its busy state; do not start this one.
@@ -425,10 +562,27 @@ export default function ImportScreen() {
       Alert.alert('動画解析', ANALYSIS_ALREADY_RUNNING);
       return false;
     }
+    if (videoAnalysisConsentRevoked()) {
+      showVideoConsent('analyze', null);
+      return false;
+    }
     // The run owns busy state from here; release the tap guard before it starts.
     busyRef.current = false;
-    await executeClips(session, authToken, 'fresh');
-    return true;
+    return executeClips(session, authToken, 'fresh', heldTitle ? undefined : titlePromise);
+  };
+
+  const openVideoConsentOrRun = async (rawUrl: string) => {
+    if (videoAnalysisConsentRevoked()) {
+      showVideoConsent('analyze', null);
+      return;
+    }
+    const video = await getGeminiVideoConsent();
+    if (isGone()) return;
+    if (mustAskVideoConsent(video)) {
+      showVideoConsent('analyze', videoAnalysisConsentRevoked() ? null : video);
+      return;
+    }
+    void planAndRun(rawUrl);
   };
 
   const beginAnalyze = async () => {
@@ -448,11 +602,15 @@ export default function ImportScreen() {
       setConsentOpen(true);
       return;
     }
-    setGeminiOpen(true);
+    await openVideoConsentOrRun(raw);
   };
 
-  const resumeAnalysis = async () => {
+  const continueResume = async () => {
     setNotice(null);
+    if (videoAnalysisConsentRevoked()) {
+      showVideoConsent('resume', null);
+      return;
+    }
     const existing = readVideoAnalyzeSession();
     if (!existing || !isSessionResumable(existing, Date.now())) {
       setCanResume(false);
@@ -464,7 +622,39 @@ export default function ImportScreen() {
       Alert.alert('入力エラー', 'この端末の取り込みトークンが未入力です');
       return;
     }
+    if (videoAnalysisConsentRevoked()) {
+      showVideoConsent('resume', null);
+      return;
+    }
+    const video = await getGeminiVideoConsent();
+    if (isGone()) return;
+    if (mustAskVideoConsent(video)) {
+      showVideoConsent('resume', videoAnalysisConsentRevoked() ? null : video);
+      return;
+    }
     await executeClips(existing, authToken, 'resume');
+  };
+
+  const resumeAnalysis = async () => {
+    const existing = readVideoAnalyzeSession();
+    if (!existing || !isSessionResumable(existing, Date.now())) {
+      setCanResume(false);
+      setNotice(null);
+      return;
+    }
+    if (videoAnalysisConsentRevoked()) {
+      setNotice(null);
+      showVideoConsent('resume', null);
+      return;
+    }
+    const video = await getGeminiVideoConsent();
+    if (isGone()) return;
+    if (mustAskVideoConsent(video)) {
+      setNotice(null);
+      showVideoConsent('resume', videoAnalysisConsentRevoked() ? null : video);
+      return;
+    }
+    await continueResume();
   };
 
   const offerAnalysis = shouldOfferVideoAnalysis(url);
@@ -537,6 +727,17 @@ export default function ImportScreen() {
           </Pressable>
         ) : null}
 
+        {videoConsent === 'granted' ? (
+          <Pressable
+            onPress={() => {
+              beginVideoConsentRevoke();
+              setVideoConsent(null);
+            }}
+          >
+            <Text style={styles.hint}>動画の解析の同意を取り消す（次回、もう一度確認します）</Text>
+          </Pressable>
+        ) : null}
+
         <Pressable
           style={[styles.primary, busy && styles.disabled]}
           disabled={busy}
@@ -560,7 +761,7 @@ export default function ImportScreen() {
         {offerAnalysis ? (
           <>
             <Text style={styles.hint}>
-              Gemini の動画解析を使います。始める前に無料枠の確認を表示します。
+              Gemini の動画解析を使います。初めてのときと、同意を取り消したあとに、無料枠の確認を表示します。
             </Text>
             <Pressable
               style={[styles.secondary, busy && styles.disabled]}
@@ -641,7 +842,7 @@ export default function ImportScreen() {
             setConsentOpen(false);
             const next = pendingUrl;
             if (consentPurpose === 'analyze') {
-              if (next) setGeminiOpen(true);
+              if (next) await openVideoConsentOrRun(next);
               return;
             }
             setPendingUrl(null);
@@ -677,10 +878,33 @@ export default function ImportScreen() {
       <GeminiConsentModal
         visible={geminiOpen}
         onGrant={() => {
-          const next = pendingUrl;
-          setGeminiOpen(false);
-          if (!next) return;
-          void planAndRun(next);
+          void (async () => {
+            const gate = videoAnalysisConsentGate();
+            try {
+              await setGeminiVideoConsent('granted');
+            } catch {
+              return;
+            }
+            if (!noteVideoAnalysisConsentGranted(gate)) {
+              if (!isGone()) setVideoConsent(null);
+              return;
+            }
+            rememberVideoConsentGrant();
+            if (isGone()) return;
+            setVideoConsent('granted');
+            setGeminiOpen(false);
+            if (videoAnalysisConsentRevoked()) {
+              showVideoConsent(geminiPurpose, null);
+              return;
+            }
+            if (geminiPurpose === 'resume') {
+              await continueResume();
+              return;
+            }
+            const next = pendingUrl;
+            if (!next) return;
+            await planAndRun(next);
+          })();
         }}
         onDecline={() => {
           setGeminiOpen(false);

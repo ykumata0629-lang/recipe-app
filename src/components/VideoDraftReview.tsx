@@ -9,9 +9,18 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Alert, KeyboardAvoidingView, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from 'react-native';
 
 import { md3 } from '@/constants/theme';
+import type { RecipeInput } from '@/src/db/types';
+import {
+  composeVideoRecipeSave,
+  MINUTES_INVALID,
+  QUANTITY_INVALID,
+  SERVINGS_INVALID,
+  VIDEO_TITLE_REQUIRED,
+  type EditorIngredient,
+} from '@/src/lib/videoDraft/composeSave';
 import {
   applyableSummaryCardCount,
   canConfirm,
@@ -21,31 +30,45 @@ import {
   formatConfirmReason,
   initReviewState,
   isDraftWarningsAcknowledged,
-  provenanceForSave,
+  projectedIngredientNote,
+  quantityMissingBatchCount,
   reviewReducer,
   sourceFreshness,
-  toRecipeDraftInput,
   type ConfirmReason,
   type Freshness,
   type MaterialReviewRow,
-  type RecipeDraftInput,
   type ReviewAction,
   type ReviewState,
   type RowConfirmReasonCode,
   type StepReviewRow,
 } from '@/src/lib/videoDraft/reviewState';
+import { useKeyboardOffset } from '@/src/lib/useKeyboardOffset';
 import type { VideoReviewClipFailure } from '@/src/lib/videoReviewStore';
 import type { AmountCandidate, DraftMaterialStatus, ReconcileDraft, TimeRange } from '@/src/shared/reconcile/types';
 
-type ProvenanceForSave = ReturnType<typeof provenanceForSave>;
 type AnchorHandle = ComponentRef<typeof View>;
 type AnchorMap = Map<string, AnchorHandle>;
+
+type IngOverlay = {
+  quantityText: string;
+  unit: string;
+  note: string;
+  noteTouched: boolean;
+};
+
+type AddedIng = { key: string; name: string; quantityText: string; unit: string; note: string };
+type AddedStep = { key: string; text: string };
 
 export type VideoDraftReviewProps = {
   draft: ReconcileDraft;
   nowMs: () => number;
-  onConfirm: (input: RecipeDraftInput, provenance: ProvenanceForSave, state: ReviewState) => void;
+  onSave: (recipe: RecipeInput, state: ReviewState) => void | Promise<void>;
   onCancel: () => void;
+  /** YouTube title, when the analysis stored one. The person can rewrite it. */
+  initialTitle?: string | null;
+  sourceUrl?: string | null;
+  videoId?: string | null;
+  modelId?: string | null;
   /** Partial start failure. Shown above the coverage banner. */
   notice?: string;
   /**
@@ -310,11 +333,25 @@ function MaterialRowView({
   dispatch,
   unresolved,
   anchors,
+  quantityText,
+  unit,
+  note,
+  onQuantity,
+  onUnit,
+  onNote,
+  onRemove,
 }: {
   row: MaterialReviewRow;
   dispatch: Dispatch<ReviewAction>;
   unresolved: ConfirmReason | null;
   anchors: RefObject<AnchorMap>;
+  quantityText: string;
+  unit: string;
+  note: string;
+  onQuantity: (value: string) => void;
+  onUnit: (value: string) => void;
+  onNote: (value: string) => void;
+  onRemove: () => void;
 }) {
   if (row.removed) return null;
   const short = unresolved ? shortReasonLabel(unresolved) : null;
@@ -350,6 +387,27 @@ function MaterialRowView({
         value={row.amountText ?? ''}
         onChangeText={(amountText) => dispatch({ type: 'editAmount', rowId: row.id, amountText })}
       />
+      <View style={styles.ingRow}>
+        <TextInput
+          style={[styles.input, styles.qty]}
+          value={quantityText}
+          onChangeText={onQuantity}
+          placeholder="量"
+          keyboardType="decimal-pad"
+        />
+        <TextInput
+          style={[styles.input, styles.unit]}
+          value={unit}
+          onChangeText={onUnit}
+          placeholder="単位"
+        />
+      </View>
+      <TextInput
+        style={styles.input}
+        value={note}
+        onChangeText={onNote}
+        placeholder="メモ（分量不明のときは元の行）"
+      />
       <View style={styles.chipWrap}>
         {row.candidates.map((candidate, index) => {
           const clock = candidate.absSec == null ? null : formatClock(candidate.absSec);
@@ -381,11 +439,22 @@ function MaterialRowView({
           <Text style={styles.secondaryText}>この行を確認した</Text>
         </Pressable>
       ) : null}
+      <Pressable onPress={onRemove} accessibilityRole="button" hitSlop={12} style={styles.removeBtn}>
+        <Text style={styles.removeLink}>行を削除</Text>
+      </Pressable>
     </MeasuredView>
   );
 }
 
-function StepRowView({ row, dispatch }: { row: StepReviewRow; dispatch: Dispatch<ReviewAction> }) {
+function StepRowView({
+  row,
+  dispatch,
+  onRemove,
+}: {
+  row: StepReviewRow;
+  dispatch: Dispatch<ReviewAction>;
+  onRemove: () => void;
+}) {
   if (row.removed) return null;
   const clock = row.absSec == null ? null : formatClock(row.absSec);
   return (
@@ -402,14 +471,47 @@ function StepRowView({ row, dispatch }: { row: StepReviewRow; dispatch: Dispatch
         value={row.text}
         multiline
         onChangeText={(text) => dispatch({ type: 'editStep', rowId: row.id, text })}
+        placeholder="手順を入力"
       />
+      <Pressable onPress={onRemove} accessibilityRole="button" hitSlop={12} style={styles.removeBtn}>
+        <Text style={styles.removeLink}>削除</Text>
+      </Pressable>
     </View>
   );
 }
 
-export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel, notice, failedClips }: VideoDraftReviewProps) {
+export function VideoDraftReview({
+  draft,
+  nowMs,
+  onSave,
+  onCancel,
+  notice,
+  failedClips,
+  initialTitle = '',
+  sourceUrl: initialSourceUrl = '',
+  videoId = null,
+  modelId = null,
+}: VideoDraftReviewProps) {
   const fingerprint = useMemo(() => draftFingerprint(draft), [draft]);
   const [state, dispatch] = useReducer(reviewReducer, draft, initReviewState);
+  const [title, setTitle] = useState(initialTitle ?? '');
+  const [description, setDescription] = useState('');
+  const [servings, setServings] = useState('');
+  const [totalMinutes, setTotalMinutes] = useState('');
+  const [notes, setNotes] = useState('');
+  const [tagsText, setTagsText] = useState('');
+  const [sourceUrl, setSourceUrl] = useState(initialSourceUrl ?? '');
+  const [overlays, setOverlays] = useState<Record<string, IngOverlay>>({});
+  const [addedIngs, setAddedIngs] = useState<AddedIng[]>([]);
+  const [addedSteps, setAddedSteps] = useState<AddedStep[]>([]);
+  const [saving, setSaving] = useState(false);
+  const saveLock = useRef(false);
+  const keyRef = useRef(0);
+  const keyboardOffset = useKeyboardOffset();
+  const nextKey = () => {
+    keyRef.current += 1;
+    return `extra-${keyRef.current}`;
+  };
   useEffect(() => {
     if (state.draftFingerprint !== fingerprint) {
       dispatch({ type: 'syncDraft', draft });
@@ -422,6 +524,98 @@ export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel, notice, fa
   const pendingDraftWarnings = state.warnings.filter(draftWarningNeedsAck);
   const draftWarningsAcked = isDraftWarningsAcknowledged(state);
   const summaryCardCount = applyableSummaryCardCount(state);
+  const missingCount = quantityMissingBatchCount(state);
+  const visibleMaterials = state.materials.filter((row) => !row.removed).length + addedIngs.length;
+  const visibleSteps = state.steps.filter((row) => !row.removed).length + addedSteps.length;
+
+  function patchOverlay(rowId: string, patch: Partial<IngOverlay>, noteTouched = false): void {
+    setOverlays((current) => {
+      const prev = current[rowId] ?? { quantityText: '', unit: '', note: '', noteTouched: false };
+      return {
+        ...current,
+        [rowId]: { ...prev, ...patch, noteTouched: noteTouched || prev.noteTouched },
+      };
+    });
+  }
+
+  function editorIngredients(): EditorIngredient[] {
+    const rows: EditorIngredient[] = [];
+    for (const row of state.materials) {
+      if (row.removed || row.name.trim() === '') continue;
+      const overlay = overlays[row.id];
+      rows.push({
+        name: row.name,
+        quantityText: overlay?.quantityText ?? '',
+        unit: overlay?.unit ?? '',
+        note: overlay?.noteTouched ? overlay.note : projectedIngredientNote(row),
+      });
+    }
+    for (const extra of addedIngs) {
+      rows.push({
+        name: extra.name,
+        quantityText: extra.quantityText,
+        unit: extra.unit,
+        note: extra.note,
+      });
+    }
+    return rows;
+  }
+
+  async function onPressSave(): Promise<void> {
+    if (saveLock.current || saving) return;
+    if (state.draftFingerprint !== draftFingerprint(draft)) return;
+    const confirmedAt = nowMs();
+    if (!canConfirm(state, confirmedAt).ok) return;
+    const composed = composeVideoRecipeSave({
+      state,
+      nowMs: confirmedAt,
+      title,
+      description,
+      notes,
+      servingsText: servings,
+      minutesText: totalMinutes,
+      tagsText,
+      sourceUrl: sourceUrl || null,
+      videoId,
+      modelId,
+      ingredients: editorIngredients(),
+      steps: [
+        ...state.steps.filter((row) => !row.removed).map((row) => ({ text: row.text })),
+        ...addedSteps.map((row) => ({ text: row.text })),
+      ],
+      createdAtIso: new Date(confirmedAt).toISOString(),
+    });
+    if (!composed.ok) {
+      if (composed.reason === 'confirm_blocked') return;
+      if (composed.reason === 'title_required') {
+        Alert.alert('入力エラー', VIDEO_TITLE_REQUIRED);
+        return;
+      }
+      if (composed.reason === 'servings_invalid') {
+        Alert.alert('入力エラー', SERVINGS_INVALID);
+        return;
+      }
+      if (composed.reason === 'quantity_invalid') {
+        Alert.alert('入力エラー', QUANTITY_INVALID);
+        return;
+      }
+      if (composed.reason === 'minutes_invalid') {
+        Alert.alert('入力エラー', MINUTES_INVALID);
+        return;
+      }
+      Alert.alert('保存できません', composed.message);
+      return;
+    }
+    saveLock.current = true;
+    setSaving(true);
+    try {
+      await onSave(composed.recipe, state);
+    } catch (error) {
+      saveLock.current = false;
+      setSaving(false);
+      Alert.alert('保存エラー', error instanceof Error ? error.message : String(error));
+    }
+  }
   const showCoverageOutside = !state.coverage.complete;
   const showFreshnessOutside = freshnessBlocks(gate.reasons);
   const coverageInDetails = !showCoverageOutside;
@@ -457,7 +651,7 @@ export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel, notice, fa
   }
 
   return (
-    <View style={styles.screen}>
+    <KeyboardAvoidingView style={styles.screen} behavior="padding" keyboardVerticalOffset={keyboardOffset}>
       {remaining === 0 ? (
         <View style={[styles.summary, styles.summaryReady]}>
           <Text style={[styles.summaryText, styles.summaryReadyText]}>確認できました</Text>
@@ -485,6 +679,48 @@ export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel, notice, fa
               <Text style={styles.reasonLine}>{notice}</Text>
             </View>
           ) : null}
+
+          <Text style={styles.fieldLabel}>出典 URL</Text>
+          <TextInput
+            style={styles.input}
+            value={sourceUrl}
+            onChangeText={setSourceUrl}
+            placeholder="https://..."
+            autoCapitalize="none"
+            keyboardType="url"
+          />
+          <Text style={styles.fieldLabel}>タイトル *</Text>
+          <TextInput
+            style={styles.input}
+            value={title}
+            onChangeText={setTitle}
+            placeholder="例: カレーライス"
+          />
+          <Text style={styles.fieldLabel}>人数（空欄は不明）</Text>
+          <TextInput
+            style={styles.input}
+            value={servings}
+            onChangeText={setServings}
+            keyboardType="decimal-pad"
+            placeholder="不明なときは空欄"
+          />
+          {servings.trim() === '' ? <Text style={styles.hint}>人数不明のまま保存します。</Text> : null}
+          <Text style={styles.fieldLabel}>調理時間（分）</Text>
+          <TextInput
+            style={styles.input}
+            value={totalMinutes}
+            onChangeText={setTotalMinutes}
+            keyboardType="number-pad"
+            placeholder="例: 30"
+          />
+          <Text style={styles.fieldLabel}>説明</Text>
+          <TextInput
+            style={[styles.input, styles.stepInput]}
+            value={description}
+            onChangeText={setDescription}
+            multiline
+            placeholder="一言メモなど"
+          />
           {showCoverageOutside ? (
             <CoverageBanner
               state={state}
@@ -506,20 +742,164 @@ export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel, notice, fa
               <Text style={styles.bulkText}>材料表の分量をまとめて使う</Text>
             </Pressable>
           ) : null}
-          {state.materials.map((row) => (
-            <MaterialRowView
-              key={row.id}
-              row={row}
-              dispatch={dispatch}
-              unresolved={materialReason(gate.reasons, row.id)}
-              anchors={anchors}
-            />
+          {missingCount >= 2 ? (
+            <Pressable
+              accessibilityRole="button"
+              style={styles.bulk}
+              onPress={() => dispatch({ type: 'acknowledgeQuantityMissing' })}
+            >
+              <Text style={styles.bulkText}>{`分量不明の材料をまとめて確認（${missingCount}件）`}</Text>
+            </Pressable>
+          ) : null}
+          {state.materials.map((row) => {
+            const overlay = overlays[row.id];
+            return (
+              <MaterialRowView
+                key={row.id}
+                row={row}
+                dispatch={dispatch}
+                unresolved={materialReason(gate.reasons, row.id)}
+                anchors={anchors}
+                quantityText={overlay?.quantityText ?? ''}
+                unit={overlay?.unit ?? ''}
+                note={overlay?.noteTouched ? overlay.note : projectedIngredientNote(row)}
+                onQuantity={(value) => patchOverlay(row.id, { quantityText: value })}
+                onUnit={(value) => patchOverlay(row.id, { unit: value })}
+                onNote={(value) => patchOverlay(row.id, { note: value }, true)}
+                onRemove={() => {
+                  if (visibleMaterials <= 1) return;
+                  dispatch({ type: 'removeRow', rowId: row.id });
+                }}
+              />
+            );
+          })}
+          {addedIngs.map((extra, index) => (
+            <View key={extra.key} style={styles.card}>
+              <Text style={styles.fieldLabel}>材料名</Text>
+              <TextInput
+                style={styles.input}
+                value={extra.name}
+                placeholder="材料名"
+                onChangeText={(name) =>
+                  setAddedIngs((rows) => rows.map((item) => (item.key === extra.key ? { ...item, name } : item)))
+                }
+              />
+              <View style={styles.ingRow}>
+                <TextInput
+                  style={[styles.input, styles.qty]}
+                  value={extra.quantityText}
+                  placeholder="量"
+                  keyboardType="decimal-pad"
+                  onChangeText={(quantityText) =>
+                    setAddedIngs((rows) =>
+                      rows.map((item) => (item.key === extra.key ? { ...item, quantityText } : item)),
+                    )
+                  }
+                />
+                <TextInput
+                  style={[styles.input, styles.unit]}
+                  value={extra.unit}
+                  placeholder="単位"
+                  onChangeText={(unit) =>
+                    setAddedIngs((rows) => rows.map((item) => (item.key === extra.key ? { ...item, unit } : item)))
+                  }
+                />
+              </View>
+              <TextInput
+                style={styles.input}
+                value={extra.note}
+                placeholder="メモ（分量不明のときは元の行）"
+                onChangeText={(note) =>
+                  setAddedIngs((rows) => rows.map((item) => (item.key === extra.key ? { ...item, note } : item)))
+                }
+              />
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`追加した材料${index + 1}の行を削除`}
+                onPress={() => {
+                  if (visibleMaterials <= 1) return;
+                  setAddedIngs((rows) => rows.filter((item) => item.key !== extra.key));
+                }}
+                style={styles.removeBtn}
+              >
+                <Text style={styles.removeLink}>行を削除</Text>
+              </Pressable>
+            </View>
           ))}
+          <Pressable
+            style={styles.addRow}
+            accessibilityRole="button"
+            onPress={() =>
+              setAddedIngs((rows) => [
+                ...rows,
+                { key: nextKey(), name: '', quantityText: '', unit: '', note: '' },
+              ])
+            }
+          >
+            <Text style={styles.addRowText}>＋ 材料を追加</Text>
+          </Pressable>
 
           <Text style={styles.section}>手順</Text>
           {state.steps.map((row) => (
-            <StepRowView key={row.id} row={row} dispatch={dispatch} />
+            <StepRowView
+              key={row.id}
+              row={row}
+              dispatch={dispatch}
+              onRemove={() => {
+                if (visibleSteps <= 1) return;
+                dispatch({ type: 'removeRow', rowId: row.id });
+              }}
+            />
           ))}
+          {addedSteps.map((extra, index) => (
+            <View key={extra.key} style={styles.card}>
+              <Text style={styles.hint}>{state.steps.filter((row) => !row.removed).length + index + 1}.</Text>
+              <TextInput
+                style={[styles.input, styles.stepInput]}
+                value={extra.text}
+                multiline
+                placeholder="手順を入力"
+                onChangeText={(text) =>
+                  setAddedSteps((rows) => rows.map((item) => (item.key === extra.key ? { ...item, text } : item)))
+                }
+              />
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`追加した手順${index + 1}を削除`}
+                onPress={() => {
+                  if (visibleSteps <= 1) return;
+                  setAddedSteps((rows) => rows.filter((item) => item.key !== extra.key));
+                }}
+                style={styles.removeBtn}
+              >
+                <Text style={styles.removeLink}>削除</Text>
+              </Pressable>
+            </View>
+          ))}
+          <Pressable
+            style={styles.addRow}
+            accessibilityRole="button"
+            onPress={() => setAddedSteps((rows) => [...rows, { key: nextKey(), text: '' }])}
+          >
+            <Text style={styles.addRowText}>＋ 手順を追加</Text>
+          </Pressable>
+
+          <Text style={styles.fieldLabel}>タグ（カンマ区切り）</Text>
+          <TextInput
+            style={styles.input}
+            value={tagsText}
+            onChangeText={setTagsText}
+            placeholder="例: 和食, 簡単, 豚肉"
+          />
+          <Text style={styles.fieldLabel}>メモ</Text>
+          <Text style={styles.hint}>メモはあなたが書いた内容として残り、YouTubeデータの期限切れでは消えません。</Text>
+          <TextInput
+            style={[styles.input, styles.stepInput]}
+            value={notes}
+            onChangeText={setNotes}
+            multiline
+            placeholder="自由メモ"
+          />
 
           {pendingDraftWarnings.length > 0 ? (
             <MeasuredView anchorKeys={DRAFT_WARNING_ANCHOR} anchors={anchors} style={styles.banner}>
@@ -582,23 +962,20 @@ export function VideoDraftReview({ draft, nowMs, onConfirm, onCancel, notice, fa
           ) : null}
 
           <Pressable
-            style={[styles.primary, (!gate.ok || stale) && styles.disabled]}
-            disabled={!gate.ok || stale}
+            style={[styles.primary, (!gate.ok || stale || saving) && styles.disabled]}
+            disabled={!gate.ok || stale || saving}
             onPress={() => {
-              if (state.draftFingerprint !== draftFingerprint(draft)) return;
-              const confirmedAt = nowMs();
-              if (!canConfirm(state, confirmedAt).ok) return;
-              onConfirm(toRecipeDraftInput(state, confirmedAt), provenanceForSave(state), state);
+              void onPressSave();
             }}
           >
-            <Text style={styles.primaryText}>この内容で確認する</Text>
+            <Text style={styles.primaryText}>{saving ? '保存中…' : 'この内容で保存'}</Text>
           </Pressable>
           <Pressable style={styles.cancel} onPress={onCancel}>
             <Text style={styles.cancelText}>キャンセル</Text>
           </Pressable>
         </View>
       </ScrollView>
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -675,6 +1052,13 @@ const styles = StyleSheet.create({
     backgroundColor: md3.surfaceContainerLowest,
   },
   stepInput: { minHeight: 72, textAlignVertical: 'top' },
+  ingRow: { flexDirection: 'row', gap: 8, marginTop: 8 },
+  qty: { width: 88 },
+  unit: { width: 88 },
+  removeBtn: { marginTop: 8, alignSelf: 'flex-start', paddingVertical: 4 },
+  removeLink: { color: '#a33', fontSize: 13, fontWeight: '700' },
+  addRow: { marginTop: 4, marginBottom: 8, alignSelf: 'flex-start' },
+  addRowText: { color: md3.primary, fontWeight: '700', fontSize: 14 },
   chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 10 },
   chip: {
     borderWidth: 1,

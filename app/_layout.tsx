@@ -44,7 +44,7 @@ export default function RootLayout() {
         />
         <Stack.Screen
           name="recipe/video-review"
-          options={{ title: '動画の確認', presentation: 'modal' }}
+          options={{ title: '動画のレシピ', presentation: 'modal' }}
         />
         <Stack.Screen
           name="recipe/image-import"

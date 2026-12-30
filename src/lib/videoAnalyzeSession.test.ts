@@ -475,4 +475,26 @@ describe('videoAnalyzeSession persistence', () => {
     }
     expect(droppedAt).not.toBeNull();
   });
+
+  it('round-trips a YouTube title and still reads a stored session that has no title', async () => {
+    const createdAtIso = new Date().toISOString();
+    putVideoAnalyzeSession(fresh({ createdAtIso, title: '  星空シチュー  ' }));
+    await flushVideoAnalyzeSessionStore();
+    expect(savedBlob()).toContain('星空シチュー');
+    forgetVideoAnalyzeSessionMemoryForTests();
+    const hydrated = await hydrateVideoAnalyzeSession();
+    expect(hydrated?.title).toBe('星空シチュー');
+    expect(hydrated?.clips[0]?.handle).toBe(secretHandle);
+
+    const key = [...store.keys()][0];
+    expect(key).toBeTruthy();
+    const old = JSON.parse(savedBlob()) as Record<string, unknown>;
+    delete old.title;
+    store.set(key!, JSON.stringify(old));
+    forgetVideoAnalyzeSessionMemoryForTests();
+    const legacy = await hydrateVideoAnalyzeSession();
+    expect(legacy?.title).toBeUndefined();
+    expect(legacy?.videoId).toBe('dQw4w9WgXcQ');
+    expect(legacy?.clips[0]?.status).toBe('in_progress');
+  });
 });

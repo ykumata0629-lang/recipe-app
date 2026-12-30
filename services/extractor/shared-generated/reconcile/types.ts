@@ -33,6 +33,12 @@ export type DescriptionLine = {
   group: string | null;
 };
 
+export type StepSource = {
+  clipId: string;
+  absSec: number | null;
+  provenance: 'in_process' | 'summary_card';
+};
+
 /**
  * Provenance timestamps. Checking expiry against the current time and purging
  * stale sources is the caller's responsibility. Reconcile never extends expiry.
@@ -48,6 +54,11 @@ export type AmountCandidate = {
   absSec?: number | null;
   evidence?: VideoObservation['evidence'];
   provenance?: VideoObservation['provenance'];
+  /**
+   * Video observations folded into this chip. Absent for a single observation
+   * and for description lines, which have no clip.
+   */
+  sources?: StepSource[];
 };
 
 export type DraftMaterialStatus =
@@ -67,12 +78,6 @@ export type DraftMaterial = {
   status: DraftMaterialStatus;
   aliasOf?: string[];
   flags: string[];
-};
-
-export type StepSource = {
-  clipId: string;
-  absSec: number | null;
-  provenance: 'in_process' | 'summary_card';
 };
 
 export type DraftStep = {
@@ -111,7 +116,10 @@ export type ReconcileLimits = {
   maxLines?: number;
   /** Replace the default pair list. Compared after NFKC. Entries that are not two non-empty strings are skipped. */
   aliasPairs?: readonly (readonly [string, string])[];
-  /** Overlap expansion for clip dedup. Not the timestamp upper bound. */
+  /**
+   * How far a step timestamp may sit outside a clip overlap and still be the same moment.
+   * Material amounts do not use this. Not the timestamp upper bound.
+   */
   dedupSec?: number;
   /** How far past durationSec an absSec may sit. Independent of dedupSec. */
   timeToleranceSec?: number;

@@ -29,14 +29,17 @@ jest.mock('expo-router', () => ({
 
 jest.mock('@/src/db', () => ({
   clearGeminiImageConsent: jest.fn(async () => undefined),
+  clearGeminiVideoConsent: jest.fn(async () => undefined),
   clearYoutubeConsent: jest.fn(async () => undefined),
   consentChoiceAfter: jest.fn(),
   getExtractorToken: jest.fn(async () => 'device-token'),
   getGeminiImageConsent: jest.fn(async () => null),
+  getGeminiVideoConsent: jest.fn(async () => 'granted' as const),
   getRecipe: jest.fn(async () => null),
   getYoutubeConsent: jest.fn(async () => null),
   setExtractorToken: jest.fn(async () => undefined),
   setGeminiImageConsent: jest.fn(async () => undefined),
+  setGeminiVideoConsent: jest.fn(async () => undefined),
   setYoutubeConsent: jest.fn(async () => undefined),
 }));
 
@@ -396,6 +399,7 @@ describe('import video resume', () => {
       token: 'device-token',
       title: null,
       mode: 'fresh',
+      readConsent: async () => 'granted',
       client: { requestVideoStart: startMock, requestVideoStatus: statusMock },
       nowMs: () => Date.now(),
       sleep: (ms) => waitForClipPoll(ms),

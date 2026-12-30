@@ -50,6 +50,11 @@ export type VideoAnalyzeSession = {
   description?: { lines: DescriptionLine[]; meta: SourceMeta };
   warning?: 'duration_unknown';
   /**
+   * YouTube video title for the editor. Not a recipe invented from speech or
+   * the description. Omitted on sessions stored before this field existed.
+   */
+  title?: string;
+  /**
    * In-memory note for the open run (a partial start failure).
    * A known start-failure sentence is stored as a short code and rebuilt on read.
    * Free text is kept in memory only. The code is dropped if the record would
@@ -177,6 +182,7 @@ function copySession(session: VideoAnalyzeSession): VideoAnalyzeSession {
         }
       : {}),
     ...(session.warning ? { warning: session.warning } : {}),
+    ...(session.title ? { title: session.title } : {}),
     ...(session.notice ? { notice: session.notice } : {}),
   };
 }
@@ -230,6 +236,7 @@ function compactRecord(
     createdAtIso: session.createdAtIso,
     ...(session.durationSec !== undefined ? { durationSec: session.durationSec } : {}),
     ...(session.warning ? { warning: session.warning } : {}),
+    ...(session.title ? { title: session.title } : {}),
     ...(notice ? { n: notice } : {}),
     clips: session.clips.map((clip, index) => {
       const reason = storedReason(clip);
@@ -309,6 +316,12 @@ async function writeCompact(rev: number, snapshot: VideoAnalyzeSession): Promise
   if (await writeFitting(rev, snapshot, notice)) return;
   // The notice is the first thing dropped when the record would pass the cap.
   if (notice && (await writeFitting(rev, snapshot, null))) return;
+  // A long title must not push the handles out of storage. Memory still has it.
+  if (snapshot.title) {
+    const stripped: VideoAnalyzeSession = { ...snapshot, title: undefined };
+    if (await writeFitting(rev, stripped, notice)) return;
+    if (notice && (await writeFitting(rev, stripped, null))) return;
+  }
   if (revision === rev) setPersistNotice(VIDEO_ANALYZE_PERSIST_NOTICE);
 }
 
@@ -481,6 +494,7 @@ function parseStoredSession(raw: string, handles: ReadonlyMap<number, string> = 
     session.durationSec = record.durationSec;
   }
   if (record.warning === 'duration_unknown') session.warning = 'duration_unknown';
+  if (typeof record.title === 'string' && record.title.trim()) session.title = record.title.trim();
   const description = parseDescription(record.description);
   if (description) session.description = description;
   const notice = noticeFromStored(record.n);

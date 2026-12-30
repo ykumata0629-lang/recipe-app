@@ -13,6 +13,8 @@ describe('GeminiConsentModal', () => {
     expect(screen.getByText('動画の解析について')).toBeTruthy();
     expect(screen.getByText(GEMINI_FREE_TIER_CONSENT_JA)).toBeTruthy();
     expect(screen.getByText(GEMINI_TERMS_URL)).toBeTruthy();
+    expect(screen.getByText(/結果は確認して保存するまで/)).toBeTruthy();
+    expect(screen.queryByText(/確認画面/)).toBeNull();
     expect(screen.getByText(/字幕を別途取得することはありません/)).toBeTruthy();
     fireEvent.press(screen.getByText('同意しない'));
     expect(onDecline).toHaveBeenCalledTimes(1);

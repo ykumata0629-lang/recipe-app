@@ -49,8 +49,36 @@ function nfkc(value: string): string {
   return value.normalize('NFKC');
 }
 
+function canonicalName(name: string): string {
+  return name.trim();
+}
+
+function canonicalGroup(group: string | null): string | null {
+  if (group == null) return null;
+  return group.trim();
+}
+
+/**
+ * Same ingredient row. NFKC and surrounding whitespace only.
+ * Internal spaces stay, so 玉 ねぎ is not 玉ねぎ. 玉ねぎ and 玉葱 stay apart.
+ * A null group stays distinct from an empty group.
+ */
 function keyOf(name: string, group: string | null): string {
-  return `${nfkc(name)}\u0000${group == null ? '\u0000' : nfkc(group)}`;
+  const groupPart = group == null ? '\u0000' : nfkc(group).trim();
+  return `${nfkc(name).trim()}\u0000${groupPart}`;
+}
+
+/**
+ * Amount identity for chips and conflict checks.
+ * NFKC and surrounding whitespace only. Internal spaces stay, so 大さじ 1 is not 大さじ1.
+ * Blank text is no amount. こ and 個 are not the same: NFKC does not unify them, and
+ * treating 1個 and 1こ as one chip would hide a quantity_conflict the person should choose.
+ * This never parses or adds a number.
+ */
+function amountKey(amount: string | null): string | null {
+  if (amount == null) return null;
+  const key = nfkc(amount).trim();
+  return key.length === 0 ? null : key;
 }
 
 /** Explicit allowlist only. Substring, brand-stripping, and length heuristics are not aliases. */
@@ -240,98 +268,182 @@ function mergeEvidence(a: Evidence, b: Evidence): Evidence {
   return a === b ? a : 'both';
 }
 
-function sameTrimmed(a: string | null | undefined, b: string | null | undefined): boolean {
-  if (a == null && b == null) return true;
-  if (a == null || b == null) return false;
-  return a.trim() === b.trim();
-}
-
-/** Same event only when two different clips overlap and both timestamps sit in that overlap ± tolerance. */
-function clipsShareEvent(a: VideoObservation, b: VideoObservation, tolerance: number): boolean {
-  if (a.clipId === b.clipId) return false;
-  if (a.absSec == null || b.absSec == null) return false;
+/**
+ * Positive-length overlap of two different clips.
+ * The same clipId is a repeated step inside one window, not an overlap duplicate.
+ * A missing window is not assumed to overlap. A shared endpoint alone does not count.
+ */
+function windowsOverlap(a: VideoObservation, b: VideoObservation): { start: number; end: number } | null {
+  if (a.clipId === b.clipId) return null;
   const a0 = a.clipStartSec;
   const a1 = a.clipEndSec;
   const b0 = b.clipStartSec;
   const b1 = b.clipEndSec;
-  if (a0 == null || a1 == null || b0 == null || b1 == null) return false;
+  if (a0 == null || a1 == null || b0 == null || b1 == null) return null;
   const start = Math.max(a0, b0);
   const end = Math.min(a1, b1);
-  if (!(start < end)) return false;
-  const lo = start - tolerance;
-  const hi = end + tolerance;
-  return a.absSec >= lo && a.absSec <= hi && b.absSec >= lo && b.absSec <= hi;
+  if (!(start < end)) return null;
+  return { start, end };
 }
 
 /**
- * Join a row only when it matches every member already in the cluster.
- * A match with one neighbour does not pull in observations that do not overlap each other.
+ * Overlap duplicate of a step.
+ * A side that has a timestamp joins only when that time sits in the overlap ± tolerance.
+ * Both timestamps null: the overlapping window is enough.
+ * The same clip is not an overlap, so a repeat inside one window stays.
  */
-function joinClusters<T extends VideoObservation>(
-  rows: T[],
-  tolerance: number,
-  identity: (a: T, b: T) => boolean,
-): T[][] {
-  const sorted = [...rows].sort((a, b) => {
-    if (a.absSec == null && b.absSec == null) return 0;
-    if (a.absSec == null) return 1;
-    if (b.absSec == null) return -1;
-    return a.absSec - b.absSec;
-  });
-  const clusters: T[][] = [];
-  for (const row of sorted) {
-    const cluster = clusters.find((group) =>
-      group.every((prev) => identity(prev, row) && clipsShareEvent(prev, row, tolerance)),
-    );
-    if (cluster) cluster.push(row);
-    else clusters.push([row]);
+function stepsShareEvent(a: VideoObservation, b: VideoObservation, tolerance: number): boolean {
+  const overlap = windowsOverlap(a, b);
+  if (!overlap) return false;
+  const lo = overlap.start - tolerance;
+  const hi = overlap.end + tolerance;
+  const aIn = a.absSec == null || (a.absSec >= lo && a.absSec <= hi);
+  const bIn = b.absSec == null || (b.absSec >= lo && b.absSec <= hi);
+  return aIn && bIn;
+}
+
+const STEP_PUNCTUATION = /[。、．，.!?！？・…「」『』（）()【】[\]：:；;“”‘’"']/gu;
+
+/**
+ * する-verb tails only, longest first.
+ * 切る/切ります and 入れる/入れます are left alone: conjugating every verb would risk
+ * merging 切る with 炒める. 足して becomes 足する, not 足す, so it stays apart from 足す.
+ */
+const SURU_ENDINGS: readonly { suffix: string; base: string }[] = [
+  { suffix: 'してください', base: 'する' },
+  { suffix: 'して下さい', base: 'する' },
+  { suffix: 'しましょう', base: 'する' },
+  { suffix: 'しなさい', base: 'する' },
+  { suffix: 'しました', base: 'する' },
+  { suffix: 'します', base: 'する' },
+  { suffix: 'して', base: 'する' },
+  { suffix: 'した', base: 'する' },
+  { suffix: 'する', base: 'する' },
+];
+
+function suruEnding(value: string): string {
+  for (const { suffix, base } of SURU_ENDINGS) {
+    if (value.endsWith(suffix)) return value.slice(0, -suffix.length) + base;
   }
-  return clusters;
+  return value;
 }
 
-function sameMaterialIdentity(a: MatObs, b: MatObs): boolean {
-  return sameTrimmed(a.name, b.name) && sameTrimmed(a.group, b.group) && sameTrimmed(a.amountText, b.amountText);
+/** Punctuation, whitespace, width, and a する-verb tail. The displayed sentence is not rewritten. */
+function stepKey(text: string): string {
+  return suruEnding(nfkc(text).replace(/\s+/gu, '').replace(STEP_PUNCTUATION, ''));
 }
 
-function videoCandidates(obs: MatObs[], provenance: VideoObservation['provenance'], tolerance: number): AmountCandidate[] {
-  return joinClusters(
-    obs,
-    tolerance,
-    sameMaterialIdentity,
-  ).map((group) => ({
-    amountText: group[0].amountText,
-    source: 'video' as const,
-    absSec: group[0].absSec,
+function sameStepText(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (a == null || b == null) return false;
+  const left = stepKey(a);
+  const right = stepKey(b);
+  return left.length > 0 && left === right;
+}
+
+function earliestAbs(rows: { absSec: number | null }[]): number | null {
+  let best: number | null = null;
+  for (const row of rows) {
+    if (row.absSec == null) continue;
+    if (best == null || row.absSec < best) best = row.absSec;
+  }
+  return best;
+}
+
+/**
+ * One chip per amount key. A blank amount folds into the first real amount in this
+ * list and does not stay as its own （分量なし） chip. Conflicting keys stay separate.
+ * Rows keep input order. Nothing is summed.
+ */
+function foldAmountGroups<T extends { amountText: string | null }>(rows: T[]): T[][] {
+  const groups: T[][] = [];
+  const indexByKey = new Map<string, number>();
+  const blanks: T[] = [];
+  for (const row of rows) {
+    const key = amountKey(row.amountText);
+    if (key == null) {
+      blanks.push(row);
+      continue;
+    }
+    const found = indexByKey.get(key);
+    if (found == null) {
+      indexByKey.set(key, groups.length);
+      groups.push([row]);
+    } else groups[found].push(row);
+  }
+  if (groups.length === 0) return blanks.length > 0 ? [blanks] : [];
+  if (blanks.length > 0) groups[0].push(...blanks);
+  return groups;
+}
+
+function videoCandidate(group: MatObs[], provenance: VideoObservation['provenance']): AmountCandidate {
+  const withAmount = group.find((row) => amountKey(row.amountText) != null);
+  const candidate: AmountCandidate = {
+    amountText: withAmount ? withAmount.amountText : null,
+    source: 'video',
+    absSec: earliestAbs(group),
     evidence: group.reduce((ev, row) => mergeEvidence(ev, row.evidence), group[0].evidence),
     provenance,
-  }));
+  };
+  if (group.length > 1) {
+    candidate.sources = group.map((row) => ({
+      clipId: row.clipId,
+      absSec: row.absSec,
+      provenance: row.provenance,
+    }));
+  }
+  return candidate;
+}
+
+/** In-process and summary-card lists are folded separately so a card amount is never selected as in-process. */
+function videoCandidates(obs: MatObs[], provenance: VideoObservation['provenance']): AmountCandidate[] {
+  return foldAmountGroups(obs).map((group) => videoCandidate(group, provenance));
+}
+
+function descriptionCandidates(lines: DescriptionLine[]): AmountCandidate[] {
+  return foldAmountGroups(lines).map((group) => {
+    const withAmount = group.find((line) => amountKey(line.amountText) != null);
+    return { amountText: withAmount ? withAmount.amountText : null, source: 'description' as const };
+  });
 }
 
 type Bucket = { name: string; group: string | null; video: MatObs[]; lines: DescriptionLine[] };
 
-function distinctAmounts(rows: AmountCandidate[]): string[] {
-  return [...new Set(rows.map((row) => row.amountText).filter((value): value is string => value != null))];
+/** Unique amount keys. Blank text is skipped. The order is the first chip that carried each key. */
+function amountKeys(rows: AmountCandidate[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const row of rows) {
+    const key = amountKey(row.amountText);
+    if (key == null || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out;
 }
 
-function buildMaterial(bucket: Bucket, aliasNames: string[], windowSec: number): DraftMaterial {
+function rawAmountForKey(rows: AmountCandidate[], key: string): string | null {
+  for (const row of rows) {
+    if (amountKey(row.amountText) === key) return row.amountText;
+  }
+  return null;
+}
+
+function buildMaterial(bucket: Bucket, aliasNames: string[]): DraftMaterial {
   const candidates = videoCandidates(
     bucket.video.filter((row) => row.provenance === 'in_process'),
     'in_process',
-    windowSec,
   );
   candidates.push(
     ...videoCandidates(
       bucket.video.filter((row) => row.provenance === 'summary_card'),
       'summary_card',
-      windowSec,
     ),
   );
-  for (const line of bucket.lines) {
-    candidates.push({ amountText: line.amountText, source: 'description' });
-  }
-  const inProcessAmounts = distinctAmounts(candidates.filter((row) => row.source === 'video' && row.provenance !== 'summary_card'));
-  const cardAmounts = distinctAmounts(candidates.filter((row) => row.provenance === 'summary_card'));
-  const descriptionAmounts = distinctAmounts(candidates.filter((row) => row.source === 'description'));
+  candidates.push(...descriptionCandidates(bucket.lines));
+  const inProcessRows = candidates.filter((row) => row.source === 'video' && row.provenance !== 'summary_card');
+  const inProcessAmounts = amountKeys(inProcessRows);
+  const cardAmounts = amountKeys(candidates.filter((row) => row.provenance === 'summary_card'));
+  const descriptionAmounts = amountKeys(candidates.filter((row) => row.source === 'description'));
   const distinctValues = new Set([...inProcessAmounts, ...cardAmounts, ...descriptionAmounts]);
   const hasInProcess = bucket.video.some((row) => row.provenance === 'in_process');
   const hasVideo = candidates.some((row) => row.source === 'video');
@@ -340,7 +452,7 @@ function buildMaterial(bucket: Bucket, aliasNames: string[], windowSec: number):
   if (bucket.video.some((row) => row.provenance === 'summary_card')) flags.push('from_summary_card');
   let status: DraftMaterial['status'];
   let selected: string | null = null;
-  // Every non-null amount (in-process, summary card, description) counts. Cards are never selected.
+  // Every non-blank amount (in-process, summary card, description) counts. Cards are never selected.
   if (distinctValues.size > 1) status = 'quantity_conflict';
   else if (hasInProcess && inProcessAmounts.length === 0 && (cardAmounts.length > 0 || descriptionAmounts.length > 0)) {
     status = 'quantity_missing';
@@ -349,7 +461,7 @@ function buildMaterial(bucket: Bucket, aliasNames: string[], windowSec: number):
   else if (hasVideo) status = 'video_only';
   else status = 'description_only';
   if (inProcessAmounts.length === 1 && status !== 'quantity_missing' && status !== 'quantity_conflict') {
-    selected = inProcessAmounts[0];
+    selected = rawAmountForKey(inProcessRows, inProcessAmounts[0]);
   }
   if (aliasNames.length > 0 && status !== 'quantity_conflict' && status !== 'quantity_missing') {
     status = 'alias_candidate';
@@ -374,7 +486,16 @@ function buildSteps(rows: (VideoObservation & { index: number })[], windowSec: n
     if (a.absSec !== b.absSec) return a.absSec - b.absSec;
     return a.index - b.index;
   });
-  const clusters = joinClusters(ordered, windowSec, (a, b) => sameTrimmed(a.text, b.text));
+  // Walk time order. A row joins a cluster only when it matches every member, so a
+  // neighbour overlap cannot pull in a third window that does not overlap the rest.
+  const clusters: (typeof ordered)[] = [];
+  for (const row of ordered) {
+    const cluster = clusters.find((group) =>
+      group.every((prev) => sameStepText(prev.text, row.text) && stepsShareEvent(prev, row, windowSec)),
+    );
+    if (cluster) cluster.push(row);
+    else clusters.push([row]);
+  }
   return clusters.map((group) => {
     const head = group[0];
     const flags: string[] = [];
@@ -438,7 +559,7 @@ function readAliasPairs(value: unknown, warnings: Set<Warn>): readonly (readonly
 }
 
 function comparableAmounts(material: DraftMaterial): string[] {
-  return distinctAmounts(
+  return amountKeys(
     material.candidates.filter((row) => !(row.source === 'video' && row.provenance === 'summary_card')),
   );
 }
@@ -504,14 +625,24 @@ export function reconcileDraft(input: ReconcileInput | null | undefined): Reconc
       return;
     }
     const id = keyOf(obs.name ?? '', obs.group);
-    const bucket = buckets.get(id) ?? { name: obs.name ?? '', group: obs.group, video: [], lines: [] };
+    const bucket = buckets.get(id) ?? {
+      name: canonicalName(obs.name ?? ''),
+      group: canonicalGroup(obs.group),
+      video: [],
+      lines: [],
+    };
     bucket.video.push(obs as MatObs);
     buckets.set(id, bucket);
   });
   const acceptedLines = takeAccepted(rawLines, maxLines, (row) => asLine(row), warnings);
   acceptedLines.forEach((line) => {
     const id = keyOf(line.name, line.group);
-    const bucket = buckets.get(id) ?? { name: line.name, group: line.group, video: [], lines: [] };
+    const bucket = buckets.get(id) ?? {
+      name: canonicalName(line.name),
+      group: canonicalGroup(line.group),
+      video: [],
+      lines: [],
+    };
     bucket.lines.push(line);
     buckets.set(id, bucket);
   });
@@ -527,7 +658,7 @@ export function reconcileDraft(input: ReconcileInput | null | undefined): Reconc
       aliasOf[j].add(list[i].name);
     }
   }
-  const materials = list.map((bucket, index) => buildMaterial(bucket, [...aliasOf[index]], windowSec));
+  const materials = list.map((bucket, index) => buildMaterial(bucket, [...aliasOf[index]]));
   const amountSets = materials.map((row) => new Set(comparableAmounts(row)));
   for (let i = 0; i < list.length; i += 1) {
     for (let j = i + 1; j < list.length; j += 1) {
