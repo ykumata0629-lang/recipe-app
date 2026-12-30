@@ -610,9 +610,10 @@ export function VideoDraftReview({
     setSaving(true);
     try {
       await onSave(composed.recipe, state);
-    } catch {
+    } catch (error) {
       saveLock.current = false;
       setSaving(false);
+      Alert.alert('保存エラー', error instanceof Error ? error.message : String(error));
     }
   }
   const showCoverageOutside = !state.coverage.complete;

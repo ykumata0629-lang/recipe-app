@@ -288,17 +288,18 @@ function windowsOverlap(a: VideoObservation, b: VideoObservation): { start: numb
 
 /**
  * Overlap duplicate of a step.
- * Both timestamps must sit in the overlap ± tolerance.
- * A null timestamp cannot be placed, so an overlapping window pair is enough:
- * the 10s overlap is the usual reason a model emits the same line twice.
+ * A side that has a timestamp joins only when that time sits in the overlap ± tolerance.
+ * Both timestamps null: the overlapping window is enough.
+ * The same clip is not an overlap, so a repeat inside one window stays.
  */
 function stepsShareEvent(a: VideoObservation, b: VideoObservation, tolerance: number): boolean {
   const overlap = windowsOverlap(a, b);
   if (!overlap) return false;
-  if (a.absSec == null || b.absSec == null) return true;
   const lo = overlap.start - tolerance;
   const hi = overlap.end + tolerance;
-  return a.absSec >= lo && a.absSec <= hi && b.absSec >= lo && b.absSec <= hi;
+  const aIn = a.absSec == null || (a.absSec >= lo && a.absSec <= hi);
+  const bIn = b.absSec == null || (b.absSec >= lo && b.absSec <= hi);
+  return aIn && bIn;
 }
 
 const STEP_PUNCTUATION = /[。、．，.!?！？・…「」『』（）()【】[\]：:；;“”‘’"']/gu;

@@ -5,6 +5,7 @@ import {
   buildReconcileInput,
   CLIP_GIVE_UP_RESUME_JA,
   clipFailureReasonJa,
+  CONSENT_REVOKED_CLIP_JA,
   coverageFromClipResults,
   NOT_STARTED_CLOSED_JA,
   runClips,
@@ -51,8 +52,8 @@ export type StartVideoAnalysisInput = {
   minRoundGapMs?: number;
   /** Defaults to VIDEO_START_SPACING_MS inside runClips. Pass 0 in tests that start immediately. */
   startSpacingMs?: number;
-  /** Reads gemini_video_consent. Plan is checked by the caller. Every start checks again. */
-  readConsent?: () => Promise<VideoConsentValue>;
+  /** Reads gemini_video_consent. Required so a start cannot skip the consent check. */
+  readConsent: () => Promise<VideoConsentValue>;
   /**
    * Title fetch started beside planning. The clip loop does not wait for it.
    * The review is built after it settles. Null keeps the title empty.
@@ -96,23 +97,49 @@ let active: ActiveRun | null = null;
 let pendingResult: VideoAnalysisResult | null = null;
 /** Bumped on revoke so an in-flight loop cannot start another clip. */
 let interactionGate = 0;
+/**
+ * Stays set after revoke until a grant is saved.
+ * A run that starts after the bump would otherwise capture the new gate and
+ * still read the old granted row while DELETE is in flight.
+ */
+let consentRevoked = false;
 
 /**
  * Stop any new Gemini start. An already-started handle may still be polled.
  * The saved consent is cleared by the caller.
+ * The flag stays up until noteVideoAnalysisConsentGranted accepts a saved grant.
  */
 export function revokeVideoAnalysisConsent(): void {
   interactionGate += 1;
+  consentRevoked = true;
+}
+
+export function videoAnalysisConsentRevoked(): boolean {
+  return consentRevoked;
+}
+
+export function videoAnalysisConsentGate(): number {
+  return interactionGate;
+}
+
+/**
+ * Drop the revoke flag only when no revoke landed after `gateAtSave`.
+ * Returns false when a revoke won the race. The flag stays up in that case.
+ */
+export function noteVideoAnalysisConsentGranted(gateAtSave: number): boolean {
+  if (gateAtSave !== interactionGate) return false;
+  consentRevoked = false;
+  return true;
 }
 
 async function consentAllows(
   runGate: number,
   readConsent: () => Promise<VideoConsentValue>,
 ): Promise<boolean> {
-  if (runGate !== interactionGate) return false;
+  if (consentRevoked || runGate !== interactionGate) return false;
   try {
     const consent = await readConsent();
-    return runGate === interactionGate && consent === 'granted';
+    return !consentRevoked && runGate === interactionGate && consent === 'granted';
   } catch {
     return false;
   }
@@ -213,7 +240,7 @@ async function runAnalysis(
   const runGate = interactionGate;
   let result: VideoAnalysisResult;
   try {
-    if (input.readConsent && !(await consentAllows(runGate, input.readConsent))) {
+    if (!(await consentAllows(runGate, input.readConsent))) {
       result = {
         type: 'error',
         message: CONSENT_REQUIRED_JA,
@@ -250,7 +277,7 @@ async function runAnalysis(
         budgetWindowMs: input.budgetWindowMs,
         minRoundGapMs: input.minRoundGapMs,
         startSpacingMs: input.startSpacingMs,
-        beforeStart: readConsent ? () => consentAllows(runGate, readConsent) : undefined,
+        beforeStart: () => consentAllows(runGate, readConsent),
         onSession: async (next) => {
           const stamped = liveTitle ? titledSession(next, liveTitle) : next;
           putVideoAnalyzeSession(stamped);
@@ -363,12 +390,17 @@ function finishOutcome(
 /**
  * Failed, cancelled, give-up, and (on resume) never-sent clips.
  * A fresh run's not_started tail keeps the start-failure notice instead of
- * the app-closed phrase. The phrase is fixed Japanese.
+ * the app-closed phrase. Clips stopped because consent was withdrawn name
+ * that reason so the unstarted ranges stay visible. The phrase is fixed Japanese.
  */
 function reviewClipFailures(clips: ClipRunResult[], mode: 'fresh' | 'resume'): VideoReviewClipFailure[] {
   const rows: VideoReviewClipFailure[] = [];
   for (const clip of clips) {
     if (clip.status === 'not_started') {
+      if (clip.errorCode === 'consent_revoked') {
+        rows.push({ start: clip.start, end: clip.end, reasonJa: CONSENT_REVOKED_CLIP_JA });
+        continue;
+      }
       if (mode !== 'resume') continue;
       rows.push({ start: clip.start, end: clip.end, reasonJa: NOT_STARTED_CLOSED_JA });
       continue;
@@ -386,4 +418,5 @@ export function resetVideoAnalysisRunForTests(): void {
   active = null;
   pendingResult = null;
   interactionGate = 0;
+  consentRevoked = false;
 }

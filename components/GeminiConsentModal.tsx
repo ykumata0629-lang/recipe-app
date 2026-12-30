@@ -16,7 +16,7 @@ type Props = {
 };
 
 const VIDEO_BODY =
-  '公開の YouTube URL を Google の Gemini で区間解析します。結果は確認画面を経て保存するまで、端末内の一時データです。字幕を別途取得することはありません。';
+  '公開の YouTube URL を Google の Gemini で区間解析します。結果は確認して保存するまで、端末内の一時データです。字幕を別途取得することはありません。';
 
 export function GeminiConsentModal({
   visible,

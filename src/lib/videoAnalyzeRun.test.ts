@@ -1,19 +1,25 @@
 import type { VideoObservation } from '@/src/shared/reconcile/types';
 
 import { secureDelete, secureGet, secureSet } from '@/src/lib/secureStore';
+import { canConfirm, initReviewState } from './videoDraft/reviewState';
 import {
   CLIP_GIVE_UP_RESUME_JA,
   CLIP_TIMEOUT_JA,
+  CONSENT_REVOKED_CLIP_JA,
+  CONSENT_REVOKED_REMAINING_JA,
   formatVideoAnalyzeProgress,
   NOT_STARTED_CLOSED_JA,
   resetRequestBudgetForTests,
   STATUS_RATE_LIMITED_RESUME_JA,
 } from './videoAnalyzeFlow';
 import {
+  noteVideoAnalysisConsentGranted,
   registerVideoAnalysisListener,
   resetVideoAnalysisRunForTests,
   revokeVideoAnalysisConsent,
   startVideoAnalysis,
+  videoAnalysisConsentGate,
+  videoAnalysisConsentRevoked,
   videoAnalysisInFlight,
   type VideoAnalysisResult,
 } from './videoAnalyzeRun';
@@ -119,6 +125,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: '架空',
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: { requestVideoStart, requestVideoStatus },
       nowMs: () => Date.now(),
       sleep: () =>
@@ -146,6 +153,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'fresh',
+      readConsent: async () => 'granted',
       client: { requestVideoStart, requestVideoStatus },
       nowMs: () => Date.now(),
       sleep: async () => undefined,
@@ -186,6 +194,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: { requestVideoStart, requestVideoStatus },
       nowMs: () => Date.now(),
       sleep: async () => undefined,
@@ -208,6 +217,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: { requestVideoStart, requestVideoStatus },
       nowMs: () => Date.now(),
       sleep: async () => undefined,
@@ -228,6 +238,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus,
@@ -245,6 +256,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: jest.fn(async () => ({
@@ -266,6 +278,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: jest.fn(async () => {
@@ -283,6 +296,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: jest.fn(async () => {
@@ -301,6 +315,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: '架空',
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: jest.fn(async () => ({
@@ -342,6 +357,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: jest.fn(async () => ({
@@ -361,6 +377,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'fresh',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(async () => ({
           ok: true as const,
@@ -415,6 +432,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client,
       nowMs: () => Date.now(),
       sleep: async () => undefined,
@@ -442,6 +460,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client,
       nowMs: () => Date.now(),
       sleep: async () => undefined,
@@ -480,6 +499,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: { requestVideoStart, requestVideoStatus },
       nowMs: () => Date.now(),
       sleep: async () => undefined,
@@ -503,6 +523,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: { requestVideoStart, requestVideoStatus: jest.fn() },
       nowMs: () => Date.now(),
       sleep: async () => undefined,
@@ -521,6 +542,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'fresh',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(async () => ({
           ok: true as const,
@@ -547,6 +569,7 @@ describe('startVideoAnalysis', () => {
       token: 'wrong-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: jest.fn(async () => ({
@@ -580,6 +603,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: { requestVideoStart: jest.fn(), requestVideoStatus },
       nowMs: () => Date.now(),
       sleep: async () => undefined,
@@ -596,6 +620,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: jest.fn(async () => ({
@@ -632,6 +657,7 @@ describe('startVideoAnalysis', () => {
         token: 'device-token',
         title: null,
         mode: 'fresh',
+        readConsent: async () => 'granted',
         client: {
           requestVideoStart: jest.fn(async () => ({
             ok: true as const,
@@ -689,6 +715,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'fresh',
+      readConsent: async () => 'granted',
       client: { requestVideoStart, requestVideoStatus },
       nowMs: () => Date.now(),
       sleep: async () => undefined,
@@ -720,6 +747,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: '架空',
       mode: 'fresh',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(async (input: { start: number; end: number }) => {
           if (input.start === 40) {
@@ -785,6 +813,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: async (input: { start: number }) => {
@@ -818,6 +847,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: async () => ({ ok: true as const, status: 'completed' as const, observations: [observation()] }),
@@ -844,6 +874,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: async () => ({ ok: false as const, code: 'rate_limited', message: 'リクエストが多すぎます' }),
@@ -871,6 +902,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: async () => ({ ok: true as const, status: 'completed' as const, observations: [observation()] }),
@@ -901,6 +933,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: async (input: { start: number }) => {
@@ -943,6 +976,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart,
         requestVideoStatus: async () => ({ ok: true as const, status: 'completed' as const, observations: [observation()] }),
@@ -977,6 +1011,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: async () => ({ ok: true as const, status: 'completed' as const, observations: [observation()] }),
@@ -1008,6 +1043,7 @@ describe('startVideoAnalysis', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       client: {
         requestVideoStart: jest.fn(),
         requestVideoStatus: async (input: { start: number }) => {
@@ -1062,6 +1098,7 @@ describe('startVideoAnalysis', () => {
         token: 'device-token',
         title: null,
         mode: 'fresh',
+        readConsent: async () => 'granted',
         client: {
           requestVideoStart: jest.fn(async (input: { start: number; end: number }) => {
             starts.push(input.start);
@@ -1283,6 +1320,7 @@ describe('video consent and title on the analysis run', () => {
       token: 'device-token',
       title: null,
       mode: 'fresh',
+      readConsent: async () => 'granted',
       pendingTitle,
       startSpacingMs: 0,
       pollIntervalMs: 1,
@@ -1319,6 +1357,7 @@ describe('video consent and title on the analysis run', () => {
       token: 'device-token',
       title: null,
       mode: 'resume',
+      readConsent: async () => 'granted',
       pendingTitle: Promise.resolve('別の題'),
       client: {
         requestVideoStart: jest.fn(),
@@ -1346,6 +1385,7 @@ describe('video consent and title on the analysis run', () => {
       token: 'device-token',
       title: null,
       mode: 'fresh',
+      readConsent: async () => 'granted',
       pendingTitle,
       startSpacingMs: 0,
       pollIntervalMs: 1,
@@ -1371,6 +1411,139 @@ describe('video consent and title on the analysis run', () => {
     expect(result.type).toBe('review');
     if (result.type !== 'review') return;
     expect(readVideoReviewSession(result.reviewId)?.title ?? null).toBeNull();
+    clearVideoReviewSession();
+  });
+
+  it('does not start after revoke while readConsent is still granted, until the saved grant is noted', async () => {
+    revokeVideoAnalysisConsent();
+    const requestVideoStart = jest.fn(async () => ({
+      ok: true as const,
+      handle: 'h.0',
+      videoId: 'dQw4w9WgXcQ',
+      start: 0,
+      end: 30,
+    }));
+    const blocked = await startVideoAnalysis({
+      session: session({ clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] }),
+      token: 'device-token',
+      title: null,
+      mode: 'fresh',
+      readConsent: async () => 'granted',
+      startSpacingMs: 0,
+      client: { requestVideoStart, requestVideoStatus: jest.fn() },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(requestVideoStart).not.toHaveBeenCalled();
+    expect(blocked).toEqual({
+      type: 'error',
+      message: '動画の解析に同意していないため、始めません。',
+      canResume: false,
+    });
+    expect(noteVideoAnalysisConsentGranted(videoAnalysisConsentGate() - 1)).toBe(false);
+    expect(videoAnalysisConsentRevoked()).toBe(true);
+    const stillBlocked = await startVideoAnalysis({
+      session: session({ clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] }),
+      token: 'device-token',
+      title: null,
+      mode: 'fresh',
+      readConsent: async () => 'granted',
+      startSpacingMs: 0,
+      client: { requestVideoStart, requestVideoStatus: jest.fn() },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(stillBlocked.type).toBe('error');
+    expect(requestVideoStart).not.toHaveBeenCalled();
+    expect(noteVideoAnalysisConsentGranted(videoAnalysisConsentGate())).toBe(true);
+    const started = await startVideoAnalysis({
+      session: session({ clips: [{ start: 0, end: 30, handle: null, status: 'unpolled' }] }),
+      token: 'device-token',
+      title: null,
+      mode: 'fresh',
+      readConsent: async () => 'granted',
+      startSpacingMs: 0,
+      pollIntervalMs: 1,
+      statusSpacingMs: 0,
+      minRoundGapMs: 0,
+      client: {
+        requestVideoStart,
+        requestVideoStatus: async () => ({
+          ok: true as const,
+          status: 'completed' as const,
+          observations: [observation()],
+        }),
+      },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(requestVideoStart).toHaveBeenCalledTimes(1);
+    expect(started.type).toBe('review');
+    clearVideoReviewSession();
+  });
+
+  it('names consent as the reason when no clip finished, instead of a generic failure', async () => {
+    let reads = 0;
+    const requestVideoStart = jest.fn();
+    const result = await startVideoAnalysis({
+      session: openClips(),
+      token: 'device-token',
+      title: null,
+      mode: 'fresh',
+      readConsent: async () => {
+        reads += 1;
+        return reads === 1 ? 'granted' : null;
+      },
+      startSpacingMs: 0,
+      pollIntervalMs: 1,
+      statusSpacingMs: 0,
+      minRoundGapMs: 0,
+      client: { requestVideoStart, requestVideoStatus: jest.fn() },
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(reads).toBeGreaterThan(1);
+    expect(requestVideoStart).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      type: 'failed',
+      message: CONSENT_REVOKED_REMAINING_JA,
+      canResume: false,
+    });
+  });
+
+  it('puts the consent notice and the unstarted range on the review, and keeps the incomplete gate', async () => {
+    const starts: number[] = [];
+    const statuses: string[] = [];
+    let consent: 'granted' | null = 'granted';
+    const result = await startVideoAnalysis({
+      session: openClips(),
+      token: 'device-token',
+      title: null,
+      mode: 'fresh',
+      readConsent: async () => consent,
+      startSpacingMs: 0,
+      pollIntervalMs: 1,
+      statusSpacingMs: 0,
+      minRoundGapMs: 0,
+      client: startedClip(starts, statuses, () => {
+        consent = null;
+      }),
+      nowMs: () => Date.now(),
+      sleep: async () => undefined,
+    });
+    expect(starts).toEqual([0]);
+    expect(result.type).toBe('review');
+    if (result.type !== 'review') return;
+    expect(result.notice).toBe(CONSENT_REVOKED_REMAINING_JA);
+    const review = readVideoReviewSession(result.reviewId);
+    expect(review?.notice).toBe(CONSENT_REVOKED_REMAINING_JA);
+    expect(review?.failedClips).toEqual([{ start: 20, end: 40, reasonJa: CONSENT_REVOKED_CLIP_JA }]);
+    expect(review?.draft.coverage.complete).toBe(false);
+    expect(review?.draft.coverage.unprocessed).toEqual([[20, 40]]);
+    expect(review?.draft.coverage.processed).toEqual([[0, 20]]);
+    const gate = canConfirm(initReviewState(review!.draft), Date.now());
+    expect(gate.reasons.map((reason) => reason.code)).toContain('coverage_incomplete');
+    expect(gate.ok).toBe(false);
     clearVideoReviewSession();
   });
 });

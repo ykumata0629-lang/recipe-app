@@ -399,6 +399,7 @@ describe('import video resume', () => {
       token: 'device-token',
       title: null,
       mode: 'fresh',
+      readConsent: async () => 'granted',
       client: { requestVideoStart: startMock, requestVideoStatus: statusMock },
       nowMs: () => Date.now(),
       sleep: (ms) => waitForClipPoll(ms),

@@ -21,9 +21,10 @@ import {
   putVideoAnalyzeSession,
 } from '@/src/lib/videoAnalyzeSession';
 
-import ImportScreen from '../../app/recipe/import';
+import ImportScreen, { resetImportVideoConsentIntentForTests } from '../../app/recipe/import';
 
 const URL = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+const VIDEO_B = 'https://www.youtube.com/watch?v=abcdefghijk';
 const VIDEO_REVOKE = '動画の解析の同意を取り消す（次回、もう一度確認します）';
 const PHOTO_REVOKE = '写真の解析の同意を取り消す（次回、もう一度確認します）';
 
@@ -150,8 +151,56 @@ async function openImport(url = URL) {
   return view;
 }
 
+function youtubeProvenance(videoId: string) {
+  return {
+    origin: 'youtube_data_api' as const,
+    videoId,
+    channelTitle: '架空チャンネル',
+    fetchedAt: '2026-05-01T00:00:00.000Z',
+    expiresAt: '2026-06-01T00:00:00.000Z',
+    attributionText: 'YouTube提供のデータ' as const,
+  };
+}
+
+function heldDraftResult(sourceUrl: string) {
+  return {
+    ok: true as const,
+    drafts: [
+      {
+        title: '  星空シチュー  ',
+        description: '概要欄の文章',
+        servings: 2,
+        sourceUrl,
+        totalMinutes: 10,
+        ingredients: [{ name: '秘密の粉', quantity: 1, unit: 'g', note: null, raw: '秘密の粉 1g' }],
+        steps: [{ text: '混ぜる' }],
+        provenance: youtubeProvenance('dQw4w9WgXcQ'),
+      },
+    ],
+  };
+}
+
+function otherVideoTitle(pageUrl: string) {
+  return {
+    ok: true as const,
+    drafts: [
+      {
+        title: '別の煮物',
+        description: null,
+        servings: null,
+        sourceUrl: pageUrl,
+        totalMinutes: null,
+        ingredients: [] as { name: string; quantity: number | null; unit: string | null; note: string | null; raw: string }[],
+        steps: [] as { text: string }[],
+        provenance: null,
+      },
+    ],
+  };
+}
+
 describe('import video gemini consent', () => {
   beforeEach(async () => {
+    resetImportVideoConsentIntentForTests();
     consent.youtube = 'granted';
     consent.image = null;
     consent.video = null;
@@ -187,6 +236,7 @@ describe('import video gemini consent', () => {
   });
 
   afterEach(async () => {
+    resetImportVideoConsentIntentForTests();
     await cleanup();
     resetVideoAnalysisRunForTests();
     clearVideoAnalyzeSession();
@@ -328,5 +378,176 @@ describe('import video gemini consent', () => {
     expect(JSON.stringify(input?.session)).not.toContain('秘密の粉');
     await expect(input?.pendingTitle).resolves.toBeNull();
     expect(planMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not plan, extract, start, or poll while revoke delete is still pending', async () => {
+    let releaseDelete: () => void = () => undefined;
+    const pendingDelete = new Promise<void>((resolve) => {
+      releaseDelete = resolve;
+    });
+    jest.mocked(clearGeminiVideoConsent).mockImplementation(() => pendingDelete);
+    consent.video = 'granted';
+    putVideoAnalyzeSession({
+      videoId: 'dQw4w9WgXcQ',
+      sourceUrl: URL,
+      title: '星空シチュー',
+      createdAtIso: new Date().toISOString(),
+      clips: [{ start: 0, end: 30, handle: 'screen-handle-not-logged', status: 'in_progress' }],
+    });
+    try {
+      await openImport();
+      await fireEvent.press(await screen.findByText(VIDEO_REVOKE));
+      await waitFor(() => expect(screen.queryByText(VIDEO_REVOKE)).toBeNull());
+      expect(consent.video).toBe('granted');
+      expect(clearGeminiVideoConsent).toHaveBeenCalled();
+      await fireEvent.press(screen.getByText('動画を解析する'));
+      expect(await screen.findByText('動画の解析について')).toBeTruthy();
+      expect(planMock).not.toHaveBeenCalled();
+      expect(extractMock).not.toHaveBeenCalled();
+      expect(analysisMock).not.toHaveBeenCalled();
+      expect(startClientMock).not.toHaveBeenCalled();
+      expect(statusMock).not.toHaveBeenCalled();
+      await fireEvent.press(screen.getByText('同意しない'));
+      await waitFor(() => expect(screen.queryByText('動画の解析について')).toBeNull());
+      await fireEvent.press(screen.getByText('中断した解析を続ける'));
+      expect(await screen.findByText('動画の解析について')).toBeTruthy();
+      expect(planMock).not.toHaveBeenCalled();
+      expect(extractMock).not.toHaveBeenCalled();
+      expect(analysisMock).not.toHaveBeenCalled();
+      expect(startClientMock).not.toHaveBeenCalled();
+      expect(statusMock).not.toHaveBeenCalled();
+    } finally {
+      releaseDelete();
+      await pendingDelete;
+      await Promise.resolve();
+    }
+  });
+
+  it('does not send when revoke delete fails and the stored row is still granted', async () => {
+    jest.mocked(clearGeminiVideoConsent).mockImplementation(async () => {
+      throw new Error('delete failed');
+    });
+    consent.video = 'granted';
+    await openImport();
+    await fireEvent.press(await screen.findByText(VIDEO_REVOKE));
+    await waitFor(() => expect(screen.queryByText(VIDEO_REVOKE)).toBeNull());
+    expect(consent.video).toBe('granted');
+    await fireEvent.press(screen.getByText('動画を解析する'));
+    expect(await screen.findByText('動画の解析について')).toBeTruthy();
+    expect(planMock).not.toHaveBeenCalled();
+    expect(extractMock).not.toHaveBeenCalled();
+    expect(analysisMock).not.toHaveBeenCalled();
+    expect(startClientMock).not.toHaveBeenCalled();
+    expect(statusMock).not.toHaveBeenCalled();
+  });
+
+  it('does not reuse a held title or description from a different video', async () => {
+    consent.video = 'granted';
+    extractMock.mockImplementation(async (pageUrl: string) => {
+      if (pageUrl === VIDEO_B) return otherVideoTitle(pageUrl);
+      return heldDraftResult(URL);
+    });
+    await openImport();
+    await fireEvent.press(screen.getByText('このURLを取り込む'));
+    expect(await screen.findByText('概要欄だけで編集する')).toBeTruthy();
+    expect(extractMock).toHaveBeenCalledTimes(1);
+    await fireEvent.changeText(screen.getByPlaceholderText('https://...'), VIDEO_B);
+    await fireEvent.press(screen.getByText('動画を解析する'));
+    await waitFor(() => expect(analysisMock).toHaveBeenCalledTimes(1));
+    expect(extractMock).toHaveBeenCalledTimes(2);
+    expect(extractMock).toHaveBeenLastCalledWith(
+      VIDEO_B,
+      expect.objectContaining({ youtubeConsent: true, token: 'device-token' }),
+    );
+    const input = analysisMock.mock.calls[0]?.[0];
+    expect(input?.title ?? null).toBeNull();
+    expect(input?.session.title).toBeUndefined();
+    expect(input?.session.description).toBeUndefined();
+    expect(input?.session.sourceUrl).toBe(VIDEO_B);
+    expect(JSON.stringify(input?.session)).not.toContain('星空シチュー');
+    expect(JSON.stringify(input?.session)).not.toContain('秘密の粉');
+    await expect(input?.pendingTitle).resolves.toBe('別の煮物');
+  });
+
+  it('leaves the title empty when the other video title cannot be fetched', async () => {
+    consent.video = 'granted';
+    extractMock.mockImplementation(async (pageUrl: string) => {
+      if (pageUrl === VIDEO_B) return { ok: false as const, code: 'timeout', message: '取得がタイムアウトしました' };
+      return heldDraftResult(URL);
+    });
+    await openImport();
+    await fireEvent.press(screen.getByText('このURLを取り込む'));
+    expect(await screen.findByText('概要欄だけで編集する')).toBeTruthy();
+    await fireEvent.changeText(screen.getByPlaceholderText('https://...'), VIDEO_B);
+    await fireEvent.press(screen.getByText('動画を解析する'));
+    await waitFor(() => expect(analysisMock).toHaveBeenCalledTimes(1));
+    const input = analysisMock.mock.calls[0]?.[0];
+    expect(input?.session.title).toBeUndefined();
+    expect(input?.session.description).toBeUndefined();
+    expect(JSON.stringify(input?.session)).not.toContain('星空シチュー');
+    expect(JSON.stringify(input?.session)).not.toContain('秘密の粉');
+    await expect(input?.pendingTitle).resolves.toBeNull();
+  });
+
+  it('uses the held title and description only when the url is the same video', async () => {
+    consent.video = 'granted';
+    extractMock.mockResolvedValue(heldDraftResult(URL));
+    await openImport();
+    await fireEvent.press(screen.getByText('このURLを取り込む'));
+    expect(await screen.findByText('概要欄だけで編集する')).toBeTruthy();
+    extractMock.mockClear();
+    await fireEvent.changeText(screen.getByPlaceholderText('https://...'), 'https://youtu.be/dQw4w9WgXcQ');
+    await fireEvent.press(screen.getByText('動画を解析する'));
+    await waitFor(() => expect(analysisMock).toHaveBeenCalledTimes(1));
+    expect(extractMock).not.toHaveBeenCalled();
+    const input = analysisMock.mock.calls[0]?.[0];
+    expect(input?.title).toBe('星空シチュー');
+    expect(input?.session.title).toBe('星空シチュー');
+    expect(input?.pendingTitle).toBeUndefined();
+    expect(JSON.stringify(input?.session.description)).toContain('秘密の粉');
+    expect(planMock).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://youtu.be/dQw4w9WgXcQ' }));
+  });
+
+  it('does not apply a held title from another video when resuming', async () => {
+    consent.video = 'granted';
+    putVideoAnalyzeSession({
+      videoId: 'abcdefghijk',
+      sourceUrl: VIDEO_B,
+      createdAtIso: new Date().toISOString(),
+      clips: [{ start: 0, end: 30, handle: 'screen-handle-not-logged', status: 'in_progress' }],
+    });
+    extractMock.mockResolvedValue(heldDraftResult(URL));
+    await openImport();
+    await fireEvent.press(screen.getByText('このURLを取り込む'));
+    expect(await screen.findByText('概要欄だけで編集する')).toBeTruthy();
+    await fireEvent.press(screen.getByText('中断した解析を続ける'));
+    await waitFor(() => expect(analysisMock).toHaveBeenCalledTimes(1));
+    const input = analysisMock.mock.calls[0]?.[0];
+    expect(input?.mode).toBe('resume');
+    expect(input?.title ?? null).toBeNull();
+    expect(input?.session.sourceUrl).toBe(VIDEO_B);
+    expect(input?.session.description).toBeUndefined();
+    expect(JSON.stringify(input?.session)).not.toContain('星空シチュー');
+    expect(JSON.stringify(input?.session)).not.toContain('秘密の粉');
+    expect(planMock).not.toHaveBeenCalled();
+  });
+
+  it('uses the held title when resuming the same video that has no stored title', async () => {
+    consent.video = 'granted';
+    putVideoAnalyzeSession({
+      videoId: 'dQw4w9WgXcQ',
+      sourceUrl: URL,
+      createdAtIso: new Date().toISOString(),
+      clips: [{ start: 0, end: 30, handle: 'screen-handle-not-logged', status: 'in_progress' }],
+    });
+    extractMock.mockResolvedValue(heldDraftResult(URL));
+    await openImport();
+    await fireEvent.press(screen.getByText('このURLを取り込む'));
+    expect(await screen.findByText('概要欄だけで編集する')).toBeTruthy();
+    await fireEvent.press(screen.getByText('中断した解析を続ける'));
+    await waitFor(() => expect(analysisMock).toHaveBeenCalledTimes(1));
+    expect(analysisMock.mock.calls[0]?.[0].mode).toBe('resume');
+    expect(analysisMock.mock.calls[0]?.[0].title).toBe('星空シチュー');
+    expect(planMock).not.toHaveBeenCalled();
   });
 });

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { Alert, StyleSheet } from 'react-native';
 
 import { buildReconcileInput, coverageFromClipResults } from '@/src/lib/videoAnalyzeFlow';
@@ -629,5 +629,57 @@ describe('VideoDraftReview one-screen save', () => {
     expect(screen.getByText('未完了を確認した')).toBeTruthy();
     expect(screen.getByText('警告を確認した')).toBeTruthy();
     expect(screen.getByText('この内容で保存')).toBeDisabled();
+  });
+
+  it('shows 保存エラー and lets the person save again when save throws', async () => {
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const onSave = jest.fn(async () => {
+      throw new Error('ディスクがいっぱいです');
+    });
+    try {
+      await render(
+        <VideoDraftReview
+          draft={settledDraft()}
+          nowMs={() => NOW}
+          onSave={onSave}
+          onCancel={jest.fn()}
+          initialTitle="星空シチュー"
+          sourceUrl="https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+          videoId="dQw4w9WgXcQ"
+          modelId="gemini-4-hydrogen"
+        />,
+      );
+      await fireEvent.press(screen.getByText('この内容で保存'));
+      await waitFor(() => expect(alert).toHaveBeenCalledWith('保存エラー', 'ディスクがいっぱいです'));
+      expect(onSave).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText('保存中…')).toBeNull();
+      await fireEvent.press(screen.getByText('この内容で保存'));
+      expect(onSave).toHaveBeenCalledTimes(2);
+    } finally {
+      alert.mockRestore();
+    }
+  });
+
+  it('explains clips left unparsed after consent was revoked and still requires 未完了を確認した', async () => {
+    const draft = settledDraft();
+    draft.coverage = { processed: [[0, 20]], failed: [], unprocessed: [[20, 40]], complete: false };
+    const onSave = jest.fn();
+    await render(
+      <VideoDraftReview
+        draft={draft}
+        nowMs={() => NOW}
+        onSave={onSave}
+        onCancel={jest.fn()}
+        initialTitle="星空シチュー"
+        notice="同意が取り消されたため、残りの区間は解析していません。"
+        failedClips={[{ start: 20, end: 40, reasonJa: '同意が取り消されたため、この区間は解析していません' }]}
+      />,
+    );
+    expect(screen.getByText('同意が取り消されたため、残りの区間は解析していません。')).toBeTruthy();
+    expect(screen.getByText('0:20–0:40（同意が取り消されたため、この区間は解析していません）')).toBeTruthy();
+    expect(screen.getByText('未完了を確認した')).toBeTruthy();
+    expect(screen.getByText('この内容で保存')).toBeDisabled();
+    await fireEvent.press(screen.getByText('この内容で保存'));
+    expect(onSave).not.toHaveBeenCalled();
   });
 });

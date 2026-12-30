@@ -1,4 +1,5 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useRef } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
 import { md3 } from '@/constants/theme';
@@ -19,6 +20,7 @@ export default function VideoReviewScreen() {
   const params = useLocalSearchParams<{ reviewId?: string }>();
   const reviewId = firstParam(params.reviewId);
   const router = useRouter();
+  const createdIdRef = useRef<string | null>(null);
   const session = reviewId ? readVideoReviewSession(reviewId) : readCurrentVideoReviewSession();
 
   if (!session) {
@@ -41,7 +43,8 @@ export default function VideoReviewScreen() {
       modelId={session.modelId}
       onCancel={() => router.back()}
       onSave={async (recipe) => {
-        const created = await createRecipe(recipe);
+        const created = createdIdRef.current ?? (await createRecipe(recipe));
+        createdIdRef.current = created;
         clearVideoReviewSession(reviewId);
         router.replace(`/recipe/${created}`);
       }}

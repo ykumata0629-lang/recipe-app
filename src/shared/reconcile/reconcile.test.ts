@@ -1324,4 +1324,31 @@ describe('overlap duplicates from 3-minute windows', () => {
     expect(out.steps.filter((row) => row.text === '火を止める').map((row) => row.absSec)).toEqual([20, 300]);
     expect(out.steps.filter((row) => row.text === '水を加える' || row.text === '水を加えます')).toHaveLength(2);
   });
+
+  it('does not merge a timed step outside the overlap with an untimed step on an overlapping window', () => {
+    const out = reconcileDraft({
+      video: {
+        meta: VIDEO_META,
+        coverage,
+        observations: [
+          stepObs({ text: '塩を入れる', absSec: 30, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '塩を入れる', absSec: null, clipId: '170-350', clipStartSec: 170, clipEndSec: 350 }),
+          stepObs({ text: '塩を入れる', absSec: 40, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '味見する', absSec: 175, clipId: '0-180', clipStartSec: 0, clipEndSec: 180 }),
+          stepObs({ text: '味見します。', absSec: null, clipId: '170-350', clipStartSec: 170, clipEndSec: 350 }),
+        ],
+      },
+    });
+    expect(out.steps.map((row) => [row.text, row.absSec])).toEqual([
+      ['塩を入れる', 30],
+      ['塩を入れる', 40],
+      ['味見する', 175],
+      ['塩を入れる', null],
+    ]);
+    const tasted = out.steps.find((row) => row.text === '味見する');
+    expect(tasted?.sources.map((source) => [source.clipId, source.absSec])).toEqual([
+      ['0-180', 175],
+      ['170-350', null],
+    ]);
+  });
 });
