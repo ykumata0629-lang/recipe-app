@@ -5,7 +5,7 @@ import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-nati
 import { VideoDraftReview } from '@/src/components/VideoDraftReview';
 import { md3 } from '@/constants/theme';
 import { putConfirmedVideoDraft } from '@/src/lib/videoDraft/confirmedDraftStore';
-import type { RecipeDraftInput, ReviewState } from '@/src/lib/videoDraft/reviewState';
+import { toRecipeDraftInput, type RecipeDraftInput, type ReviewState } from '@/src/lib/videoDraft/reviewState';
 import { buildConfirmedSession } from '@/src/lib/videoDraft/toEditHandoff';
 import type { ReconcileDraft } from '@/src/shared/reconcile/types';
 
@@ -104,7 +104,7 @@ function VideoDraftDevBody({ draft }: { draft: ReconcileDraft }) {
       <VideoDraftReview
         draft={draft}
         nowMs={readNowMs}
-        onConfirm={(input, _provenance, state) => setPreview({ input, state })}
+        onSave={(_recipe, state) => setPreview({ input: toRecipeDraftInput(state, readNowMs()), state })}
         onCancel={() => router.back()}
       />
     </View>

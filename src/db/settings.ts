@@ -77,6 +77,30 @@ export async function clearGeminiImageConsent(): Promise<void> {
 }
 
 /**
+ * Video analysis consent. Separate from the photo consent and from the
+ * YouTube Data API choice. A photo grant does not cover video, or the reverse.
+ */
+const GEMINI_VIDEO_CONSENT_KEY = 'gemini_video_consent';
+
+export type GeminiVideoConsent = YoutubeConsent;
+
+export async function getGeminiVideoConsent(): Promise<GeminiVideoConsent | null> {
+  const value = await getSetting(GEMINI_VIDEO_CONSENT_KEY);
+  if (value === 'granted' || value === 'declined') return value;
+  return null;
+}
+
+export async function setGeminiVideoConsent(value: GeminiVideoConsent): Promise<void> {
+  await setSetting(GEMINI_VIDEO_CONSENT_KEY, value);
+}
+
+/** Forget a grant so the next video analysis asks again. */
+export async function clearGeminiVideoConsent(): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(`DELETE FROM settings WHERE key = ?`, [GEMINI_VIDEO_CONSENT_KEY]);
+}
+
+/**
  * Legacy SQLite key. Read only to migrate an existing install into SecureStore.
  * New writes do not keep the token here.
  */

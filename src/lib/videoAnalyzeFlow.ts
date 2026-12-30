@@ -545,6 +545,12 @@ export async function runClips(input: {
   minRoundGapMs?: number;
   /** Defaults to VIDEO_START_SPACING_MS. Pass 0 to start the next clip immediately. */
   startSpacingMs?: number;
+  /**
+   * Called after the start gap and again immediately before requestVideoStart.
+   * False stops this start and every later start. Handles already started are
+   * still polled. Omitted means every start is allowed.
+   */
+  beforeStart?: () => Promise<boolean>;
 }): Promise<{ session: VideoAnalyzeSession; clips: ClipRunResult[]; notice?: string }> {
   let session = input.session;
   const interval = input.pollIntervalMs ?? POLL_INTERVAL_MS;
@@ -614,7 +620,29 @@ export async function runClips(input: {
 
     if (!clip.handle) {
       await waitForNextStart();
+      if (input.beforeStart && !(await input.beforeStart())) {
+        stopStarts = true;
+        results[index] = {
+          start: window.start,
+          end: window.end,
+          handle: null,
+          status: 'not_started',
+          observations: [],
+        };
+        continue;
+      }
       await budget.acquire();
+      if (input.beforeStart && !(await input.beforeStart())) {
+        stopStarts = true;
+        results[index] = {
+          start: window.start,
+          end: window.end,
+          handle: null,
+          status: 'not_started',
+          observations: [],
+        };
+        continue;
+      }
       lastStartAt = input.nowMs();
       const started = await input.client.requestVideoStart({
         videoId: session.videoId,

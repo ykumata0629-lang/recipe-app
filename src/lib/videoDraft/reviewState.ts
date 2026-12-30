@@ -178,6 +178,7 @@ export type ReviewAction =
   | { type: 'restore'; rowId: string }
   | { type: 'acknowledgeIncomplete' }
   | { type: 'acknowledgeRow'; rowId: string }
+  | { type: 'acknowledgeQuantityMissing' }
   | { type: 'acknowledgeDraftWarnings' }
   | { type: 'applySummaryCardAmounts' }
   | { type: 'syncDraft'; draft: ReconcileDraft };
@@ -427,6 +428,8 @@ export function reviewReducer(state: ReviewState, action: ReviewAction): ReviewS
       return { ...state, acknowledgedIncomplete: true };
     case 'acknowledgeRow':
       return patchMaterial(state, action.rowId, (row) => ({ ...row, acknowledged: true }));
+    case 'acknowledgeQuantityMissing':
+      return acknowledgeQuantityMissing(state);
     case 'acknowledgeDraftWarnings':
       return { ...state, acknowledgedDraftWarnings: [...state.warnings] };
     case 'applySummaryCardAmounts':
@@ -560,6 +563,25 @@ export function applyableSummaryCardCount(state: ReviewState): number {
   return state.materials.reduce((count, row) => count + (summaryCardAmountToApply(row) ? 1 : 0), 0);
 }
 
+/** Rows whose only blocker is a missing quantity. Conflicts and other reasons are excluded. */
+export function quantityMissingBatchCount(state: ReviewState): number {
+  return state.materials.reduce((count, row) => count + (unresolvedReason(row) === 'quantity_missing' ? 1 : 0), 0);
+}
+
+/**
+ * Acknowledge every unresolved quantity_missing row. Amount text stays as it is.
+ * A conflict, alias, summary card, or description-only row is left untouched.
+ */
+function acknowledgeQuantityMissing(state: ReviewState): ReviewState {
+  let changed = false;
+  const materials = state.materials.map((row) => {
+    if (unresolvedReason(row) !== 'quantity_missing') return row;
+    changed = true;
+    return { ...row, acknowledged: true };
+  });
+  return changed ? { ...state, materials } : state;
+}
+
 /**
  * Copy the single summary_card candidate onto each unresolved from_summary_card row.
  * Rows with zero or several summary_card candidates are skipped, and so is every other reason.
@@ -612,12 +634,21 @@ export function provenanceForSave(state: ReviewState): {
   };
 }
 
-function visibleAmount(row: MaterialReviewRow): string {
+/**
+ * The note the editor shows for this row. A group is prefixed once.
+ * Quantity stays out of this string: the editor keeps the number field empty
+ * unless the person types one.
+ */
+export function projectedIngredientNote(row: MaterialReviewRow): string {
   const parts: string[] = [];
   if (row.group) parts.push(`【${row.group}】`);
   if (row.amountText) parts.push(row.amountText);
   const line = parts.join('');
   return line || row.name;
+}
+
+function visibleAmount(row: MaterialReviewRow): string {
+  return projectedIngredientNote(row);
 }
 
 export function toRecipeDraftInput(state: ReviewState, nowMs: number): RecipeDraftInput {

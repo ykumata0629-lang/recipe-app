@@ -5,6 +5,7 @@ import {
   canConfirm,
   draftFingerprint,
   initReviewState,
+  quantityMissingBatchCount,
   mergeKeepingEdits,
   parseStrictIso,
   provenanceForSave,
@@ -667,6 +668,80 @@ describe('架空 reviewState', () => {
     const state = initReviewState(draft);
     expect(canConfirm(state, NOW).reasons.filter((reason) => reason.code === 'from_summary_card')).toHaveLength(3);
     expect(applyableSummaryCardCount(state)).toBe(2);
+  });
+});
+
+describe('quantity_missing batch acknowledge', () => {
+  function missing(name: string, amount: string | null, group: string | null = null) {
+    return {
+      name,
+      group,
+      candidates: [] as ReconcileDraft['materials'][number]['candidates'],
+      selectedAmountText: amount,
+      status: 'quantity_missing' as const,
+      flags: [] as string[],
+    };
+  }
+
+  it('acknowledges every quantity_missing row in one action and leaves amounts unchanged', () => {
+    const draft = baseDraft({
+      materials: [
+        missing('架空塩', null, '調味料'),
+        missing('架空砂糖', '一つまみ'),
+        baseDraft().materials[0]!,
+        {
+          name: '架空別名',
+          group: null,
+          candidates: [{ amountText: '少々', source: 'video', provenance: 'in_process', absSec: 4 }],
+          selectedAmountText: null,
+          status: 'alias_candidate',
+          aliasOf: ['塩'],
+          flags: [],
+        },
+        {
+          name: '架空概要',
+          group: null,
+          candidates: [{ amountText: '小さじ1', source: 'description' }],
+          selectedAmountText: null,
+          status: 'description_only',
+          flags: [],
+        },
+        cardOnly('架空材料表', '大さじ1'),
+      ],
+    });
+    const state = initReviewState(draft);
+    expect(quantityMissingBatchCount(state)).toBe(2);
+    expect(canConfirm(state, NOW).reasons.filter((reason) => reason.code === 'quantity_missing')).toHaveLength(2);
+
+    const acked = reviewReducer(state, { type: 'acknowledgeQuantityMissing' });
+    expect(acked).not.toBe(state);
+    expect(acked.materials[0]).toMatchObject({ acknowledged: true, amountText: null });
+    expect(acked.materials[1]).toMatchObject({ acknowledged: true, amountText: '一つまみ' });
+    expect(acked.materials[0]?.amountText).not.toBe('適量');
+    expect(acked.materials[1]?.amountText).not.toMatch(/\d/);
+    expect(quantityMissingBatchCount(acked)).toBe(0);
+    expect(canConfirm(acked, NOW).reasons.map((reason) => reason.code)).toEqual([
+      'quantity_conflict',
+      'alias_candidate',
+      'description_only',
+      'from_summary_card',
+    ]);
+    expect(acked.materials[2]?.acknowledged).toBe(false);
+    expect(acked.materials[2]?.amountText).toBeNull();
+    expect(acked.materials[3]?.acknowledged).toBe(false);
+    expect(acked.materials[4]?.acknowledged).toBe(false);
+    expect(acked.materials[5]?.acknowledged).toBe(false);
+    expect(reviewReducer(acked, { type: 'acknowledgeQuantityMissing' })).toBe(acked);
+  });
+
+  it('counts a single quantity_missing row and still acknowledges only that row', () => {
+    const state = initReviewState(baseDraft({ materials: [missing('架空塩', null)] }));
+    expect(quantityMissingBatchCount(state)).toBe(1);
+    const acked = reviewReducer(state, { type: 'acknowledgeQuantityMissing' });
+    expect(acked.materials[0]?.acknowledged).toBe(true);
+    expect(acked.materials[0]?.amountText).toBeNull();
+    expect(quantityMissingBatchCount(acked)).toBe(0);
+    expect(canConfirm(acked, NOW).ok).toBe(true);
   });
 });
 
